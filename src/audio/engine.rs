@@ -217,6 +217,10 @@ pub enum AudioCommand {
     UpdateDeviceRegistry {
         endpoints: Vec<AudioEndpoint>,
     },
+    /// A device-registry scan completed (Windows event, manual refresh, or
+    /// low-frequency fallback). Give endpoints whose bounded recovery cycle
+    /// was exhausted one fresh, isolated Worker-open probe.
+    ProbeExhaustedRecoveries,
     Shutdown,
 }
 
@@ -1562,6 +1566,14 @@ impl AudioEngine {
         self.send(AudioCommand::UpdateDeviceRegistry {
             endpoints: self.device_registry.snapshot_endpoints(),
         });
+    }
+
+    /// Ask the Worker Manager to make one bounded, isolated recovery probe for
+    /// each endpoint whose five-attempt automatic cycle has been exhausted.
+    /// This is sent after every registry scan, including scans with no inventory
+    /// changes, so virtual ASIO endpoints that remain enumerated can recover.
+    pub fn probe_exhausted_recoveries(&self) {
+        self.send(AudioCommand::ProbeExhaustedRecoveries);
     }
 
     /// True when the isolated render thread exited while its Worker control
@@ -9862,6 +9874,7 @@ fn handle_command(
         | AudioCommand::ReconfigureOutput { .. }
         | AudioCommand::SetEndpointPreferences { .. }
         | AudioCommand::UpdateDeviceRegistry { .. }
+        | AudioCommand::ProbeExhaustedRecoveries
         | AudioCommand::SetInputDevice(_)
         | AudioCommand::Shutdown => {}
     }

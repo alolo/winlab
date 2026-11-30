@@ -9275,9 +9275,13 @@ impl TheatreShowCueApp {
                         default_pair[0] = default_pair[0].min(output_count - 1);
                         default_pair[1] = default_pair[1].min(output_count - 1);
                         let mut default_pair_changed = false;
-                        ui.with_layout(
+                        let default_pair_row_width = ui.available_width();
+                        ui.add_space(3.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(default_pair_row_width, 28.0),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.add_sized(
                                     [142.0, 28.0],
                                     egui::Label::new("Default stereo pair"),
@@ -9360,6 +9364,7 @@ impl TheatreShowCueApp {
                                 );
                             },
                         );
+                        ui.add_space(3.0);
                         if default_pair_changed {
                             if output_count > 1 && default_pair[0] == default_pair[1] {
                                 default_pair[1] = (default_pair[0] + 1) % output_count;
@@ -10904,6 +10909,12 @@ impl eframe::App for TheatreShowCueApp {
                     );
                 }
             }
+
+            // A virtual ASIO endpoint can remain Available in the registry even
+            // while its Worker has exhausted the normal five-attempt recovery
+            // cycle. Every completed scan (including an unchanged snapshot)
+            // gives the manager one chance to reopen that exact endpoint.
+            self.audio.probe_exhausted_recoveries();
         }
 
         for event in self.audio.drain_worker_manager_events() {
@@ -11608,121 +11619,180 @@ impl eframe::App for TheatreShowCueApp {
                                         button_icon_color,
                                     )
                                     .expect("embedded comment SVG");
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.add_space(8.0);
-                                    // Cue creation controls share one static background surface.
-                                    let button_size =
-                                        egui::vec2(TOOLBAR_BUTTON_SIZE, TOOLBAR_BUTTON_SIZE);
-                                    egui::Frame::group(ui.style())
-                                        .fill(button_fill)
-                                        .stroke(egui::Stroke::new(1.0_f32, button_border))
-                                        .inner_margin(egui::Margin::same(2_i8))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 2.0;
-                                                if icon_glyph_button(ui, icon_audio, button_size)
-                                                    .on_hover_text("Add audio file(s)")
-                                                    .clicked()
-                                                {
-                                                    self.add_files();
-                                                }
-                                                if icon_glyph_button(ui, icon_play, button_size)
-                                                    .on_hover_text("Add Play cue")
-                                                    .clicked()
-                                                {
-                                                    self.add_typed_cue(CueType::Play {
-                                                        target_id: None,
-                                                    });
-                                                }
-                                                if icon_glyph_button(ui, icon_pause, button_size)
-                                                    .on_hover_text("Add Pause cue")
-                                                    .clicked()
-                                                {
-                                                    self.add_typed_cue(CueType::Pause {
-                                                        target_id: None,
-                                                    });
-                                                }
-                                                if icon_glyph_button(ui, icon_stop, button_size)
-                                                    .on_hover_text("Add Stop cue")
-                                                    .clicked()
-                                                {
-                                                    self.add_typed_cue(CueType::Stop {
-                                                        target_id: None,
-                                                    });
-                                                }
-                                                if icon_glyph_button(ui, icon_fade, button_size)
-                                                    .on_hover_text("Add Fade cue")
-                                                    .clicked()
-                                                {
-                                                    self.add_typed_cue(CueType::Fade {
-                                                        target_id: None,
-                                                        fade_in: false,
-                                                        duration_secs: 3.0,
-                                                        stop_on_finish: true,
-                                                        target_volume: None,
-                                                        fade_curve: FadeCurve::Linear,
-                                                        custom_fade_points: vec![
-                                                            [0.0, 0.0],
-                                                            [1.0, 1.0],
-                                                        ],
-                                                    });
-                                                }
-                                                if icon_glyph_button(ui, icon_midi, button_size)
-                                                    .on_hover_text("Add MIDI cue")
-                                                    .clicked()
-                                                {
-                                                    self.add_typed_cue(CueType::Midi {
-                                                        channel: 1,
-                                                        message: MidiMessageKind::NoteOn {
-                                                            note: 60,
-                                                            velocity: 100,
-                                                        },
-                                                        raw_hex: "90 3C 64".to_string(),
-                                                    });
-                                                }
-                                                if icon_glyph_button(ui, icon_osc, button_size)
-                                                    .on_hover_text("Add OSC cue")
-                                                    .clicked()
-                                                {
-                                                    self.add_typed_cue(CueType::Osc {
-                                                        address: "/tasq/event".to_string(),
-                                                        args: Vec::new(),
-                                                    });
-                                                }
-                                                if icon_glyph_button(ui, icon_group, button_size)
-                                                    .on_hover_text("Add Group cue")
-                                                    .clicked()
-                                                {
-                                                    self.add_typed_cue(CueType::Group {
-                                                        mode: GroupMode::Normal,
-                                                        children: Vec::new(),
-                                                        fade_in_secs: 0.0,
-                                                        fade_out_secs: 0.0,
-                                                    });
-                                                }
-                                                if icon_glyph_button(ui, icon_comment, button_size)
-                                                    .on_hover_text("Add Comment cue")
-                                                    .clicked()
-                                                {
-                                                    self.add_typed_cue(CueType::Comment {
-                                                        text: String::new(),
-                                                    });
-                                                }
-                                            });
-                                        });
-                                    ui.add_space(6.0);
-                                    let notes_width = (ui.available_width() - 6.0).max(120.0);
-                                    if let Some(selected_id) = self.selected {
-                                        if let Some(cue) = self.cue_list.find_mut(selected_id) {
-                                            Theme::input_scope(ui, |ui| {
+                                let creation_row_width = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(creation_row_width, 47.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.add_space(8.0);
+                                        let button_size =
+                                            egui::vec2(TOOLBAR_BUTTON_SIZE, TOOLBAR_BUTTON_SIZE);
+                                        // Nine 28px buttons, eight 2px gaps, and 6px for
+                                        // the Frame's 2px inner margins plus 1px border.
+                                        let toolbar_button_count = 9.0_f32;
+                                        let toolbar_frame_width = button_size.x
+                                            * toolbar_button_count
+                                            + (toolbar_button_count - 1.0) * 2.0
+                                            + 6.0;
+                                        let toolbar_frame_height = button_size.y + 6.0;
+
+                                        // Center the natural-height button frame in the 47px
+                                        // row shared with Notes for selected event.
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(toolbar_frame_width, 47.0),
+                                            egui::Layout::top_down(egui::Align::Min)
+                                                .with_main_align(egui::Align::Center),
+                                            |ui| {
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(
+                                                        toolbar_frame_width,
+                                                        toolbar_frame_height,
+                                                    ),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        egui::Frame::group(ui.style())
+                                                            .fill(button_fill)
+                                                            .stroke(egui::Stroke::new(1.0_f32, button_border))
+                                                            .inner_margin(egui::Margin::same(2_i8))
+                                                            .show(ui, |ui| {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                                                    if icon_glyph_button(
+                                                                        ui,
+                                                                        icon_audio,
+                                                                        button_size,
+                                                                    )
+                                                                    .on_hover_text("Add audio file(s)")
+                                                                    .clicked()
+                                                                    {
+                                                                        self.add_files();
+                                                                    }
+                                                                    if icon_glyph_button(ui, icon_play, button_size)
+                                                                        .on_hover_text("Add Play cue")
+                                                                        .clicked()
+                                                                    {
+                                                                        self.add_typed_cue(CueType::Play {
+                                                                            target_id: None,
+                                                                        });
+                                                                    }
+                                                                    if icon_glyph_button(
+                                                                        ui,
+                                                                        icon_pause,
+                                                                        button_size,
+                                                                    )
+                                                                    .on_hover_text("Add Pause cue")
+                                                                    .clicked()
+                                                                    {
+                                                                        self.add_typed_cue(CueType::Pause {
+                                                                            target_id: None,
+                                                                        });
+                                                                    }
+                                                                    if icon_glyph_button(ui, icon_stop, button_size)
+                                                                        .on_hover_text("Add Stop cue")
+                                                                        .clicked()
+                                                                    {
+                                                                        self.add_typed_cue(CueType::Stop {
+                                                                            target_id: None,
+                                                                        });
+                                                                    }
+                                                                    if icon_glyph_button(ui, icon_fade, button_size)
+                                                                        .on_hover_text("Add Fade cue")
+                                                                        .clicked()
+                                                                    {
+                                                                        self.add_typed_cue(CueType::Fade {
+                                                                            target_id: None,
+                                                                            fade_in: false,
+                                                                            duration_secs: 3.0,
+                                                                            stop_on_finish: true,
+                                                                            target_volume: None,
+                                                                            fade_curve: FadeCurve::Linear,
+                                                                            custom_fade_points: vec![
+                                                                                [0.0, 0.0],
+                                                                                [1.0, 1.0],
+                                                                            ],
+                                                                        });
+                                                                    }
+                                                                    if icon_glyph_button(ui, icon_midi, button_size)
+                                                                        .on_hover_text("Add MIDI cue")
+                                                                        .clicked()
+                                                                    {
+                                                                        self.add_typed_cue(CueType::Midi {
+                                                                            channel: 1,
+                                                                            message: MidiMessageKind::NoteOn {
+                                                                                note: 60,
+                                                                                velocity: 100,
+                                                                            },
+                                                                            raw_hex: "90 3C 64".to_string(),
+                                                                        });
+                                                                    }
+                                                                    if icon_glyph_button(ui, icon_osc, button_size)
+                                                                        .on_hover_text("Add OSC cue")
+                                                                        .clicked()
+                                                                    {
+                                                                        self.add_typed_cue(CueType::Osc {
+                                                                            address: "/tasq/event".to_string(),
+                                                                            args: Vec::new(),
+                                                                        });
+                                                                    }
+                                                                    if icon_glyph_button(
+                                                                        ui,
+                                                                        icon_group,
+                                                                        button_size,
+                                                                    )
+                                                                    .on_hover_text("Add Group cue")
+                                                                    .clicked()
+                                                                    {
+                                                                        self.add_typed_cue(CueType::Group {
+                                                                            mode: GroupMode::Normal,
+                                                                            children: Vec::new(),
+                                                                            fade_in_secs: 0.0,
+                                                                            fade_out_secs: 0.0,
+                                                                        });
+                                                                    }
+                                                                    if icon_glyph_button(
+                                                                        ui,
+                                                                        icon_comment,
+                                                                        button_size,
+                                                                    )
+                                                                    .on_hover_text("Add Comment cue")
+                                                                    .clicked()
+                                                                    {
+                                                                        self.add_typed_cue(CueType::Comment {
+                                                                            text: String::new(),
+                                                                        });
+                                                                    }
+                                                                });
+                                                            });
+                                                    },
+                                                );
+                                            },
+                                        );
+                                        ui.add_space(6.0);
+                                        let notes_width = (ui.available_width() - 6.0).max(120.0);
+                                        if let Some(selected_id) = self.selected {
+                                            if let Some(cue) = self.cue_list.find_mut(selected_id) {
+                                                Theme::input_scope(ui, |ui| {
+                                                    ui.add_sized(
+                                                        [notes_width, 47.0],
+                                                        egui::TextEdit::multiline(&mut cue.notes)
+                                                            .desired_rows(2)
+                                                            .hint_text("Notes for selected event…"),
+                                                    );
+                                                });
+                                            } else {
                                                 ui.add_sized(
                                                     [notes_width, 47.0],
-                                                    egui::TextEdit::multiline(&mut cue.notes)
-                                                        .desired_rows(2)
-                                                        .hint_text("Notes for selected event…"),
+                                                    egui::Label::new(
+                                                        egui::RichText::new(
+                                                            "Select an event to edit notes",
+                                                        )
+                                                        .color(Theme::text_dim()),
+                                                    ),
                                                 );
-                                            });
+                                            }
                                         } else {
                                             ui.add_sized(
                                                 [notes_width, 47.0],
@@ -11734,18 +11804,8 @@ impl eframe::App for TheatreShowCueApp {
                                                 ),
                                             );
                                         }
-                                    } else {
-                                        ui.add_sized(
-                                            [notes_width, 47.0],
-                                            egui::Label::new(
-                                                egui::RichText::new(
-                                                    "Select an event to edit notes",
-                                                )
-                                                .color(Theme::text_dim()),
-                                            ),
-                                        );
-                                    }
-                                });
+                                    },
+                                );
                                 ui.add_space(6.0);
                             });
                             ui.add(egui::Separator::default().horizontal());

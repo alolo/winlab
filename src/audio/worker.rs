@@ -1470,7 +1470,8 @@ pub(crate) fn spawn_audio_worker(
                     AudioCommand::BeginLaunchTransaction { .. }
                     | AudioCommand::EndLaunchTransaction { .. }
                     | AudioCommand::SetEndpointPreferences { .. }
-                    | AudioCommand::UpdateDeviceRegistry { .. } => {
+                    | AudioCommand::UpdateDeviceRegistry { .. }
+                    | AudioCommand::ProbeExhaustedRecoveries => {
                         warn!("Manager-only audio command reached child IPC writer; ignoring it");
                         continue;
                     }
@@ -1847,6 +1848,21 @@ struct EndpointRecoveryResult {
     key: String,
     profile: EndpointRecoveryProfile,
     result: Result<ManagedAudioWorker>,
+    one_shot_probe: bool,
+}
+
+fn should_probe_exhausted_recovery(
+    attempts: u8,
+    retry_pending: bool,
+    worker_active: bool,
+    recovery_in_progress: bool,
+    endpoint_available: bool,
+) -> bool {
+    attempts >= MAX_AUTOMATIC_RECOVERY_ATTEMPTS
+        && !retry_pending
+        && !worker_active
+        && !recovery_in_progress
+        && endpoint_available
 }
 
 fn send_recovered_cue_states(
@@ -1898,6 +1914,7 @@ fn spawn_endpoint_recovery(
     recovery_tx: Sender<EndpointRecoveryResult>,
     recovering_endpoints: &mut HashSet<String>,
     shutdown_requested: Arc<AtomicBool>,
+    one_shot_probe: bool,
 ) {
     if !recovering_endpoints.insert(key.clone()) {
         return;
@@ -1940,6 +1957,7 @@ fn spawn_endpoint_recovery(
                 key: thread_key,
                 profile: thread_profile,
                 result,
+                one_shot_probe,
             });
         });
 
@@ -1956,6 +1974,7 @@ fn spawn_endpoint_recovery(
             key,
             profile,
             result: Err(anyhow!(message)),
+            one_shot_probe,
         });
     }
 }
@@ -2434,6 +2453,26 @@ pub(crate) fn run_audio_worker_manager(
                 Err(error) => {
                     let message = format!("{error:#}");
                     let is_global = recovery.key == global_key;
+                    if recovery.one_shot_probe {
+                        warn!(
+                            "One-shot recovery probe failed for {} — '{}' [{}]: {}; waiting for the next device-registry scan or manual Refresh Devices",
+                            recovery.profile.backend.short_label(),
+                            recovery.profile.device_name,
+                            recovery.profile.endpoint_id,
+                            message
+                        );
+                        let _ = event_tx.send(AudioWorkerManagerEvent::EndpointRecoveryFailed {
+                            backend: recovery.profile.backend,
+                            endpoint_id: recovery.profile.endpoint_id,
+                            device_name: recovery.profile.device_name,
+                            is_global,
+                            error: format!(
+                                "One-shot recovery probe failed: {message}. TaSQ will try again after the next device-registry scan or manual Refresh Devices."
+                            ),
+                            retry_scheduled: false,
+                        });
+                        continue;
+                    }
                     let attempts = recovery_attempts
                         .get(&recovery.key)
                         .copied()
@@ -2560,6 +2599,7 @@ pub(crate) fn run_audio_worker_manager(
                     recovery_tx.clone(),
                     &mut recovering_endpoints,
                     shutdown_requested.clone(),
+                    false,
                 );
             } else {
                 match schedule_next_recovery_attempt(
@@ -4010,6 +4050,50 @@ pub(crate) fn run_audio_worker_manager(
                     }
                 }
             }
+            Ok(AudioCommand::ProbeExhaustedRecoveries) => {
+                let probe_candidates: Vec<(String, EndpointRecoveryProfile)> = recovery_profiles
+                    .iter()
+                    .filter_map(|(key, profile)| {
+                        let attempts = recovery_attempts.get(key).copied().unwrap_or(0);
+                        let retry_pending = recovery_retry_after.contains_key(key);
+                        let worker_active = workers.contains_key(key);
+                        let recovery_in_progress = recovering_endpoints.contains(key);
+                        let endpoint_available = registry_endpoints.iter().any(|endpoint| {
+                            endpoint.backend == profile.backend
+                                && endpoint.id == profile.endpoint_id
+                                && endpoint.availability.is_available()
+                        });
+
+                        should_probe_exhausted_recovery(
+                            attempts,
+                            retry_pending,
+                            worker_active,
+                            recovery_in_progress,
+                            endpoint_available,
+                        )
+                        .then(|| (key.clone(), profile.clone()))
+                    })
+                    .collect();
+
+                for (key, profile) in probe_candidates {
+                    info!(
+                        "Starting one-shot endpoint recovery probe after a device-registry scan: {} — '{}' [{}]; the original five-attempt budget remains exhausted",
+                        profile.backend.short_label(),
+                        profile.device_name,
+                        profile.endpoint_id
+                    );
+                    spawn_endpoint_recovery(
+                        key,
+                        profile,
+                        registry_endpoints.clone(),
+                        job_supervisor.clone(),
+                        recovery_tx.clone(),
+                        &mut recovering_endpoints,
+                        shutdown_requested.clone(),
+                        true,
+                    );
+                }
+            }
             Ok(AudioCommand::SetEndpointPreferences {
                 performance_settings_by_device,
                 output_channel_settings_by_device,
@@ -5083,8 +5167,8 @@ mod endpoint_recovery_state_tests {
 mod recovery_retry_policy_tests {
     use super::{
         mark_recovery_attempt_started, recovery_attempt_delay, schedule_manual_recovery_retry,
-        schedule_next_recovery_attempt, schedule_recovery_after_reconnect, RecoveryRetryPlan,
-        MAX_AUTOMATIC_RECOVERY_ATTEMPTS,
+        schedule_next_recovery_attempt, schedule_recovery_after_reconnect,
+        should_probe_exhausted_recovery, RecoveryRetryPlan, MAX_AUTOMATIC_RECOVERY_ATTEMPTS,
     };
     use std::collections::HashMap;
     use std::time::Duration;
@@ -5232,6 +5316,52 @@ mod recovery_retry_policy_tests {
             }
         );
         assert!(retry_after.contains_key(key));
+    }
+
+    #[test]
+    fn exhausted_recovery_probe_requires_available_endpoint_and_no_active_recovery() {
+        assert!(should_probe_exhausted_recovery(
+            MAX_AUTOMATIC_RECOVERY_ATTEMPTS,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_probe_exhausted_recovery(
+            MAX_AUTOMATIC_RECOVERY_ATTEMPTS - 1,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_probe_exhausted_recovery(
+            MAX_AUTOMATIC_RECOVERY_ATTEMPTS,
+            true,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_probe_exhausted_recovery(
+            MAX_AUTOMATIC_RECOVERY_ATTEMPTS,
+            false,
+            true,
+            false,
+            true,
+        ));
+        assert!(!should_probe_exhausted_recovery(
+            MAX_AUTOMATIC_RECOVERY_ATTEMPTS,
+            false,
+            false,
+            true,
+            true,
+        ));
+        assert!(!should_probe_exhausted_recovery(
+            MAX_AUTOMATIC_RECOVERY_ATTEMPTS,
+            false,
+            false,
+            false,
+            false,
+        ));
     }
 
     #[test]
