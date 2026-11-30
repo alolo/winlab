@@ -4,6 +4,48 @@
 
 ## Русская версия
 
+### Unreleased — Audio Runtime Health Indicator + Settings UI Fix1 (Windows verification pending)
+
+- По новым DVS логам подтверждено отличие от TASCAM: TASCAM исчезает из
+  Windows WASAPI/DirectSound inventory и его ASIO endpoint получает
+  correlated offline state. Для DVS в этих логах не обнаружено связанного
+  Windows endpoint removal; запись ASIO в TaSQ Device Registry поэтому
+  может оставаться `Available`, хотя Worker при повторном открытии сообщает
+  `endpoint ... no longer available` / `AudioSM::init nChannels is 0`, а
+  native output callback перестаёт продвигаться. Это не доказывает, что
+  Windows считает DVS рабочим.
+- Добавлен runtime endpoint issue overlay в Cue List. `EndpointLost` и
+  `EndpointRecoveryFailed` помечают endpoint по паре backend + stable ID;
+  все Audio Cues, маршрутизированные на этот endpoint, получают красную
+  рамку даже если ASIO endpoint остаётся в Device Registry как Available.
+  Ошибка снимается после `EndpointRecovered` или успешного ручного
+  переключения на этот endpoint.
+- Runtime overlay используется для визуального output issue и не меняет
+  Device Registry inventory, recovery retry schedule, создание Worker,
+  GO/preflight или автоматическое возобновление воспроизведения.
+- Этот PATCH не решает отдельный вопрос автоматического обнаружения
+  возвращения DVS после исчерпания пяти попыток: в приложенных логах нет
+  связанного Windows Core Audio arrival event, а 60-секундный fallback
+  пока не сканирует ASIO. После исчерпания попыток пользовательский GO
+  запускает новый recovery cycle; в одной сессии Worker восстановился
+  примерно за 991 ms после GO. Для физического TASCAM Windows event
+  запускает recovery до следующего GO. Безопасный ASIO probe — отдельная
+  задача, нельзя включать ASIO host enumeration во время другого активного
+  ASIO Worker без проверки конфликтов драйвера.
+- Settings window центрируется при каждом новом открытии; после открытия
+  оператор может перемещать окно вручную. Строка Default stereo pair
+  выровнена по единой высоте 28 logical px с вертикальным центрированием
+  label, кнопки, L/R и ComboBox.
+- Добавлены два unit tests на runtime endpoint issue key: backend и stable
+  endpoint ID не должны пересекаться.
+- Изменён только `src/app.rs`. PATCH подготовлен на базе актуального
+  `tasq4.3b3+git.zip`; Windows compilation, tests и визуальная / аппаратная
+  проверка ещё не выполнялись.
+- В приложенных логах `affected_cues=0` возникало после `Stop All`, когда
+  активных Cue owners уже не было. Runtime red outline теперь отделён от
+  active Cue ownership и должен отображаться также на остановленных Cue,
+  использующих проблемный endpoint.
+
 ### Unreleased — Audio Recovery Event-Driven Monitor Fix1 (focused Windows tests passed; hardware regression pending)
 
 - Удалён двухсекундный reconnect polling после потери ранее известного Windows-аудиоустройства.
@@ -274,6 +316,47 @@
 ------------------------------------------------------------------------
 
 ## English Version
+
+### Unreleased — Audio Runtime Health Indicator + Settings UI Fix1 (Windows verification pending)
+
+- The new DVS logs confirm a difference from TASCAM: TASCAM disappears from
+  the Windows WASAPI/DirectSound inventory, allowing its related ASIO endpoint
+  to be marked offline. No related Windows endpoint-removal event appears in
+  the DVS logs, so the ASIO record in TaSQ's Device Registry can remain
+  `Available` while Worker re-open attempts report `endpoint ... no longer
+  available` / `AudioSM::init nChannels is 0` and the native output callback
+  stops making progress. This does not prove that Windows itself considers
+  DVS operational.
+- Added a runtime endpoint issue overlay to the Cue List. `EndpointLost` and
+  `EndpointRecoveryFailed` mark an endpoint by backend + stable ID; all Audio
+  Cues routed to that endpoint receive the red output-issue outline even when
+  the ASIO endpoint remains `Available` in the Device Registry. The issue is
+  cleared after `EndpointRecovered` or a successful manual switch to that
+  endpoint.
+- The runtime overlay affects Cue List output-issue presentation only. It does
+  not change Device Registry inventory, retry scheduling, Worker creation,
+  GO/preflight behavior, or automatic playback resumption.
+- This PATCH does not solve automatic detection of DVS returning after the
+  five recovery attempts are exhausted: the supplied logs contain no related
+  Windows Core Audio arrival event, and the 60-second fallback does not scan
+  ASIO. After exhaustion, an operator GO starts a new recovery cycle; in one
+  session the Worker recovered about 991 ms after GO. For physical TASCAM,
+  the Windows event starts recovery before the next GO. A safe ASIO probe is a
+  separate task; ASIO host enumeration must not be enabled during another
+  active ASIO Worker without checking driver conflicts.
+- The Settings window is centered whenever it is opened; the operator can
+  still move it manually afterward. The Default stereo pair row now uses a
+  consistent 28-logical-pixel height and vertically centers its label, button,
+  L/R labels, and ComboBoxes.
+- Added two unit tests for runtime endpoint issue scoping by backend and
+  stable endpoint ID.
+- Only `src/app.rs` is changed. The PATCH is prepared against the current
+  `tasq4.3b3+git.zip` source snapshot; Windows compilation, tests, visual
+  acceptance, and hardware regression have not yet been run.
+- In the supplied logs, `affected_cues=0` followed `Stop All`, when no active
+  Cue owners remained. The runtime red outline is now independent of active
+  Cue ownership and is intended to remain visible on stopped Cues routed to
+  the failed endpoint.
 
 ### Unreleased — Audio Recovery Event-Driven Monitor Fix1 (focused Windows tests passed; hardware regression pending)
 

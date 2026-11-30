@@ -186,6 +186,48 @@ This result verifies the selected registry-monitor unit tests only. It does not 
 
 The focused test build also emitted a future-incompatible warning at `src/ui/inspector.rs:148` for the `1.0` float literal. That file is outside the Event-Driven Monitor Fix1 patch scope; track it as a separate UI cleanup.
 
+#### DVS ASIO runtime failure is not represented by Device Registry availability
+
+Новые логи от 30.11.2026 показывают, что при потере доступности DVS
+ASIO Worker при повторном открытии может сообщать
+`Selected ASIO endpoint ... no longer available` и
+`AudioSM::init nChannels is 0`; отдельно зафиксирована остановка native
+callback (`ASIO output callback made no progress for 753 ms`) и завершение
+Worker с `event stream closed unexpectedly`. В отличие от TASCAM US-366,
+в этих DVS логах не обнаружено связанного Windows WASAPI/DirectSound
+endpoint removal event. Поэтому запись ASIO в реестре TaSQ может оставаться
+`Available`, хотя это не доказывает, что Windows считает DVS рабочим.
+
+Ранее красная рамка Cue List зависела от Device Registry availability и
+не учитывала runtime health Audio Worker. Из-за этого ошибка попадала в
+логи, но не всегда отображалась на Cue, маршрутизированных на DVS.
+Подготовлен Runtime Health Indicator Fix1: Cue List дополнительно
+учитывает `EndpointLost` / `EndpointRecoveryFailed`, а runtime issue
+снимается после `EndpointRecovered`. Изменение пока не прошло Windows
+проверку и не считается принятым.
+
+В приложенных сессиях `affected_cues=0` зафиксировано после `Stop All`,
+когда активных Cue owners уже не было. Это не подтверждает потерю
+активного Cue Error update; отдельная проверка должна подтвердить
+красную рамку на остановленных Cue, назначенных на DVS.
+В той же сессии автоматические пять попыток закончились в
+17:20:49.728. В приложенных логах нет последующего Windows Core Audio
+arrival event для DVS. Пользовательский GO поступил в 17:21:22.869,
+`EndpointRecovered` пришёл в 17:21:23.860, а фактический старт Cue —
+в 17:21:23.893. Это примерно 991 ms от GO до Worker recovery и около
+1.02 s до audio start. Следующий GO после восстановления Worker
+(17:21:35.599) дал фактический старт около 19 ms спустя. Значит,
+наблюдаемая задержка связана с тем, что GO запускает новый Worker recovery
+cycle после исчерпания попыток, а не с постоянной задержкой каждого Cue.
+
+Текущий 60-секундный fallback сканирует WASAPI/DirectSound, но намеренно
+не переинициализирует ASIO host. Для DVS без Windows arrival event
+автоматическое обнаружение возвращения после пяти попыток остаётся
+открытым. Нужно отдельно спроектировать безопасный ASIO probe / re-discovery,
+который не конфликтует с другим активным ASIO Worker. Не включать
+периодический ASIO scan без такой защиты.
+
+
 ### 3. Межустройственная синхронизация
 
 Синхронизация между независимыми аудиоустройствами с отдельными
@@ -451,6 +493,47 @@ The user applied `Audio_Recovery_EventDriven_Fix1.patch` and ran `cargo test dev
 This verifies only the selected registry-monitor unit tests. Physical device removal/reconnection, Worker recovery across interfaces, Global Output preservation, isolation of additional outputs, and the no-auto-Resume rule still require manual regression. Generic ASIO device identity/matching remains a separate unresolved task.
 
 The focused test build also emitted a future-incompatible warning at `src/ui/inspector.rs:148` for the `1.0` float literal. That file is outside the Event-Driven Monitor Fix1 patch scope and should be handled as a separate UI cleanup.
+
+#### DVS ASIO runtime failure is not represented by Device Registry availability
+
+The 30 November 2026 logs show DVS recovery attempts reporting
+`Selected ASIO endpoint ... no longer available` and
+`AudioSM::init nChannels is 0`. They also record the native callback stopping
+its progress (`ASIO output callback made no progress for 753 ms`), followed
+by Worker exit with `event stream closed unexpectedly`. Unlike the TASCAM
+US-366 test, these DVS logs do not show a related Windows
+WASAPI/DirectSound endpoint-removal event. TaSQ's ASIO registry record can
+therefore remain `Available`; this does not prove that Windows itself
+considers DVS operational.
+
+Previously, the Cue List red outline depended on Device Registry availability
+and did not include Audio Worker runtime health. The failure was logged, but
+Cues routed to DVS did not always receive the red output-issue outline.
+Runtime Health Indicator Fix1 has been prepared: the Cue List also considers
+`EndpointLost` / `EndpointRecoveryFailed`, and clears the runtime issue after
+`EndpointRecovered`. Windows verification is still pending; this is not yet
+an accepted fix.
+
+In the supplied sessions, `affected_cues=0` occurred after `Stop All`, when no
+active Cue owners remained. This does not prove that an active Cue Error update
+was missed; manual verification must separately confirm that stopped Cues
+routed to DVS receive the red outline.
+In the same session, the five automatic attempts were exhausted at
+17:20:49.728. The supplied logs contain no subsequent Windows Core Audio
+arrival event for DVS. Operator GO arrived at 17:21:22.869,
+`EndpointRecovered` at 17:21:23.860, and actual Cue output started at
+17:21:23.893. That is about 991 ms from GO to Worker recovery and about
+1.02 s to audio start. A later GO after the Worker was ready
+(17:21:35.599) reached actual audio start about 19 ms later. The observed
+delay is therefore associated with GO starting a new Worker recovery cycle
+after the retry budget was exhausted, not a fixed delay on every Cue.
+
+The current 60-second fallback scans WASAPI/DirectSound but intentionally
+does not reinitialize the ASIO host. Automatic DVS rediscovery after the
+five attempts, when no Windows arrival event is reported, remains open.
+A safe ASIO probe / rediscovery path must be designed without conflicting
+with another active ASIO Worker. Do not enable periodic ASIO scanning until
+that protection is designed and tested.
 
 ### 3. Inter-Device Synchronization
 

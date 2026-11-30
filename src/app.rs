@@ -64,6 +64,21 @@ fn unix_micros_now() -> u64 {
 
 const MIDI_OUTPUT_DISCONNECTED_REASON: &str = "No selected MIDI output device is connected";
 
+fn audio_endpoint_runtime_key(backend: AudioBackend, endpoint_id: &str) -> String {
+    format!("{}::{}", backend.short_label(), endpoint_id)
+}
+
+fn audio_endpoint_runtime_issue<'a>(
+    issues: &'a HashMap<String, String>,
+    backend: AudioBackend,
+    endpoint_id: Option<&str>,
+) -> Option<&'a str> {
+    let endpoint_id = endpoint_id?;
+    issues
+        .get(&audio_endpoint_runtime_key(backend, endpoint_id))
+        .map(String::as_str)
+}
+
 /// Convert the operator-facing integer percentage to the linear gain used by the DSP.
 fn master_volume_linear_gain(percent: u8) -> f32 {
     f32::from(percent.min(100)) / 100.0
@@ -828,6 +843,10 @@ pub struct TheatreShowCueApp {
     /// True while the global endpoint worker is missing or awaiting recovery.
     /// The worker manager clears this after automatic or manual restoration.
     active_output_needs_reopen: bool,
+    /// Runtime Worker failures supplement Device Registry availability. This
+    /// is required for ASIO endpoints such as DVS that can remain enumerated
+    /// after their native output callback has stopped making progress.
+    runtime_endpoint_issues: HashMap<String, String>,
     midi: MidiInputManager,
     midi_out: MidiOutputManager,
     osc: Option<OscServer>,
@@ -845,6 +864,7 @@ pub struct TheatreShowCueApp {
     report: SessionReport,
     settings: AppSettings,
     settings_open: bool,
+    settings_window_center_on_open: bool,
     settings_tab: SettingsTab,
     hotkey_capture: Option<AppAction>,
     /// Cue-specific keyboard capture is stored by stable Cue ID.
@@ -1169,6 +1189,7 @@ impl TheatreShowCueApp {
             icons,
             device_registry_monitor,
             active_output_needs_reopen: false,
+            runtime_endpoint_issues: HashMap::new(),
             midi,
             midi_out,
             osc,
@@ -1183,6 +1204,7 @@ impl TheatreShowCueApp {
             report: SessionReport::new("Untitled Project"),
             settings,
             settings_open: false,
+            settings_window_center_on_open: false,
             settings_tab: SettingsTab::Audio,
             hotkey_capture: None,
             cue_hotkey_capture: None,
@@ -3016,12 +3038,33 @@ impl TheatreShowCueApp {
         None
     }
 
+    fn cue_runtime_output_issue_for_table(&self, cue: &Cue) -> Option<String> {
+        if !cue_owns_audio_stream(cue) {
+            return None;
+        }
+
+        let (backend, endpoint_id, device_name, _) = self.cue_output_endpoint_context(cue);
+        let issue = audio_endpoint_runtime_issue(
+            &self.runtime_endpoint_issues,
+            backend,
+            endpoint_id.as_deref(),
+        )?;
+
+        Some(format!(
+            "{} — '{}' Audio Worker is unavailable: {}",
+            backend.short_label(),
+            device_name,
+            issue
+        ))
+    }
+
     fn cue_output_issues_for_table(&self) -> HashMap<Uuid, String> {
         self.cue_list
             .cues
             .iter()
             .filter_map(|cue| {
                 self.cue_output_issue_for_table(cue)
+                    .or_else(|| self.cue_runtime_output_issue_for_table(cue))
                     .map(|reason| (cue.id, reason))
             })
             .collect()
@@ -8089,6 +8132,8 @@ impl TheatreShowCueApp {
         }
 
         self.active_output_needs_reopen = false;
+        self.runtime_endpoint_issues
+            .remove(&audio_endpoint_runtime_key(backend, endpoint_id));
         let active_device_name = self.audio.current_device.clone();
         for cue in &mut self.cue_list.cues {
             let cue_backend = cue
@@ -8304,14 +8349,19 @@ impl TheatreShowCueApp {
                     .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(42));
             });
 
-        egui::Window::new("Theatre Show Cue Settings")
+        let centered_pos = screen_rect.center() - egui::vec2(410.0, 290.0);
+        let mut settings_window = egui::Window::new("Theatre Show Cue Settings")
             .open(&mut is_open)
+            .default_pos(centered_pos)
             .default_size([820.0, 580.0])
             // No forced minimum or maximum: if content does not fit, scroll it.
             .resizable(true)
             .order(egui::Order::Foreground)
-            .frame(egui::Frame::window(&ctx.style()).fill(Theme::bg_panel()))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::window(&ctx.style()).fill(Theme::bg_panel()));
+        if self.settings_window_center_on_open {
+            settings_window = settings_window.current_pos(centered_pos);
+        }
+        settings_window.show(ctx, |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("settings_tab_strip")
                     .auto_shrink([false, true])
@@ -9225,67 +9275,91 @@ impl TheatreShowCueApp {
                         default_pair[0] = default_pair[0].min(output_count - 1);
                         default_pair[1] = default_pair[1].min(output_count - 1);
                         let mut default_pair_changed = false;
-                        ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [142.0, 28.0],
-                                egui::Label::new("Default stereo pair"),
-                            );
-                            if ui
-                                .add_sized(
-                                    [174.0, 28.0],
-                                    egui::Button::new("Use TaSQ Output 1/2")
-                                        .fill(Theme::button_bg()),
-                                )
-                                .clicked()
-                            {
-                                if output_order.len() >= 2 {
+                        ui.with_layout(
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add_sized(
+                                    [142.0, 28.0],
+                                    egui::Label::new("Default stereo pair"),
+                                );
+                                if ui
+                                    .add_sized(
+                                        [174.0, 28.0],
+                                        egui::Button::new("Use TaSQ Output 1/2")
+                                            .fill(Theme::button_bg()),
+                                    )
+                                    .clicked()
+                                    && output_order.len() >= 2
+                                {
                                     default_pair = [0, 1];
                                     default_pair_changed = true;
                                 }
-                            }
-                            ui.add_sized([18.0, 26.0], egui::Label::new("L"));
-                            Theme::input_scope(ui, |ui| {
-                                egui::ComboBox::from_id_salt((
-                                "default_output_left",
-                                output.clone(),
-                            ))
-                            .width(180.0)
-                            .selected_text(
-                                logical_pair_options
-                                    .get(default_pair[0])
-                                    .map(|(_, label)| label.as_str())
-                                    .unwrap_or("Output 1"),
-                            )
-                            .show_ui(ui, |ui| {
-                                for (index, label) in &logical_pair_options {
-                                    default_pair_changed |= ui
-                                        .selectable_value(&mut default_pair[0], *index, label)
-                                        .changed();
-                                }
-                            });
-                            });
-                            ui.add_sized([18.0, 26.0], egui::Label::new("R"));
-                            Theme::input_scope(ui, |ui| {
-                                egui::ComboBox::from_id_salt((
-                                "default_output_right",
-                                output.clone(),
-                            ))
-                            .width(180.0)
-                            .selected_text(
-                                logical_pair_options
-                                    .get(default_pair[1])
-                                    .map(|(_, label)| label.as_str())
-                                    .unwrap_or("Output 1"),
-                            )
-                            .show_ui(ui, |ui| {
-                                for (index, label) in &logical_pair_options {
-                                    default_pair_changed |= ui
-                                        .selectable_value(&mut default_pair[1], *index, label)
-                                        .changed();
-                                }
-                            });
-                            });
-                        });
+
+                                ui.add_sized([18.0, 28.0], egui::Label::new("L"));
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(180.0, 28.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        Theme::input_scope(ui, |ui| {
+                                            egui::ComboBox::from_id_salt((
+                                                "default_output_left",
+                                                output.clone(),
+                                            ))
+                                            .width(180.0)
+                                            .selected_text(
+                                                logical_pair_options
+                                                    .get(default_pair[0])
+                                                    .map(|(_, label)| label.as_str())
+                                                    .unwrap_or("Output 1"),
+                                            )
+                                            .show_ui(ui, |ui| {
+                                                for (index, label) in &logical_pair_options {
+                                                    default_pair_changed |= ui
+                                                        .selectable_value(
+                                                            &mut default_pair[0],
+                                                            *index,
+                                                            label,
+                                                        )
+                                                        .changed();
+                                                }
+                                            });
+                                        });
+                                    },
+                                );
+
+                                ui.add_sized([18.0, 28.0], egui::Label::new("R"));
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(180.0, 28.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        Theme::input_scope(ui, |ui| {
+                                            egui::ComboBox::from_id_salt((
+                                                "default_output_right",
+                                                output.clone(),
+                                            ))
+                                            .width(180.0)
+                                            .selected_text(
+                                                logical_pair_options
+                                                    .get(default_pair[1])
+                                                    .map(|(_, label)| label.as_str())
+                                                    .unwrap_or("Output 1"),
+                                            )
+                                            .show_ui(ui, |ui| {
+                                                for (index, label) in &logical_pair_options {
+                                                    default_pair_changed |= ui
+                                                        .selectable_value(
+                                                            &mut default_pair[1],
+                                                            *index,
+                                                            label,
+                                                        )
+                                                        .changed();
+                                                }
+                                            });
+                                        });
+                                    },
+                                );
+                            },
+                        );
                         if default_pair_changed {
                             if output_count > 1 && default_pair[0] == default_pair[1] {
                                 default_pair[1] = (default_pair[0] + 1) % output_count;
@@ -9772,6 +9846,7 @@ impl TheatreShowCueApp {
                     });
             });
         self.settings_open = is_open;
+        self.settings_window_center_on_open = false;
         if !is_open {
             self.hotkey_capture = None;
             self.cue_hotkey_capture = None;
@@ -10011,6 +10086,7 @@ impl TheatreShowCueApp {
                 }
                 ui.separator();
                 if ui.button("Settings…").clicked() {
+                    self.settings_window_center_on_open = true;
                     self.settings_open = true;
                     ui.close_menu();
                 }
@@ -10851,6 +10927,10 @@ impl eframe::App for TheatreShowCueApp {
                     is_global,
                     affected_cues,
                 } => {
+                    self.runtime_endpoint_issues.insert(
+                        audio_endpoint_runtime_key(backend, &endpoint_id),
+                        "Audio Worker reported that the endpoint was disconnected.".to_string(),
+                    );
                     self.performance_monitor.record_audio_worker_lost();
                     if is_global
                         && backend == self.audio.backend
@@ -10882,6 +10962,11 @@ impl eframe::App for TheatreShowCueApp {
                     metadata,
                     is_global,
                 } => {
+                    self.runtime_endpoint_issues
+                        .remove(&audio_endpoint_runtime_key(
+                            metadata.backend,
+                            &metadata.current_device_id,
+                        ));
                     self.performance_monitor.record_audio_worker_recovered();
                     if is_global
                         && metadata.backend == self.audio.backend
@@ -10908,6 +10993,10 @@ impl eframe::App for TheatreShowCueApp {
                     error,
                     retry_scheduled,
                 } => {
+                    self.runtime_endpoint_issues.insert(
+                        audio_endpoint_runtime_key(backend, &endpoint_id),
+                        error.clone(),
+                    );
                     self.performance_monitor
                         .record_audio_worker_recovery_failed();
                     if is_global
@@ -11415,6 +11504,7 @@ impl eframe::App for TheatreShowCueApp {
                                             .on_hover_text("Settings")
                                             .clicked()
                                             {
+                                                self.settings_window_center_on_open = true;
                                                 self.settings_open = true;
                                             }
                                             if icon_button(
@@ -12825,6 +12915,51 @@ mod project_close_snapshot_tests {
             .expect("edited project snapshot serializes");
 
         assert_ne!(saved, current);
+    }
+}
+
+#[cfg(test)]
+mod runtime_endpoint_issue_tests {
+    use super::{audio_endpoint_runtime_issue, audio_endpoint_runtime_key};
+    use crate::config::AudioBackend;
+    use std::collections::HashMap;
+
+    #[test]
+    fn asio_worker_failure_is_visible_even_when_virtual_endpoint_remains_enumerated() {
+        let endpoint_id = "asio:Dante Virtual Soundcard (x64)";
+        let key = audio_endpoint_runtime_key(AudioBackend::Asio, endpoint_id);
+        let mut issues = HashMap::new();
+        issues.insert(
+            key,
+            "Audio Worker health failure: event stream closed unexpectedly".to_string(),
+        );
+
+        assert_eq!(
+            audio_endpoint_runtime_issue(&issues, AudioBackend::Asio, Some(endpoint_id)),
+            Some("Audio Worker health failure: event stream closed unexpectedly")
+        );
+    }
+
+    #[test]
+    fn runtime_endpoint_issue_is_scoped_by_backend_and_stable_endpoint_id() {
+        let endpoint_id = "asio:Dante Virtual Soundcard (x64)";
+        let mut issues = HashMap::new();
+        issues.insert(
+            audio_endpoint_runtime_key(AudioBackend::Asio, endpoint_id),
+            "ASIO stream is unavailable".to_string(),
+        );
+
+        assert!(
+            audio_endpoint_runtime_issue(&issues, AudioBackend::Wasapi, Some(endpoint_id))
+                .is_none()
+        );
+        assert!(audio_endpoint_runtime_issue(
+            &issues,
+            AudioBackend::Asio,
+            Some("asio:US-322 / US-366")
+        )
+        .is_none());
+        assert!(audio_endpoint_runtime_issue(&issues, AudioBackend::Asio, None).is_none());
     }
 }
 

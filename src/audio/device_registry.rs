@@ -148,7 +148,7 @@ mod windows_endpoint_notifications {
                 ),
                 // A refresh is already pending. Do not log every duplicate event
                 // in a Windows notification burst; the resulting scan is logged once.
-                Err(TrySendError::Full(_)) => {},
+                Err(TrySendError::Full(_)) => {}
                 Err(TrySendError::Disconnected(_)) => warn!(
                     "Windows Core Audio notification received: {}; registry monitor is unavailable",
                     event_name
@@ -851,10 +851,7 @@ pub struct DeviceRegistryMonitor {
 }
 
 impl DeviceRegistryMonitor {
-    pub fn spawn(
-        scanner: fn() -> DeviceScanResult,
-        fallback_interval: Duration,
-    ) -> Self {
+    pub fn spawn(scanner: fn() -> DeviceScanResult, fallback_interval: Duration) -> Self {
         let (request_tx, request_rx) = bounded::<()>(1);
         let (result_tx, result_rx) = bounded::<DeviceScanResult>(1);
         let stale_result_rx = result_rx.clone();
@@ -983,8 +980,8 @@ impl Drop for DeviceRegistryMonitor {
 #[cfg(test)]
 mod tests {
     use super::{
-        publish_latest_scan_result, shares_hardware_model_token, AudioEndpoint,
-        DeviceAvailability, DeviceRegistry, DeviceRegistryMonitor, DeviceScanResult,
+        publish_latest_scan_result, shares_hardware_model_token, AudioEndpoint, DeviceAvailability,
+        DeviceRegistry, DeviceRegistryMonitor, DeviceScanResult,
     };
     use crate::config::AudioBackend;
     use crossbeam_channel::bounded;
@@ -1324,8 +1321,7 @@ mod tests {
     #[test]
     fn monitor_does_not_run_two_second_reconnect_polling() {
         NO_FAST_SCAN_COUNT.store(0, Ordering::SeqCst);
-        let monitor =
-            DeviceRegistryMonitor::spawn(no_fast_scan_counter, Duration::from_secs(60));
+        let monitor = DeviceRegistryMonitor::spawn(no_fast_scan_counter, Duration::from_secs(60));
         assert!(wait_for_scan_count(
             &NO_FAST_SCAN_COUNT,
             1,
@@ -1358,8 +1354,7 @@ mod tests {
     #[test]
     fn explicit_refresh_request_triggers_an_immediate_scan() {
         EVENT_SCAN_COUNT.store(0, Ordering::SeqCst);
-        let monitor =
-            DeviceRegistryMonitor::spawn(event_scan_counter, Duration::from_secs(60));
+        let monitor = DeviceRegistryMonitor::spawn(event_scan_counter, Duration::from_secs(60));
         assert!(wait_for_scan_count(
             &EVENT_SCAN_COUNT,
             1,
@@ -1378,8 +1373,7 @@ mod tests {
     #[test]
     fn event_refresh_restarts_the_fallback_deadline() {
         RESET_SCAN_COUNT.store(0, Ordering::SeqCst);
-        let monitor =
-            DeviceRegistryMonitor::spawn(reset_scan_counter, Duration::from_secs(1));
+        let monitor = DeviceRegistryMonitor::spawn(reset_scan_counter, Duration::from_secs(1));
         assert!(wait_for_scan_count(
             &RESET_SCAN_COUNT,
             1,

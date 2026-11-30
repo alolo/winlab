@@ -69,7 +69,7 @@ callback over-budget события в этом тесте не зарегист
 Следующие возможности не следует считать доступными в текущей
 Preview-сборке:
 
--   [~] **Windows Audio Device Recovery monitor** --- событийное обновление реестра через `IMMNotificationClient`; двухсекундный reconnect polling удалён, резервное сканирование с интервалом 60 секунд сохранено. Focused Windows tests: 14 passed, 0 failed. Физический hot-plug, полная suite и восстановление всех типов ASIO-драйверов ещё не подтверждены.
+-   [~] **Windows Audio Device Recovery monitor** --- событийное обновление реестра через `IMMNotificationClient`; двухсекундный reconnect polling удалён, резервное сканирование с интервалом 60 секунд сохранено. Runtime Worker health также отражается красной рамкой в Cue List для всех Audio Cue на проблемном endpoint, даже если ASIO endpoint остаётся в inventory как Available; восстановление индикатора привязано к `EndpointRecovered`. Runtime Health Indicator Fix1 подготовлен, но Windows tests и ручная проверка DVS/TASCAM ещё не выполнены. Автоматическое обнаружение возвращения DVS после исчерпания пяти попыток также остаётся открытым: текущий 60-секундный fallback не сканирует ASIO. Focused Windows tests Event-Driven Monitor Fix1: 14 passed, 0 failed.
 -   [~] **Sparse Runtime / Production ASIO Bridge** --- интеграция
     production playback выполнена в Stage 4.3b2. Windows-проверка:
     348 passed, 0 failed, 2 intentionally ignored; `cargo check` и
@@ -241,7 +241,7 @@ performance on every system.
 The following features should not be considered available in the current
 Preview build:
 
--   [~] **Windows Audio Device Recovery monitor** --- event-driven registry refresh through `IMMNotificationClient`; the two-second reconnect polling loop has been removed and the 60-second fallback scan remains. Focused Windows tests: 14 passed, 0 failed. Physical hot-plug, the full test suite, and recovery across all ASIO driver implementations are not yet confirmed.
+-   [~] **Windows Audio Device Recovery monitor** --- event-driven registry refresh through `IMMNotificationClient`; the two-second reconnect polling loop has been removed and the 60-second fallback scan remains. Runtime Worker health is also surfaced as a red Cue List outline for Audio Cues routed to a failed endpoint, even when an ASIO endpoint remains enumerated as Available; the indicator clears on `EndpointRecovered`. Runtime Health Indicator Fix1 is prepared, but Windows tests and manual DVS/TASCAM verification are pending. Automatic DVS rediscovery after the five attempts are exhausted also remains open because the current 60-second fallback does not scan ASIO. Focused Event-Driven Monitor Fix1 tests: 14 passed, 0 failed.
 -   [~] **Sparse Runtime / Production ASIO Bridge** --- production
     playback integration was implemented in Stage 4.3b2. Windows validation:
     348 passed, 0 failed, 2 intentionally ignored; `cargo check` and
