@@ -146,10 +146,9 @@ mod windows_endpoint_notifications {
                     "Windows Core Audio notification received: {}; refresh queued",
                     event_name
                 ),
-                Err(TrySendError::Full(_)) => debug!(
-                    "Windows Core Audio notification received: {}; refresh already queued",
-                    event_name
-                ),
+                // A refresh is already pending. Do not log every duplicate event
+                // in a Windows notification burst; the resulting scan is logged once.
+                Err(TrySendError::Full(_)) => {},
                 Err(TrySendError::Disconnected(_)) => warn!(
                     "Windows Core Audio notification received: {}; registry monitor is unavailable",
                     event_name
@@ -779,59 +778,6 @@ impl DeviceRegistry {
     }
 }
 
-/// A Windows endpoint that has been seen at least once by the registry monitor.
-/// `present` is updated only when that endpoint's backend scan completed.
-#[derive(Debug, Clone)]
-struct KnownEndpointPresence {
-    backend: AudioBackend,
-    id: String,
-    present: bool,
-}
-
-const RECONNECT_WATCH_INTERVAL: Duration = Duration::from_secs(2);
-
-/// Update the monitor's known Windows endpoint inventory and return the number
-/// of previously-known endpoints that are still missing. Failed backend scans
-/// leave their previous presence state unchanged.
-fn update_known_endpoint_presence(
-    known_endpoints: &mut Vec<KnownEndpointPresence>,
-    scan: &DeviceScanResult,
-) -> usize {
-    for backend in &scan.completed_backends {
-        for known in known_endpoints
-            .iter_mut()
-            .filter(|known| known.backend == *backend)
-        {
-            known.present = scan
-                .endpoints
-                .iter()
-                .any(|endpoint| endpoint.backend == *backend && endpoint.id == known.id);
-        }
-
-        for endpoint in scan
-            .endpoints
-            .iter()
-            .filter(|endpoint| endpoint.backend == *backend)
-        {
-            if !known_endpoints
-                .iter()
-                .any(|known| known.backend == *backend && known.id == endpoint.id)
-            {
-                known_endpoints.push(KnownEndpointPresence {
-                    backend: *backend,
-                    id: endpoint.id.clone(),
-                    present: true,
-                });
-            }
-        }
-    }
-
-    known_endpoints
-        .iter()
-        .filter(|known| !known.present)
-        .count()
-}
-
 /// Publish the newest registry snapshot. If the UI has not consumed an older
 /// snapshot yet, discard that stale snapshot and replace it with the latest
 /// one instead of losing a reconnect/disconnect transition until the 60s scan.
@@ -891,10 +837,12 @@ fn publish_latest_scan_result(
 }
 
 /// Event-driven Windows endpoint monitoring with a low-frequency fallback.
-/// During a known endpoint outage, a lightweight WASAPI/DirectSound reconnect
-/// watch runs every two seconds. ASIO host enumeration is never part of this
-/// watch. Native enumeration always runs on this background thread, never on
-/// the GUI thread, COM notification callback, or audio-render callback.
+/// Windows Core Audio notifications trigger an immediate scan. The fallback
+/// interval remains unchanged during an outage; no faster reconnect polling is
+/// started. ASIO host enumeration is intentionally excluded from hot-plug scans
+/// to avoid repeatedly initializing vendor drivers while streams may be active.
+/// Native enumeration always runs on this background thread, never on the GUI
+/// thread, COM notification callback, or audio-render callback.
 pub struct DeviceRegistryMonitor {
     request_tx: Sender<()>,
     result_rx: Receiver<DeviceScanResult>,
@@ -906,7 +854,6 @@ impl DeviceRegistryMonitor {
     pub fn spawn(
         scanner: fn() -> DeviceScanResult,
         fallback_interval: Duration,
-        initial_endpoints: Vec<AudioEndpoint>,
     ) -> Self {
         let (request_tx, request_rx) = bounded::<()>(1);
         let (result_tx, result_rx) = bounded::<DeviceScanResult>(1);
@@ -934,30 +881,10 @@ impl DeviceRegistryMonitor {
         thread::Builder::new()
             .name("audio-device-registry".to_string())
             .spawn(move || {
-                let mut known_endpoints: Vec<KnownEndpointPresence> = initial_endpoints
-                    .into_iter()
-                    .filter(|endpoint| {
-                        matches!(
-                            endpoint.backend,
-                            AudioBackend::Wasapi | AudioBackend::DirectSound
-                        )
-                    })
-                    .map(|endpoint| {
-                        let present = endpoint.is_available();
-                        KnownEndpointPresence {
-                            backend: endpoint.backend,
-                            id: endpoint.id,
-                            present,
-                        }
-                    })
-                    .collect();
-                let mut reconnect_watch_active = known_endpoints.iter().any(|known| !known.present);
-                let mut next_fallback = Instant::now()
-                    + if reconnect_watch_active {
-                        RECONNECT_WATCH_INTERVAL
-                    } else {
-                        fallback_interval
-                    };
+                // An unavailable endpoint does not shorten the fallback interval.
+                // On Windows, IMMNotificationClient is the primary reconnect trigger;
+                // this timer is only a low-frequency safety net for missed events.
+                let mut next_fallback = Instant::now() + fallback_interval;
 
                 loop {
                     let wait = next_fallback.saturating_duration_since(Instant::now());
@@ -979,24 +906,6 @@ impl DeviceRegistryMonitor {
                                 result.completed_backends.len(),
                                 result.errors.len()
                             );
-                            let missing_count =
-                                update_known_endpoint_presence(&mut known_endpoints, &result);
-                            let next_watch_active = missing_count > 0;
-                            if next_watch_active != reconnect_watch_active {
-                                if next_watch_active {
-                                    info!(
-                                        "Audio endpoint reconnect watch enabled: {} known Windows endpoint(s) unavailable; probing WASAPI/DirectSound every {}s (ASIO host enumeration remains disabled)",
-                                        missing_count,
-                                        RECONNECT_WATCH_INTERVAL.as_secs()
-                                    );
-                                } else {
-                                    info!(
-                                        "Audio endpoint reconnect watch disabled: all previously-known Windows endpoints are present; fallback interval restored to {}s",
-                                        fallback_interval.as_secs()
-                                    );
-                                }
-                                reconnect_watch_active = next_watch_active;
-                            }
                             if !publish_latest_scan_result(
                                 &result_tx,
                                 &stale_result_rx,
@@ -1005,56 +914,29 @@ impl DeviceRegistryMonitor {
                             ) {
                                 break;
                             }
-                            next_fallback = Instant::now()
-                                + if reconnect_watch_active {
-                                    RECONNECT_WATCH_INTERVAL
-                                } else {
-                                    fallback_interval
-                                };
+                            // Coalesced Windows notifications trigger one immediate scan.
+                            // The safety-net timer then returns to its normal interval.
+                            next_fallback = Instant::now() + fallback_interval;
                         }
                         default(wait) => {
                             let scan_started = Instant::now();
                             let result = scanner();
                             debug!(
-                                "{} audio device scan completed in {:.2} ms: {} endpoint(s), {} completed backend(s), {} error(s)",
-                                if reconnect_watch_active { "Reconnect-watch" } else { "Fallback" },
+                                "Fallback audio device scan completed in {:.2} ms: {} endpoint(s), {} completed backend(s), {} error(s)",
                                 scan_started.elapsed().as_secs_f64() * 1_000.0,
                                 result.endpoints.len(),
                                 result.completed_backends.len(),
                                 result.errors.len()
                             );
-                            let missing_count =
-                                update_known_endpoint_presence(&mut known_endpoints, &result);
-                            let next_watch_active = missing_count > 0;
-                            if next_watch_active != reconnect_watch_active {
-                                if next_watch_active {
-                                    info!(
-                                        "Audio endpoint reconnect watch enabled: {} known Windows endpoint(s) unavailable; probing WASAPI/DirectSound every {}s (ASIO host enumeration remains disabled)",
-                                        missing_count,
-                                        RECONNECT_WATCH_INTERVAL.as_secs()
-                                    );
-                                } else {
-                                    info!(
-                                        "Audio endpoint reconnect watch disabled: all previously-known Windows endpoints are present; fallback interval restored to {}s",
-                                        fallback_interval.as_secs()
-                                    );
-                                }
-                                reconnect_watch_active = next_watch_active;
-                            }
                             if !publish_latest_scan_result(
                                 &result_tx,
                                 &stale_result_rx,
                                 result,
-                                if reconnect_watch_active { "reconnect-watch" } else { "fallback" },
+                                "fallback",
                             ) {
                                 break;
                             }
-                            next_fallback = Instant::now()
-                                + if reconnect_watch_active {
-                                    RECONNECT_WATCH_INTERVAL
-                                } else {
-                                    fallback_interval
-                                };
+                            next_fallback = Instant::now() + fallback_interval;
                         }
                     }
                 }
@@ -1101,11 +983,14 @@ impl Drop for DeviceRegistryMonitor {
 #[cfg(test)]
 mod tests {
     use super::{
-        publish_latest_scan_result, shares_hardware_model_token, update_known_endpoint_presence,
-        AudioEndpoint, DeviceAvailability, DeviceRegistry, DeviceScanResult, KnownEndpointPresence,
+        publish_latest_scan_result, shares_hardware_model_token, AudioEndpoint,
+        DeviceAvailability, DeviceRegistry, DeviceRegistryMonitor, DeviceScanResult,
     };
     use crate::config::AudioBackend;
     use crossbeam_channel::bounded;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     fn endpoint(
         id: &str,
@@ -1400,41 +1285,125 @@ mod tests {
         assert!(registry.find_available_by_id("asio:tascam-two").is_some());
     }
 
+    static NO_FAST_SCAN_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static FALLBACK_SCAN_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static EVENT_SCAN_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static RESET_SCAN_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    fn no_fast_scan_counter() -> DeviceScanResult {
+        NO_FAST_SCAN_COUNT.fetch_add(1, Ordering::SeqCst);
+        DeviceScanResult::default()
+    }
+
+    fn fallback_scan_counter() -> DeviceScanResult {
+        FALLBACK_SCAN_COUNT.fetch_add(1, Ordering::SeqCst);
+        DeviceScanResult::default()
+    }
+
+    fn event_scan_counter() -> DeviceScanResult {
+        EVENT_SCAN_COUNT.fetch_add(1, Ordering::SeqCst);
+        DeviceScanResult::default()
+    }
+
+    fn reset_scan_counter() -> DeviceScanResult {
+        RESET_SCAN_COUNT.fetch_add(1, Ordering::SeqCst);
+        DeviceScanResult::default()
+    }
+
+    fn wait_for_scan_count(counter: &AtomicUsize, expected: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if counter.load(Ordering::SeqCst) >= expected {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        counter.load(Ordering::SeqCst) >= expected
+    }
+
     #[test]
-    fn reconnect_watch_stays_active_after_retry_window_until_endpoint_returns() {
-        let mut known = vec![KnownEndpointPresence {
-            backend: AudioBackend::Wasapi,
-            id: "wasapi:{TASCAM}".to_string(),
-            present: true,
-        }];
+    fn monitor_does_not_run_two_second_reconnect_polling() {
+        NO_FAST_SCAN_COUNT.store(0, Ordering::SeqCst);
+        let monitor =
+            DeviceRegistryMonitor::spawn(no_fast_scan_counter, Duration::from_secs(60));
+        assert!(wait_for_scan_count(
+            &NO_FAST_SCAN_COUNT,
+            1,
+            Duration::from_secs(2)
+        ));
 
-        let disconnected = DeviceScanResult {
-            endpoints: Vec::new(),
-            completed_backends: vec![AudioBackend::Wasapi],
-            errors: Vec::new(),
-        };
-        assert_eq!(update_known_endpoint_presence(&mut known, &disconnected), 1);
+        // The old reconnect-watch path performed another scan after ~2 seconds.
+        thread::sleep(Duration::from_millis(2_200));
+        assert_eq!(
+            NO_FAST_SCAN_COUNT.load(Ordering::SeqCst),
+            1,
+            "the monitor must not start a two-second reconnect polling loop"
+        );
+        drop(monitor);
+    }
 
-        // A failed scan must not clear the known-unavailable state.
-        let failed = DeviceScanResult {
-            endpoints: Vec::new(),
-            completed_backends: Vec::new(),
-            errors: vec!["temporary WASAPI failure".to_string()],
-        };
-        assert_eq!(update_known_endpoint_presence(&mut known, &failed), 1);
+    #[test]
+    fn configured_fallback_interval_remains_active() {
+        FALLBACK_SCAN_COUNT.store(0, Ordering::SeqCst);
+        let monitor =
+            DeviceRegistryMonitor::spawn(fallback_scan_counter, Duration::from_millis(200));
+        assert!(wait_for_scan_count(
+            &FALLBACK_SCAN_COUNT,
+            2,
+            Duration::from_secs(2)
+        ));
+        drop(monitor);
+    }
 
-        let reconnected = DeviceScanResult {
-            endpoints: vec![endpoint(
-                "wasapi:{TASCAM}",
-                AudioBackend::Wasapi,
-                "Speakers (TASCAM)",
-                2,
-                vec![2],
-            )],
-            completed_backends: vec![AudioBackend::Wasapi],
-            errors: Vec::new(),
-        };
-        assert_eq!(update_known_endpoint_presence(&mut known, &reconnected), 0);
+    #[test]
+    fn explicit_refresh_request_triggers_an_immediate_scan() {
+        EVENT_SCAN_COUNT.store(0, Ordering::SeqCst);
+        let monitor =
+            DeviceRegistryMonitor::spawn(event_scan_counter, Duration::from_secs(60));
+        assert!(wait_for_scan_count(
+            &EVENT_SCAN_COUNT,
+            1,
+            Duration::from_secs(2)
+        ));
+
+        monitor.request_refresh();
+        assert!(wait_for_scan_count(
+            &EVENT_SCAN_COUNT,
+            2,
+            Duration::from_secs(1)
+        ));
+        drop(monitor);
+    }
+
+    #[test]
+    fn event_refresh_restarts_the_fallback_deadline() {
+        RESET_SCAN_COUNT.store(0, Ordering::SeqCst);
+        let monitor =
+            DeviceRegistryMonitor::spawn(reset_scan_counter, Duration::from_secs(1));
+        assert!(wait_for_scan_count(
+            &RESET_SCAN_COUNT,
+            1,
+            Duration::from_secs(2)
+        ));
+
+        // Queue an event shortly before the original fallback deadline.
+        thread::sleep(Duration::from_millis(700));
+        monitor.request_refresh();
+        assert!(wait_for_scan_count(
+            &RESET_SCAN_COUNT,
+            2,
+            Duration::from_secs(1)
+        ));
+
+        // The old deadline must not cause a near-immediate third scan.
+        thread::sleep(Duration::from_millis(700));
+        assert_eq!(RESET_SCAN_COUNT.load(Ordering::SeqCst), 2);
+        assert!(wait_for_scan_count(
+            &RESET_SCAN_COUNT,
+            3,
+            Duration::from_secs(1)
+        ));
+        drop(monitor);
     }
 
     #[test]

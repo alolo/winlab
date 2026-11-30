@@ -30,8 +30,9 @@ use crate::ui::{
     audio_log::AudioLogViewer,
     cue_table::{visible_cue_ids, visible_navigation_cue_ids, CueTable, CueTableAction, EditField},
     icons::{
-        icon_button, icon_selectable_label, import_custom_icon, toolbar_icon_colors, IconManager,
-        BUILTIN_ICON_KEYS, TOOLBAR_ICON_ROLES,
+        icon_button, icon_glyph_button, icon_menu_item, icon_selectable_label, import_custom_icon,
+        toolbar_icon_colors, IconManager, BUILTIN_ICON_KEYS, TOOLBAR_BUTTON_SIZE,
+        TOOLBAR_ICON_ROLES,
     },
     inspector::{Inspector, InspectorAction},
     theme::Theme,
@@ -233,6 +234,41 @@ fn next_non_comment_after_in(cues: &[Cue], current_id: Uuid) -> Option<Uuid> {
 
 fn next_auto_cue_in(cues: &[Cue], current_id: Uuid) -> Option<Uuid> {
     next_non_comment_after_in(cues, current_id)
+}
+
+fn has_runtime_audio_error(cue: &Cue) -> bool {
+    matches!(
+        &cue.cue_type,
+        CueType::Audio | CueType::Play { .. } | CueType::Fade { .. }
+    ) && matches!(
+        &cue.state,
+        CueState::Error(message) if !message.starts_with("Preflight validation:")
+    )
+}
+
+/// Collect the consecutive Auto-Continue segment that is dispatched as one
+/// logical launch. The final Cue is included because it is started by the
+/// preceding Cue's Auto-Continue even when its own Continue mode is manual.
+fn auto_continue_preflight_segment_in(cues: &[Cue], start_id: Uuid) -> Vec<Uuid> {
+    let mut segment = Vec::new();
+    let mut current_id = start_id;
+    let mut visited = HashSet::new();
+
+    while visited.insert(current_id) {
+        let Some(cue) = cues.iter().find(|cue| cue.id == current_id) else {
+            break;
+        };
+        segment.push(current_id);
+        if cue.continue_mode != ContinueMode::AutoContinue {
+            break;
+        }
+        let Some(next_id) = next_auto_cue_in(cues, current_id) else {
+            break;
+        };
+        current_id = next_id;
+    }
+
+    segment
 }
 
 fn selection_after_auto_chain_in(cues: &[Cue], start_id: Uuid) -> Option<Uuid> {
@@ -1098,7 +1134,6 @@ impl TheatreShowCueApp {
         let device_registry_monitor = DeviceRegistryMonitor::spawn(
             AudioEngine::scan_hotplug_output_endpoints,
             Duration::from_secs(60),
-            audio.device_registry.snapshot_endpoints(),
         );
 
         let mut midi = MidiInputManager::new_with_preferred(settings.midi_input_port.as_deref());
@@ -1817,20 +1852,118 @@ impl TheatreShowCueApp {
         }
     }
 
-    /// Public trigger boundary. A Group is fully validated before any child can
-    /// start, so a broken child can never leave a partially-running group.
+    /// Public trigger boundary. Validate the complete automatic segment before
+    /// dispatch so a known-bad audio Cue cannot leave a partially-started chain.
     /// Nested automatic chains and groups share the outer launch transaction.
     fn trigger_cue(&mut self, id: Uuid) -> bool {
-        let Some(snapshot) = self.cue_list.find(id).cloned() else {
+        if self.cue_list.find(id).is_none() {
             return false;
-        };
-        if matches!(&snapshot.cue_type, CueType::Group { .. }) && !self.preflight_group(id) {
+        }
+        if !self.preflight_auto_continue_segment(id) {
             return false;
         }
         self.begin_launch_transaction();
         self.trigger_cue_inner(id);
         self.end_launch_transaction();
         true
+    }
+
+    /// Validate every audio-bearing Cue that belongs to the same consecutive
+    /// Auto-Continue launch before sending the first playback command. This is
+    /// deliberately a preflight, not a cross-device runtime transaction: it
+    /// prevents known offline routes and previously failed downstream Cues
+    /// from allowing the healthy part of the chain to start.
+    fn preflight_auto_continue_segment(&mut self, start_id: Uuid) -> bool {
+        let segment = auto_continue_preflight_segment_in(&self.cue_list.cues, start_id);
+        let mut errors = Vec::<(Uuid, String)>::new();
+
+        for (index, cue_id) in segment.iter().copied().enumerate() {
+            let Some(snapshot) = self.cue_list.find(cue_id).cloned() else {
+                continue;
+            };
+
+            if matches!(&snapshot.cue_type, CueType::Group { .. }) {
+                if !self.preflight_group(cue_id) {
+                    return false;
+                }
+            } else if matches!(
+                &snapshot.cue_type,
+                CueType::Audio | CueType::Play { .. } | CueType::Fade { .. }
+            ) {
+                // A Cue already in a runtime Error state is not allowed to
+                // participate in an automatic launch. Preflight-only errors
+                // are re-evaluated below and can clear after the route/file is
+                // corrected; runtime errors require an explicit operator reset.
+                if cue_id != start_id && has_runtime_audio_error(&snapshot) {
+                    if let CueState::Error(message) = &snapshot.state {
+                        errors.push((cue_id, format!("Cue is already in Error state: {message}")));
+                    }
+                }
+
+                let issues = self.preflight_cue_issues(&snapshot);
+                if !issues.is_empty() {
+                    errors.extend(issues.into_iter().map(|reason| (cue_id, reason)));
+                } else if matches!(
+                    &snapshot.state,
+                    CueState::Error(message) if message.starts_with("Preflight validation:")
+                ) {
+                    if let Some(cue) = self.cue_list.find_mut(cue_id) {
+                        cue.state = CueState::Stopped;
+                    }
+                }
+            }
+
+            let is_group_run = matches!(
+                &snapshot.cue_type,
+                CueType::Group {
+                    mode: GroupMode::Playlist | GroupMode::AllCues | GroupMode::Timeline,
+                    ..
+                }
+            );
+            let is_managed_child = self.is_managed_group_child(cue_id)
+                || self.normal_group_boundary_owns_continuation(cue_id);
+            if !should_schedule_auto_continue(
+                &snapshot.continue_mode,
+                self.continuation_suppressed_once.contains(&cue_id),
+                is_managed_child,
+                is_group_run,
+            ) {
+                break;
+            }
+            if let Some(next_id) = segment.get(index + 1).copied() {
+                if self.fade_target_is_next_or_container(cue_id, next_id) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        if errors.is_empty() {
+            return true;
+        }
+
+        for (cue_id, reason) in &errors {
+            warn!(
+                "AUTO_CONTINUE_PREFLIGHT_ERROR: start_cue_id={}, cue_id={}, reason='{}'",
+                start_id, cue_id, reason
+            );
+            if let Some(cue) = self.cue_list.find_mut(*cue_id) {
+                if !matches!(&cue.state, CueState::Error(_)) {
+                    cue.state = CueState::Error(format!("Preflight validation: {reason}"));
+                }
+            }
+        }
+
+        let first_error_id = errors[0].0;
+        self.select_only(first_error_id);
+        self.scroll_to_cue = Some(first_error_id);
+        self.status_msg = format!(
+            "Automatic sequence was not started: {} blocking audio issue(s). First issue: {}",
+            errors.len(),
+            errors[0].1
+        );
+        false
     }
 
     fn preflight_group(&mut self, group_id: Uuid) -> bool {
@@ -1858,7 +1991,9 @@ impl TheatreShowCueApp {
                 group_id, cue_id, reason
             );
             if let Some(cue) = self.cue_list.find_mut(*cue_id) {
-                cue.state = CueState::Error(format!("Preflight validation: {reason}"));
+                if !has_runtime_audio_error(cue) {
+                    cue.state = CueState::Error(format!("Preflight validation: {reason}"));
+                }
             }
         }
 
@@ -1956,8 +2091,17 @@ impl TheatreShowCueApp {
                     "Post-Wait must be between 00:00.00 and 60:00.00".to_string(),
                 ));
             }
-            for reason in self.preflight_cue_issues(child) {
-                errors.push((child.id, reason));
+            if has_runtime_audio_error(child) {
+                if let CueState::Error(message) = &child.state {
+                    errors.push((
+                        child.id,
+                        format!("Cue is already in Error state: {message}"),
+                    ));
+                }
+            } else {
+                for reason in self.preflight_cue_issues(child) {
+                    errors.push((child.id, reason));
+                }
             }
             if matches!(&child.cue_type, CueType::Group { .. }) {
                 self.collect_group_preflight_errors(child.id, recursion_stack, errors);
@@ -1986,6 +2130,13 @@ impl TheatreShowCueApp {
             CueType::Play { target_id } => {
                 if let Some(target_id) = target_id {
                     if let Some(target) = self.cue_list.find(*target_id) {
+                        if has_runtime_audio_error(target) {
+                            if let CueState::Error(message) = &target.state {
+                                issues.push(format!(
+                                    "Play target Cue {target_id} is already in Error state: {message}"
+                                ));
+                            }
+                        }
                         if cue_owns_audio_stream(target) {
                             if target.file_path.as_os_str().is_empty()
                                 || !target.file_path.is_file()
@@ -2082,6 +2233,13 @@ impl TheatreShowCueApp {
                 }
                 if let Some(target_id) = target_id {
                     if let Some(target) = self.cue_list.find(*target_id) {
+                        if has_runtime_audio_error(target) {
+                            if let CueState::Error(message) = &target.state {
+                                issues.push(format!(
+                                    "Fade target Cue {target_id} is already in Error state: {message}"
+                                ));
+                            }
+                        }
                         if cue_owns_audio_stream(target)
                             && (target.file_path.as_os_str().is_empty()
                                 || !target.file_path.is_file())
@@ -9709,6 +9867,83 @@ impl TheatreShowCueApp {
         let recent_projects = self.settings.recent_projects.clone();
         let timeline_context_group = self.timeline_context_group();
         let mut open_recent_path: Option<PathBuf> = None;
+        let menu_icon_context = ui.ctx().clone();
+        let menu_icon_appearance = self.settings.appearance.clone();
+        let menu_icon_color = Theme::text();
+        let cue_menu_icons = [
+            self.icons
+                .texture_id_for_color(
+                    &menu_icon_context,
+                    "audio",
+                    &menu_icon_appearance,
+                    menu_icon_color,
+                )
+                .expect("embedded audio SVG"),
+            self.icons
+                .texture_id_for_color(
+                    &menu_icon_context,
+                    "play",
+                    &menu_icon_appearance,
+                    menu_icon_color,
+                )
+                .expect("embedded play SVG"),
+            self.icons
+                .texture_id_for_color(
+                    &menu_icon_context,
+                    "pause",
+                    &menu_icon_appearance,
+                    menu_icon_color,
+                )
+                .expect("embedded pause SVG"),
+            self.icons
+                .texture_id_for_color(
+                    &menu_icon_context,
+                    "stop",
+                    &menu_icon_appearance,
+                    menu_icon_color,
+                )
+                .expect("embedded stop SVG"),
+            self.icons
+                .texture_id_for_color(
+                    &menu_icon_context,
+                    "fade",
+                    &menu_icon_appearance,
+                    menu_icon_color,
+                )
+                .expect("embedded fade SVG"),
+            self.icons
+                .texture_id_for_color(
+                    &menu_icon_context,
+                    "midi",
+                    &menu_icon_appearance,
+                    menu_icon_color,
+                )
+                .expect("embedded MIDI SVG"),
+            self.icons
+                .texture_id_for_color(
+                    &menu_icon_context,
+                    "osc",
+                    &menu_icon_appearance,
+                    menu_icon_color,
+                )
+                .expect("embedded OSC SVG"),
+            self.icons
+                .texture_id_for_color(
+                    &menu_icon_context,
+                    "group",
+                    &menu_icon_appearance,
+                    menu_icon_color,
+                )
+                .expect("embedded group SVG"),
+            self.icons
+                .texture_id_for_color(
+                    &menu_icon_context,
+                    "comment",
+                    &menu_icon_appearance,
+                    menu_icon_color,
+                )
+                .expect("embedded comment SVG"),
+        ];
 
         egui::menu::bar(ui, |ui| {
             ui.menu_button("File", |ui| {
@@ -9796,23 +10031,23 @@ impl TheatreShowCueApp {
             });
 
             ui.menu_button("Cues", |ui| {
-                if ui.button("🔊 Add Audio File…").clicked() {
+                if icon_menu_item(ui, cue_menu_icons[0], "Add Audio File…").clicked() {
                     self.add_files();
                     ui.close_menu();
                 }
-                if ui.button("▶ Add Play Cue").clicked() {
+                if icon_menu_item(ui, cue_menu_icons[1], "Add Play Cue").clicked() {
                     self.add_typed_cue(CueType::Play { target_id: None });
                     ui.close_menu();
                 }
-                if ui.button("⏸ Add Pause Cue").clicked() {
+                if icon_menu_item(ui, cue_menu_icons[2], "Add Pause Cue").clicked() {
                     self.add_typed_cue(CueType::Pause { target_id: None });
                     ui.close_menu();
                 }
-                if ui.button("⏹ Add Stop Cue").clicked() {
+                if icon_menu_item(ui, cue_menu_icons[3], "Add Stop Cue").clicked() {
                     self.add_typed_cue(CueType::Stop { target_id: None });
                     ui.close_menu();
                 }
-                if ui.button("↗ Add Fade In/Out Cue").clicked() {
+                if icon_menu_item(ui, cue_menu_icons[4], "Add Fade In/Out Cue").clicked() {
                     self.add_typed_cue(CueType::Fade {
                         target_id: None,
                         fade_in: false,
@@ -9824,7 +10059,7 @@ impl TheatreShowCueApp {
                     });
                     ui.close_menu();
                 }
-                if ui.button("🎹 Add MIDI Cue").clicked() {
+                if icon_menu_item(ui, cue_menu_icons[5], "Add MIDI Cue").clicked() {
                     self.add_typed_cue(CueType::Midi {
                         channel: 1,
                         message: MidiMessageKind::NoteOn {
@@ -9835,14 +10070,14 @@ impl TheatreShowCueApp {
                     });
                     ui.close_menu();
                 }
-                if ui.button("📡 Add OSC Cue").clicked() {
+                if icon_menu_item(ui, cue_menu_icons[6], "Add OSC Cue").clicked() {
                     self.add_typed_cue(CueType::Osc {
                         address: "/tasq/event".to_string(),
                         args: Vec::new(),
                     });
                     ui.close_menu();
                 }
-                if ui.button("📁 Add Group Cue").clicked() {
+                if icon_menu_item(ui, cue_menu_icons[7], "Add Group Cue").clicked() {
                     self.add_typed_cue(CueType::Group {
                         mode: GroupMode::Normal,
                         children: Vec::new(),
@@ -9851,7 +10086,7 @@ impl TheatreShowCueApp {
                     });
                     ui.close_menu();
                 }
-                if ui.button("💬 Add Comment Cue").clicked() {
+                if icon_menu_item(ui, cue_menu_icons[8], "Add Comment Cue").clicked() {
                     self.add_typed_cue(CueType::Comment {
                         text: String::new(),
                     });
@@ -11026,8 +11261,33 @@ impl eframe::App for TheatreShowCueApp {
                                 })
                             });
 
-                            // Row one: project title and the exact event currently armed
-                            // by selection. Row two: creation tools, slightly lower.
+                            // Row one: project title/selection with Notes and Settings at
+                            // the upper-right. Row two: the creation toolbar, vertically
+                            // balanced between the title row and the Cue List.
+                            let icon_context = ui.ctx().clone();
+                            let icon_appearance = self.settings.appearance.clone();
+                            let (button_fill, button_icon_color) =
+                                toolbar_icon_colors(&icon_appearance);
+                            let button_border = Theme::border();
+                            let icon_notes = self
+                                .icons
+                                .texture_id_for_color(
+                                    &icon_context,
+                                    "notes",
+                                    &icon_appearance,
+                                    button_icon_color,
+                                )
+                                .expect("embedded notes SVG");
+                            let icon_settings = self
+                                .icons
+                                .texture_id_for_color(
+                                    &icon_context,
+                                    "settings",
+                                    &icon_appearance,
+                                    button_icon_color,
+                                )
+                                .expect("embedded settings SVG");
+
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.add_space(8.0);
@@ -11138,14 +11398,45 @@ impl eframe::App for TheatreShowCueApp {
                                         );
                                         ui.add_sized([70.0, 20.0], egui::Label::new(""));
                                     }
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if icon_button(
+                                                ui,
+                                                icon_settings,
+                                                egui::vec2(
+                                                    TOOLBAR_BUTTON_SIZE,
+                                                    TOOLBAR_BUTTON_SIZE,
+                                                ),
+                                                button_fill,
+                                                button_border,
+                                            )
+                                            .on_hover_text("Settings")
+                                            .clicked()
+                                            {
+                                                self.settings_open = true;
+                                            }
+                                            if icon_button(
+                                                ui,
+                                                icon_notes,
+                                                egui::vec2(
+                                                    TOOLBAR_BUTTON_SIZE,
+                                                    TOOLBAR_BUTTON_SIZE,
+                                                ),
+                                                button_fill,
+                                                button_border,
+                                            )
+                                            .on_hover_text("Notes sidebar")
+                                            .clicked()
+                                            {
+                                                self.notes_sidebar_open = !self.notes_sidebar_open;
+                                            }
+                                        },
+                                    );
                                 });
 
-                                ui.add_space(3.0);
-                                let icon_context = ui.ctx().clone();
-                                let icon_appearance = self.settings.appearance.clone();
-                                let (button_fill, button_icon_color) =
-                                    toolbar_icon_colors(&icon_appearance);
-                                let button_border = Theme::border();
+                                ui.add_space(6.0);
                                 let icon_audio = self
                                     .icons
                                     .texture_id_for_color(
@@ -11227,165 +11518,111 @@ impl eframe::App for TheatreShowCueApp {
                                         button_icon_color,
                                     )
                                     .expect("embedded comment SVG");
-                                let icon_notes = self
-                                    .icons
-                                    .texture_id_for_color(
-                                        &icon_context,
-                                        "notes",
-                                        &icon_appearance,
-                                        button_icon_color,
-                                    )
-                                    .expect("embedded notes SVG");
-                                let icon_settings = self
-                                    .icons
-                                    .texture_id_for_color(
-                                        &icon_context,
-                                        "settings",
-                                        &icon_appearance,
-                                        button_icon_color,
-                                    )
-                                    .expect("embedded settings SVG");
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     ui.add_space(8.0);
-                                    // 42x42 clickable surface with a 38x38 SVG glyph.
-                                    let button_size = egui::vec2(42.0, 42.0);
-                                    if icon_button(
-                                        ui,
-                                        icon_audio,
-                                        button_size,
-                                        button_fill,
-                                        button_border,
-                                    )
-                                    .on_hover_text("Add audio file(s)")
-                                    .clicked()
-                                    {
-                                        self.add_files();
-                                    }
-                                    if icon_button(
-                                        ui,
-                                        icon_play,
-                                        button_size,
-                                        button_fill,
-                                        button_border,
-                                    )
-                                    .on_hover_text("Add Play cue")
-                                    .clicked()
-                                    {
-                                        self.add_typed_cue(CueType::Play { target_id: None });
-                                    }
-                                    if icon_button(
-                                        ui,
-                                        icon_pause,
-                                        button_size,
-                                        button_fill,
-                                        button_border,
-                                    )
-                                    .on_hover_text("Add Pause cue")
-                                    .clicked()
-                                    {
-                                        self.add_typed_cue(CueType::Pause { target_id: None });
-                                    }
-                                    if icon_button(
-                                        ui,
-                                        icon_stop,
-                                        button_size,
-                                        button_fill,
-                                        button_border,
-                                    )
-                                    .on_hover_text("Add Stop cue")
-                                    .clicked()
-                                    {
-                                        self.add_typed_cue(CueType::Stop { target_id: None });
-                                    }
-                                    if icon_button(
-                                        ui,
-                                        icon_fade,
-                                        button_size,
-                                        button_fill,
-                                        button_border,
-                                    )
-                                    .on_hover_text("Add Fade cue")
-                                    .clicked()
-                                    {
-                                        self.add_typed_cue(CueType::Fade {
-                                            target_id: None,
-                                            fade_in: false,
-                                            duration_secs: 3.0,
-                                            stop_on_finish: true,
-                                            target_volume: None,
-                                            fade_curve: FadeCurve::Linear,
-                                            custom_fade_points: vec![[0.0, 0.0], [1.0, 1.0]],
+                                    // Cue creation controls share one static background surface.
+                                    let button_size =
+                                        egui::vec2(TOOLBAR_BUTTON_SIZE, TOOLBAR_BUTTON_SIZE);
+                                    egui::Frame::group(ui.style())
+                                        .fill(button_fill)
+                                        .stroke(egui::Stroke::new(1.0_f32, button_border))
+                                        .inner_margin(egui::Margin::same(2_i8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 2.0;
+                                                if icon_glyph_button(ui, icon_audio, button_size)
+                                                    .on_hover_text("Add audio file(s)")
+                                                    .clicked()
+                                                {
+                                                    self.add_files();
+                                                }
+                                                if icon_glyph_button(ui, icon_play, button_size)
+                                                    .on_hover_text("Add Play cue")
+                                                    .clicked()
+                                                {
+                                                    self.add_typed_cue(CueType::Play {
+                                                        target_id: None,
+                                                    });
+                                                }
+                                                if icon_glyph_button(ui, icon_pause, button_size)
+                                                    .on_hover_text("Add Pause cue")
+                                                    .clicked()
+                                                {
+                                                    self.add_typed_cue(CueType::Pause {
+                                                        target_id: None,
+                                                    });
+                                                }
+                                                if icon_glyph_button(ui, icon_stop, button_size)
+                                                    .on_hover_text("Add Stop cue")
+                                                    .clicked()
+                                                {
+                                                    self.add_typed_cue(CueType::Stop {
+                                                        target_id: None,
+                                                    });
+                                                }
+                                                if icon_glyph_button(ui, icon_fade, button_size)
+                                                    .on_hover_text("Add Fade cue")
+                                                    .clicked()
+                                                {
+                                                    self.add_typed_cue(CueType::Fade {
+                                                        target_id: None,
+                                                        fade_in: false,
+                                                        duration_secs: 3.0,
+                                                        stop_on_finish: true,
+                                                        target_volume: None,
+                                                        fade_curve: FadeCurve::Linear,
+                                                        custom_fade_points: vec![
+                                                            [0.0, 0.0],
+                                                            [1.0, 1.0],
+                                                        ],
+                                                    });
+                                                }
+                                                if icon_glyph_button(ui, icon_midi, button_size)
+                                                    .on_hover_text("Add MIDI cue")
+                                                    .clicked()
+                                                {
+                                                    self.add_typed_cue(CueType::Midi {
+                                                        channel: 1,
+                                                        message: MidiMessageKind::NoteOn {
+                                                            note: 60,
+                                                            velocity: 100,
+                                                        },
+                                                        raw_hex: "90 3C 64".to_string(),
+                                                    });
+                                                }
+                                                if icon_glyph_button(ui, icon_osc, button_size)
+                                                    .on_hover_text("Add OSC cue")
+                                                    .clicked()
+                                                {
+                                                    self.add_typed_cue(CueType::Osc {
+                                                        address: "/tasq/event".to_string(),
+                                                        args: Vec::new(),
+                                                    });
+                                                }
+                                                if icon_glyph_button(ui, icon_group, button_size)
+                                                    .on_hover_text("Add Group cue")
+                                                    .clicked()
+                                                {
+                                                    self.add_typed_cue(CueType::Group {
+                                                        mode: GroupMode::Normal,
+                                                        children: Vec::new(),
+                                                        fade_in_secs: 0.0,
+                                                        fade_out_secs: 0.0,
+                                                    });
+                                                }
+                                                if icon_glyph_button(ui, icon_comment, button_size)
+                                                    .on_hover_text("Add Comment cue")
+                                                    .clicked()
+                                                {
+                                                    self.add_typed_cue(CueType::Comment {
+                                                        text: String::new(),
+                                                    });
+                                                }
+                                            });
                                         });
-                                    }
-                                    if icon_button(
-                                        ui,
-                                        icon_midi,
-                                        button_size,
-                                        button_fill,
-                                        button_border,
-                                    )
-                                    .on_hover_text("Add MIDI cue")
-                                    .clicked()
-                                    {
-                                        self.add_typed_cue(CueType::Midi {
-                                            channel: 1,
-                                            message: MidiMessageKind::NoteOn {
-                                                note: 60,
-                                                velocity: 100,
-                                            },
-                                            raw_hex: "90 3C 64".to_string(),
-                                        });
-                                    }
-                                    if icon_button(
-                                        ui,
-                                        icon_osc,
-                                        button_size,
-                                        button_fill,
-                                        button_border,
-                                    )
-                                    .on_hover_text("Add OSC cue")
-                                    .clicked()
-                                    {
-                                        self.add_typed_cue(CueType::Osc {
-                                            address: "/tasq/event".to_string(),
-                                            args: Vec::new(),
-                                        });
-                                    }
-                                    if icon_button(
-                                        ui,
-                                        icon_group,
-                                        button_size,
-                                        button_fill,
-                                        button_border,
-                                    )
-                                    .on_hover_text("Add Group cue")
-                                    .clicked()
-                                    {
-                                        self.add_typed_cue(CueType::Group {
-                                            mode: GroupMode::Normal,
-                                            children: Vec::new(),
-                                            fade_in_secs: 0.0,
-                                            fade_out_secs: 0.0,
-                                        });
-                                    }
-                                    if icon_button(
-                                        ui,
-                                        icon_comment,
-                                        button_size,
-                                        button_fill,
-                                        button_border,
-                                    )
-                                    .on_hover_text("Add Comment cue")
-                                    .clicked()
-                                    {
-                                        self.add_typed_cue(CueType::Comment {
-                                            text: String::new(),
-                                        });
-                                    }
-
                                     ui.add_space(6.0);
-                                    let notes_width = (ui.available_width() - 120.0).max(120.0);
+                                    let notes_width = (ui.available_width() - 6.0).max(120.0);
                                     if let Some(selected_id) = self.selected {
                                         if let Some(cue) = self.cue_list.find_mut(selected_id) {
                                             Theme::input_scope(ui, |ui| {
@@ -11418,32 +11655,8 @@ impl eframe::App for TheatreShowCueApp {
                                             ),
                                         );
                                     }
-
-                                    if icon_button(
-                                        ui,
-                                        icon_notes,
-                                        egui::vec2(42.0, 42.0),
-                                        button_fill,
-                                        button_border,
-                                    )
-                                    .on_hover_text("Notes sidebar")
-                                    .clicked()
-                                    {
-                                        self.notes_sidebar_open = !self.notes_sidebar_open;
-                                    }
-                                    if icon_button(
-                                        ui,
-                                        icon_settings,
-                                        egui::vec2(42.0, 42.0),
-                                        button_fill,
-                                        button_border,
-                                    )
-                                    .on_hover_text("Settings")
-                                    .clicked()
-                                    {
-                                        self.settings_open = true;
-                                    }
                                 });
+                                ui.add_space(6.0);
                             });
                             ui.add(egui::Separator::default().horizontal());
 
@@ -11650,6 +11863,7 @@ impl eframe::App for TheatreShowCueApp {
 #[cfg(test)]
 mod normal_group_tests {
     use super::{
+        auto_continue_preflight_segment_in, has_runtime_audio_error,
         is_midi_output_connection_preflight_error, midi_output_disconnect_preflight_message,
         normal_group_next_manual_cue_in, TheatreShowCueApp, MIDI_OUTPUT_DISCONNECTED_REASON,
     };
@@ -11675,6 +11889,52 @@ mod normal_group_tests {
         Cue::new_typed(CueType::Comment {
             text: "Stage direction".to_string(),
         })
+    }
+
+    #[test]
+    fn runtime_audio_error_blocks_automatic_preflight() {
+        let mut cue = audio_cue(ContinueMode::Nothing);
+        cue.state = CueState::Error("ASIO endpoint failed to open".to_string());
+        assert!(has_runtime_audio_error(&cue));
+    }
+
+    #[test]
+    fn preflight_validation_error_remains_revalidatable() {
+        let mut cue = audio_cue(ContinueMode::Nothing);
+        cue.state = CueState::Error("Preflight validation: endpoint unavailable".to_string());
+        assert!(!has_runtime_audio_error(&cue));
+    }
+
+    #[test]
+    fn auto_continue_preflight_collects_the_full_chain_and_skips_comments() {
+        let first = audio_cue(ContinueMode::AutoContinue);
+        let first_id = first.id;
+        let comment = comment_cue();
+        let second = audio_cue(ContinueMode::AutoContinue);
+        let second_id = second.id;
+        let final_cue = audio_cue(ContinueMode::Nothing);
+        let final_id = final_cue.id;
+        let cues = vec![first, comment, second, final_cue];
+
+        assert_eq!(
+            auto_continue_preflight_segment_in(&cues, first_id),
+            vec![first_id, second_id, final_id]
+        );
+    }
+
+    #[test]
+    fn auto_continue_preflight_stops_at_auto_follow_boundary() {
+        let first = audio_cue(ContinueMode::AutoContinue);
+        let first_id = first.id;
+        let auto_follow = audio_cue(ContinueMode::AutoFollow);
+        let auto_follow_id = auto_follow.id;
+        let later = audio_cue(ContinueMode::AutoContinue);
+        let cues = vec![first, auto_follow, later];
+
+        assert_eq!(
+            auto_continue_preflight_segment_in(&cues, first_id),
+            vec![first_id, auto_follow_id]
+        );
     }
 
     #[test]

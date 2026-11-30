@@ -45,6 +45,111 @@ fn normalize_display_separators(path: &str, preserve_unc_prefix: bool) -> String
     normalized
 }
 
+fn inspector_notes_editor_size(
+    available_width: f32,
+    available_height: f32,
+    preferred_size: Vec2,
+) -> Vec2 {
+    const GAP_BEFORE_TIMING_COLUMN: f32 = 6.0;
+    const MIN_WIDTH: f32 = 120.0;
+    const MIN_HEIGHT: f32 = 48.0;
+
+    let max_width = (available_width - GAP_BEFORE_TIMING_COLUMN).max(1.0);
+    let max_height = available_height.max(1.0);
+    let min_width = MIN_WIDTH.min(max_width);
+    let min_height = MIN_HEIGHT.min(max_height);
+
+    Vec2::new(
+        preferred_size.x.clamp(min_width, max_width),
+        preferred_size.y.clamp(min_height, max_height),
+    )
+}
+
+fn show_resizable_inspector_notes(ui: &mut Ui, cue_id: Uuid, notes: &mut String) {
+    const RESIZE_GRIP_SIZE: f32 = 14.0;
+
+    let default_size = vec2(490.0, 70.0);
+    let size_id = Id::new(("inspector_notes_editor_size", cue_id));
+    let resize_id = Id::new(("inspector_notes_editor_resize", cue_id));
+    let drag_start_id = resize_id.with("start");
+    let preferred_size = ui
+        .ctx()
+        .data(|data| data.get_temp::<Vec2>(size_id))
+        .unwrap_or(default_size);
+    let available_width = ui.available_width();
+    // The Inspector lives inside a vertical ScrollArea. Use the visible clip
+    // below this field as the current height limit, but retain the preferred
+    // size separately so enlarging the application restores the user's size.
+    let available_height = (ui.clip_rect().bottom() - ui.cursor().top()).max(1.0);
+    let editor_size =
+        inspector_notes_editor_size(available_width, available_height, preferred_size);
+
+    let editor_response = ui.add_sized(
+        editor_size,
+        TextEdit::multiline(notes)
+            .desired_width(editor_size.x)
+            .desired_rows(3)
+            .hint_text("Notes for selected event…"),
+    );
+
+    let handle_rect = Rect::from_min_size(
+        editor_response.rect.right_bottom() - vec2(RESIZE_GRIP_SIZE, RESIZE_GRIP_SIZE),
+        vec2(RESIZE_GRIP_SIZE, RESIZE_GRIP_SIZE),
+    )
+    .intersect(ui.clip_rect());
+    let resize_response = ui.interact(handle_rect, resize_id, Sense::drag());
+
+    if resize_response.drag_started() {
+        let pointer = ui
+            .ctx()
+            .pointer_latest_pos()
+            .unwrap_or(handle_rect.center());
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(drag_start_id, (editor_size, pointer)));
+    }
+    if resize_response.dragged() {
+        if let (Some((start_size, start_pointer)), Some(pointer)) = (
+            ui.ctx()
+                .data(|data| data.get_temp::<(Vec2, Pos2)>(drag_start_id)),
+            ui.ctx().pointer_latest_pos(),
+        ) {
+            let requested_size = start_size + (pointer - start_pointer);
+            let resized =
+                inspector_notes_editor_size(available_width, available_height, requested_size);
+            ui.ctx().data_mut(|data| data.insert_temp(size_id, resized));
+        }
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+    } else if resize_response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+    }
+    if resize_response.drag_stopped() {
+        ui.ctx()
+            .data_mut(|data| data.remove_temp::<(Vec2, Pos2)>(drag_start_id));
+    }
+
+    let grip_color = if resize_response.hovered() || resize_response.dragged() {
+        Theme::accent()
+    } else {
+        Theme::text_dim()
+    };
+    let painter = ui.painter();
+    for offset in [4.0_f32, 8.0, 12.0] {
+        painter.line_segment(
+            [
+                pos2(
+                    editor_response.rect.right() - offset,
+                    editor_response.rect.bottom() - 2.0,
+                ),
+                pos2(
+                    editor_response.rect.right() - 2.0,
+                    editor_response.rect.bottom() - offset,
+                ),
+            ],
+            Stroke::new(1.0, grip_color),
+        );
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum InspectorAction {
     SetAudioFile(PathBuf),
@@ -83,11 +188,7 @@ impl Inspector {
 
                         });
                         Self::field(ui, "Notes", |ui| {
-                            ui.add(
-                                TextEdit::multiline(&mut cue.notes)
-                                    .desired_width(180.0)
-                                    .desired_rows(2),
-                            );
+                            show_resizable_inspector_notes(ui, cue.id, &mut cue.notes);
                         });
                     });
 
@@ -2004,6 +2105,47 @@ fn db_to_vol(db: f32) -> f32 {
         0.0
     } else {
         10f32.powf(db / 20.0)
+    }
+}
+
+#[cfg(test)]
+mod inspector_notes_editor_size_tests {
+    use super::inspector_notes_editor_size;
+    use egui::Vec2;
+
+    #[test]
+    fn notes_editor_defaults_to_the_requested_size_when_space_is_available() {
+        let size = inspector_notes_editor_size(600.0, 160.0, Vec2::new(490.0, 70.0));
+        assert!((size.x - 490.0).abs() < 0.01);
+        assert!((size.y - 70.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn notes_editor_keeps_six_point_gap_before_timing_column() {
+        let size = inspector_notes_editor_size(450.0, 160.0, Vec2::new(490.0, 70.0));
+        assert!((size.x - 444.0).abs() < 0.01);
+        assert!((size.y - 70.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn narrow_window_clamps_display_width_without_changing_preferred_height() {
+        let size = inspector_notes_editor_size(100.0, 160.0, Vec2::new(490.0, 120.0));
+        assert!((size.x - 94.0).abs() < 0.01);
+        assert!((size.y - 120.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn short_window_clamps_display_height_without_collapsing_width() {
+        let size = inspector_notes_editor_size(600.0, 42.0, Vec2::new(490.0, 120.0));
+        assert!((size.x - 490.0).abs() < 0.01);
+        assert!((size.y - 42.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn manually_resized_notes_keep_the_requested_size_when_space_allows() {
+        let size = inspector_notes_editor_size(700.0, 240.0, Vec2::new(560.0, 180.0));
+        assert!((size.x - 560.0).abs() < 0.01);
+        assert!((size.y - 180.0).abs() < 0.01);
     }
 }
 

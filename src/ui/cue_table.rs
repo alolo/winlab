@@ -1068,11 +1068,10 @@ impl CueTable {
                                         Sense::hover(),
                                     )
                                     .0;
-                                // The Continue control is intentionally smaller and
-                                // centered 2 px above the row center. This keeps its
-                                // popup anchor away from the next cue row.
-                                let compact_rect =
-                                    cell_rect.shrink2(vec2(0.0, 4.0)).translate(vec2(0.0, -2.0));
+                                // Keep the compact control vertically centered in
+                                // its row; the popup itself is constrained to the
+                                // available column width below.
+                                let compact_rect = cell_rect.shrink2(vec2(0.0, 4.0));
                                 ui.scope_builder(
                                     egui::UiBuilder::new().max_rect(compact_rect),
                                     |ui| {
@@ -1087,7 +1086,15 @@ impl CueTable {
                                                 // be centered independently of the ComboBox arrow.
                                                 .selected_text("")
                                                 .show_ui(ui, |ui| {
-                                                    ui.set_min_width(display_widths[7].max(0.0));
+                                                    let screen_width =
+                                                        ui.ctx().screen_rect().width();
+                                                    let popup_width = display_widths[7]
+                                                        .max(128.0)
+                                                        .min((screen_width - 16.0).max(80.0));
+                                                    ui.set_min_width(popup_width);
+                                                    ui.set_max_width(popup_width);
+                                                    ui.style_mut().wrap_mode =
+                                                        Some(egui::TextWrapMode::Wrap);
                                                     ui.with_layout(
                                                         egui::Layout::top_down_justified(
                                                             egui::Align::Center,
@@ -1119,14 +1126,14 @@ impl CueTable {
                                                 combo_rect.bottom(),
                                             ),
                                         );
-                                        ui.painter().text(
+                                        ui.painter().with_clip_rect(selected_text_rect).text(
                                             selected_text_rect.center(),
                                             egui::Align2::CENTER_CENTER,
                                             cue.continue_mode.label(),
                                             FontId::proportional(Theme::scaled_font_size(12.0)),
                                             Theme::text(),
                                         );
-                                        combo.response
+                                        combo.response.on_hover_text(cue.continue_mode.label())
                                     },
                                 )
                                 .inner

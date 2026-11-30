@@ -1,9 +1,8 @@
-//! Stage 4.1 test-only contract for the future dynamic Sparse Endpoint Mixer.
+//! Stage 4.1 identity and bounded-command contract for Sparse Runtime.
 //!
-//! This module is compiled only by `cargo test`. It does not participate in
-//! production playback and deliberately carries source *tokens*, not live
-//! decoder/player objects. Its purpose is to freeze slot identity, command
-//! ordering, bounded-queue failure, and retirement semantics before Stage 4.2.
+//! The token-only slot-table simulation and its command pump remain test
+//! fixtures. Stage 4.3b2 production playback transfers real prepared payloads
+//! through the dedicated bounded bridge in `sparse_runtime_bridge.rs`.
 
 use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError, TrySendError};
 
@@ -24,8 +23,8 @@ pub(crate) const RETIREMENT_QUEUE_CAPACITY: usize = MAX_ACTIVE_AUDIO_CUES_PER_EN
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CueId(pub(crate) u128);
 
-/// The generation is the existing per-Cue playback generation. Every
-/// command that targets a running Cue must carry the same generation.
+/// Runtime source identity. Production assigns a unique ID to each playback
+/// source instance so a short restart/seek overlap cannot alias an older slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CueKey {
     pub(crate) id: CueId,
@@ -54,9 +53,10 @@ pub(crate) enum RemoveReason {
     Shutdown,
 }
 
-/// Control messages are intentionally small and Copy. The production Add
-/// command will later carry a prebuilt, ownership-safe source handle; it must
-/// not move a large source graph into or out of the callback by value.
+/// Small token-only command used by the isolated contract tests. Production
+/// playback uses a separate bounded queue in `sparse_runtime_bridge.rs`; its
+/// Add message moves an already-prepared payload by ownership (no cloning or
+/// allocation) into a fixed render slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SparseMixerCommand {
     Add {
@@ -147,12 +147,14 @@ impl SparseMixerReceiver {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotLifecycle {
     Active,
     Retiring,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SlotState {
     key: CueKey,
@@ -181,11 +183,13 @@ pub(crate) enum SlotError {
 
 /// Fixed-capacity ownership/identity model used to test the Stage 4.1
 /// contract. It performs no heap allocation in Add/Remove/update operations.
+#[cfg(test)]
 pub(crate) struct SparseEndpointSlotTable {
     slots: [Option<SlotState>; MAX_ACTIVE_AUDIO_CUES_PER_ENDPOINT],
     next_slot_generation: u64,
 }
 
+#[cfg(test)]
 impl SparseEndpointSlotTable {
     pub(crate) fn new() -> Self {
         Self {
@@ -394,10 +398,12 @@ impl SparseEndpointSlotTable {
 
 /// Test-only shape of the future endpoint mixer. In Stage 4.1 it owns only
 /// the fixed slot contract; it does not pull PCM or implement `rodio::Source`.
+#[cfg(test)]
 pub(crate) struct SparseEndpointMixer {
     slots: SparseEndpointSlotTable,
 }
 
+#[cfg(test)]
 impl SparseEndpointMixer {
     pub(crate) fn new() -> Self {
         Self {

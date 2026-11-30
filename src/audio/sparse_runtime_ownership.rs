@@ -1,18 +1,21 @@
-//! Stage 4.2b2 test-only move-only Cue source ownership.
+//! Stage 4.2b2/4.3b1 Cue source ownership and split Reaper ACK bridge.
 //!
-//! This module models the ownership boundary for a future sparse endpoint
+//! This module defines the ownership boundary for the Sparse endpoint
 //! renderer. It stores prebuilt source/resource payloads in a fixed slot array,
 //! transfers retired payloads to the Stage 4.2b1 Reaper, and frees a slot only
 //! after the matching per-slot acknowledgement arrives.
 //!
-//! It is deliberately included only under `#[cfg(test)]`: no production
-//! Rodio source, decoder, callback, or playback path is changed in this stage.
+//! The split render/control types are used by the Stage 4.3b2 production
+//! Runtime Bridge. The combined `CueSourceOwnership` compatibility facade
+//! below remains available only in tests; production keeps render ownership
+//! inside the endpoint source and Reaper ACK forwarding on the Worker.
 
 use super::sparse_runtime_contract::{
     CueKey, SlotError, SlotToken, MAX_ACTIVE_AUDIO_CUES_PER_ENDPOINT,
 };
 use super::sparse_runtime_reaper::{ReaperQueue, ReaperSendError, ReaperSpawnError, ReaperWorker};
-use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TryRecvError, TrySendError};
+use std::collections::VecDeque;
 use std::fmt;
 
 /// Move-only bundle prepared before a Cue is installed in a runtime slot.
@@ -194,12 +197,13 @@ impl<P> Drop for RetirementEnvelope<P> {
     }
 }
 
-/// Test-only owner for prebuilt Cue source/resource payloads.
+/// Render-side owner for prebuilt Cue source/resource payloads.
 ///
-/// The fixed array is the sole owner while a Cue is Active or while a Reaper
-/// handoff is pending. Once the Reaper accepts a payload, the slot remains
-/// occupied in `AwaitingReaperAck` until the exact `SlotToken` is acknowledged.
-pub(crate) struct CueSourceOwnership<S, R>
+/// This type is designed to live exclusively on the render side. It owns the
+/// fixed Cue slots and the non-blocking producer handle used to transfer
+/// retired payloads to the Reaper. It does not receive Reaper acknowledgements:
+/// those belong to `CueSourceReaperControl` on the control side.
+pub(crate) struct CueSourceRenderOwnership<S, R>
 where
     S: Send + 'static,
     R: Send + 'static,
@@ -208,35 +212,44 @@ where
     next_slot_generation: u64,
     reaper_queue: ReaperQueue<RetirementEnvelope<CueSourcePayload<S, R>>>,
     acknowledgement_sender: Sender<SlotToken>,
-    acknowledgement_receiver: Receiver<SlotToken>,
+    render_ack_receiver: Receiver<SlotToken>,
 }
 
-impl<S, R> CueSourceOwnership<S, R>
+impl<S, R> CueSourceRenderOwnership<S, R>
 where
     S: Send + 'static,
     R: Send + 'static,
 {
-    /// Starts the Reaper before exposing the ownership table.
-    pub(crate) fn spawn(reaper_capacity: usize) -> Result<(Self, ReaperWorker), ReaperSpawnError> {
+    /// Starts the Reaper and creates separate render/control ownership handles.
+    ///
+    /// The render owner receives only the bounded acknowledgement receiver.
+    /// The control owner receives Reaper acknowledgements and forwards them to
+    /// the render side. The render side remains the sole owner of Cue payloads.
+    pub(crate) fn spawn_split(
+        reaper_capacity: usize,
+    ) -> Result<(Self, CueSourceReaperControl, ReaperWorker), ReaperSpawnError> {
         let (reaper_queue, worker) = ReaperQueue::spawn(reaper_capacity)?;
-        // At most one acknowledgement can be outstanding per occupied slot.
-        // The fixed 256-slot table therefore bounds the number of ack messages.
+
+        // The Reaper -> control queue can hold at most one ack per occupied
+        // runtime slot. The control -> render queue has the same hard bound.
         let (acknowledgement_sender, acknowledgement_receiver) = unbounded();
+        let (render_ack_sender, render_ack_receiver) = bounded(MAX_ACTIVE_AUDIO_CUES_PER_ENDPOINT);
 
-        Ok((
-            Self {
-                slots: std::array::from_fn(|_| None),
-                next_slot_generation: 1,
-                reaper_queue,
-                acknowledgement_sender,
-                acknowledgement_receiver,
-            },
-            worker,
-        ))
-    }
+        let render_owner = Self {
+            slots: std::array::from_fn(|_| None),
+            next_slot_generation: 1,
+            reaper_queue,
+            acknowledgement_sender,
+            render_ack_receiver,
+        };
+        let reaper_control = CueSourceReaperControl {
+            acknowledgement_receiver,
+            render_ack_sender,
+            pending_acknowledgements: VecDeque::with_capacity(MAX_ACTIVE_AUDIO_CUES_PER_ENDPOINT),
+            reaper_disconnected: false,
+        };
 
-    pub(crate) fn spawn_default() -> Result<(Self, ReaperWorker), ReaperSpawnError> {
-        Self::spawn(super::sparse_runtime_contract::RETIREMENT_QUEUE_CAPACITY)
+        Ok((render_owner, reaper_control, worker))
     }
 
     /// Installs a fully prepared, move-only payload in one fixed slot.
@@ -368,8 +381,8 @@ where
     }
 
     /// Marks every currently Active Cue as Retiring and attempts a bounded,
-    /// non-blocking handoff for each payload. This is a control-side Stop All
-    /// primitive; callers must retry queue-full slots and poll acknowledgements.
+    /// non-blocking handoff for each payload. The render side applies this
+    /// after receiving Stop All; queue-full slots remain owned for retry.
     ///
     /// Already-retiring slots are left untouched, so repeated calls cannot
     /// enqueue or destroy the same payload twice.
@@ -401,7 +414,8 @@ where
     }
 
     /// Retries Retiring payloads whose earlier Reaper handoff was rejected.
-    /// This method is intended for a non-render control/reaper-pump path.
+    /// This is a non-blocking render-side operation; a full queue leaves the
+    /// payload in its slot for a later retry.
     pub(crate) fn retry_pending_retirements(&mut self) -> RetryReport {
         let mut report = RetryReport::default();
         for index in 0..MAX_ACTIVE_AUDIO_CUES_PER_ENDPOINT {
@@ -420,15 +434,15 @@ where
         report
     }
 
-    /// Consumes all currently available Reaper acknowledgements without
+    /// Consumes acknowledgements forwarded by the control side without
     /// waiting. Only an exact token for an AwaitingReaperAck slot frees it.
-    pub(crate) fn poll_reaper_acknowledgements(&mut self) -> AckReport {
+    pub(crate) fn poll_retirement_acknowledgements(&mut self) -> AckReport {
         let mut report = AckReport::default();
         loop {
-            match self.acknowledgement_receiver.try_recv() {
+            match self.render_ack_receiver.try_recv() {
                 Ok(token) => {
                     report.received += 1;
-                    if self.apply_reaper_acknowledgement(token).is_ok() {
+                    if self.apply_retirement_acknowledgement(token).is_ok() {
                         report.acknowledged += 1;
                     } else {
                         report.stale_or_invalid += 1;
@@ -440,7 +454,7 @@ where
         report
     }
 
-    fn apply_reaper_acknowledgement(&mut self, token: SlotToken) -> Result<(), SlotError> {
+    fn apply_retirement_acknowledgement(&mut self, token: SlotToken) -> Result<(), SlotError> {
         let index = token.index as usize;
         let Some(slot) = self.slots.get(index) else {
             return Err(SlotError::InvalidSlotIndex);
@@ -458,10 +472,10 @@ where
         Ok(())
     }
 
-    /// Explicit control-thread recovery for a payload that could not be handed
-    /// off because the Reaper is permanently disconnected. This does not run
-    /// the destructor; ownership is returned to the caller. The slot is freed
-    /// because the payload is no longer part of the runtime/render set.
+    /// Shutdown-only recovery for a payload that could not be handed off
+    /// because the Reaper is permanently disconnected. Call only after the
+    /// render callback is quiesced and this owner has been moved to the control
+    /// thread. This does not run the destructor; ownership is returned intact.
     pub(crate) fn take_retained_payload_for_control(
         &mut self,
         token: SlotToken,
@@ -617,6 +631,218 @@ where
     }
 }
 
+/// Control-side acknowledgement bridge report.
+///
+/// `received` counts tokens removed from the Reaper -> control queue;
+/// `forwarded` counts tokens accepted by the bounded control -> render queue.
+/// Tokens that cannot yet be forwarded remain in the preallocated pending FIFO.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AckBridgeReport {
+    pub(crate) received: usize,
+    pub(crate) forwarded: usize,
+    pub(crate) pending: usize,
+    pub(crate) render_queue_full: usize,
+    pub(crate) render_disconnected: usize,
+    pub(crate) reaper_disconnected: bool,
+}
+
+/// Control-side Reaper bridge. It never owns a Cue source or route resource.
+///
+/// The Audio Worker owns this value and pumps acknowledgements away from the
+/// audio callback. The render side receives only SlotTokens through a bounded
+/// channel and is the only side allowed to release its slot metadata.
+pub(crate) struct CueSourceReaperControl {
+    acknowledgement_receiver: Receiver<SlotToken>,
+    render_ack_sender: Sender<SlotToken>,
+    pending_acknowledgements: VecDeque<SlotToken>,
+    reaper_disconnected: bool,
+}
+
+impl CueSourceReaperControl {
+    /// Moves completed Reaper acknowledgements to the render-side queue.
+    ///
+    /// This is a control-thread operation. It uses non-blocking channel
+    /// operations and retains tokens if the render queue is temporarily full.
+    pub(crate) fn pump_reaper_acknowledgements(&mut self) -> AckBridgeReport {
+        let mut report = AckBridgeReport::default();
+
+        // A slot cannot be reused until the render side consumes its ack.
+        // Therefore at most MAX_ACTIVE_AUDIO_CUES_PER_ENDPOINT acknowledgements
+        // can exist across this pending FIFO and the render-side queue.
+        while self.pending_acknowledgements.len() < MAX_ACTIVE_AUDIO_CUES_PER_ENDPOINT {
+            match self.acknowledgement_receiver.try_recv() {
+                Ok(token) => {
+                    self.pending_acknowledgements.push_back(token);
+                    report.received += 1;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.reaper_disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        while let Some(token) = self.pending_acknowledgements.front().copied() {
+            match self.render_ack_sender.try_send(token) {
+                Ok(()) => {
+                    self.pending_acknowledgements.pop_front();
+                    report.forwarded += 1;
+                }
+                Err(TrySendError::Full(_)) => {
+                    report.render_queue_full += 1;
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    report.render_disconnected += 1;
+                    break;
+                }
+            }
+        }
+
+        report.pending = self.pending_acknowledgements.len();
+        report.reaper_disconnected = self.reaper_disconnected;
+        report
+    }
+
+    pub(crate) fn pending_acknowledgement_count(&self) -> usize {
+        self.pending_acknowledgements.len()
+    }
+}
+
+/// Compatibility facade for the existing test-only renderer and lifecycle
+/// tests. It deliberately combines the two split owners only in test harnesses;
+/// future production integration must keep these values on separate threads.
+#[cfg(test)]
+pub(crate) struct CueSourceOwnership<S, R>
+where
+    S: Send + 'static,
+    R: Send + 'static,
+{
+    render: CueSourceRenderOwnership<S, R>,
+    reaper_control: CueSourceReaperControl,
+}
+
+#[cfg(test)]
+impl<S, R> CueSourceOwnership<S, R>
+where
+    S: Send + 'static,
+    R: Send + 'static,
+{
+    pub(crate) fn spawn(reaper_capacity: usize) -> Result<(Self, ReaperWorker), ReaperSpawnError> {
+        let (render, reaper_control, worker) =
+            CueSourceRenderOwnership::spawn_split(reaper_capacity)?;
+        Ok((
+            Self {
+                render,
+                reaper_control,
+            },
+            worker,
+        ))
+    }
+
+    pub(crate) fn spawn_default() -> Result<(Self, ReaperWorker), ReaperSpawnError> {
+        Self::spawn(super::sparse_runtime_contract::RETIREMENT_QUEUE_CAPACITY)
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        key: CueKey,
+        payload: CueSourcePayload<S, R>,
+    ) -> Result<SlotToken, AddSourceError<CueSourcePayload<S, R>>> {
+        self.render.add(key, payload)
+    }
+
+    pub(crate) fn begin_retire(&mut self, key: CueKey) -> Result<RetireStatus, SlotError> {
+        self.render.begin_retire(key)
+    }
+
+    pub(crate) fn begin_retire_all(&mut self) -> RetireAllReport {
+        self.render.begin_retire_all()
+    }
+
+    pub(crate) fn retry_pending_retirements(&mut self) -> RetryReport {
+        self.render.retry_pending_retirements()
+    }
+
+    pub(crate) fn poll_reaper_acknowledgements(&mut self) -> AckReport {
+        let _bridge_report = self.reaper_control.pump_reaper_acknowledgements();
+        self.render.poll_retirement_acknowledgements()
+    }
+
+    /// Test-facade hook for injecting a stale or invalid acknowledgement.
+    ///
+    /// The production split path must forward acknowledgements through
+    /// `CueSourceReaperControl` and let the render owner consume its bounded
+    /// acknowledgement queue. This direct hook exists only on the test-only
+    /// compatibility facade so lifecycle tests can verify token validation.
+    pub(crate) fn apply_reaper_acknowledgement(
+        &mut self,
+        token: SlotToken,
+    ) -> Result<(), SlotError> {
+        self.render.apply_retirement_acknowledgement(token)
+    }
+
+    pub(crate) fn take_retained_payload_for_control(
+        &mut self,
+        token: SlotToken,
+    ) -> Result<CueSourcePayload<S, R>, SlotError> {
+        self.render.take_retained_payload_for_control(token)
+    }
+
+    pub(crate) fn try_retire_rejected_add(
+        &self,
+        rejected: AddSourceError<CueSourcePayload<S, R>>,
+    ) -> Result<(), RejectedAddRetireError<CueSourcePayload<S, R>>> {
+        self.render.try_retire_rejected_add(rejected)
+    }
+
+    pub(crate) fn try_retire_unattached_payload(
+        &self,
+        payload: CueSourcePayload<S, R>,
+    ) -> Result<(), RejectedAddRetireError<CueSourcePayload<S, R>>> {
+        self.render.try_retire_unattached_payload(payload)
+    }
+
+    pub(crate) fn active_payload_mut(
+        &mut self,
+        key: CueKey,
+    ) -> Option<&mut CueSourcePayload<S, R>> {
+        self.render.active_payload_mut(key)
+    }
+
+    pub(crate) fn for_each_active_payload_mut(
+        &mut self,
+        visit: impl FnMut(CueKey, SlotToken, &mut CueSourcePayload<S, R>),
+    ) {
+        self.render.for_each_active_payload_mut(visit)
+    }
+
+    pub(crate) fn slot_token(&self, key: CueKey) -> Option<SlotToken> {
+        self.render.slot_token(key)
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.render.active_count()
+    }
+
+    pub(crate) fn occupied_count(&self) -> usize {
+        self.render.occupied_count()
+    }
+
+    pub(crate) fn retiring_count(&self) -> usize {
+        self.render.retiring_count()
+    }
+
+    pub(crate) fn pending_handoff_count(&self) -> usize {
+        self.render.pending_handoff_count()
+    }
+
+    pub(crate) fn awaiting_ack_count(&self) -> usize {
+        self.render.awaiting_ack_count()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::sparse_runtime_contract::{CueId, CueKey, SlotError};
@@ -716,6 +942,185 @@ mod tests {
             assert!(Instant::now() < deadline, "Cue ownership did not drain");
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn split_reaper_control_forwards_ack_but_only_render_owner_releases_slot() {
+        let (drop_tx, drop_rx) = mpsc::channel();
+        let (mut render_owner, mut reaper_control, worker) =
+            super::CueSourceRenderOwnership::spawn_split(4).unwrap();
+        let worker_id = worker.thread_id();
+        let cue = key(9001, 1);
+
+        let token = render_owner.add(cue, payload(90, 91, &drop_tx)).unwrap();
+        assert_eq!(render_owner.slot_token(cue), Some(token));
+        assert_eq!(render_owner.active_count(), 1);
+        assert_eq!(render_owner.begin_retire(cue), Ok(RetireStatus::Queued));
+        assert_eq!(render_owner.occupied_count(), 1);
+        assert_eq!(render_owner.awaiting_ack_count(), 1);
+
+        // The payload is destroyed by Reaper before its acknowledgement exists.
+        for expected_id in [90, 91] {
+            let (id, dropped_thread, thread_name) = receive_drop(&drop_rx);
+            assert_eq!(id, expected_id);
+            assert_eq!(dropped_thread, worker_id);
+            assert_eq!(thread_name, REAPER_THREAD_NAME);
+        }
+
+        // The control side can forward the token, but it cannot free the
+        // render-side slot. The slot remains occupied until render consumes it.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let bridge_report = loop {
+            let report = reaper_control.pump_reaper_acknowledgements();
+            if report.forwarded == 1 {
+                break report;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "control side did not receive the Reaper acknowledgement"
+            );
+            thread::yield_now();
+        };
+        assert_eq!(bridge_report.received, 1);
+        assert_eq!(bridge_report.forwarded, 1);
+        assert_eq!(bridge_report.pending, 0);
+        assert_eq!(bridge_report.render_queue_full, 0);
+        assert_eq!(bridge_report.render_disconnected, 0);
+        assert!(!bridge_report.reaper_disconnected);
+        assert_eq!(render_owner.occupied_count(), 1);
+
+        let render_report = render_owner.poll_retirement_acknowledgements();
+        assert_eq!(render_report.received, 1);
+        assert_eq!(render_report.acknowledged, 1);
+        assert_eq!(render_report.stale_or_invalid, 0);
+        assert_eq!(render_owner.occupied_count(), 0);
+
+        drop(render_owner);
+        drop(reaper_control);
+        assert_eq!(worker.join().unwrap().retired_payloads, 1);
+    }
+
+    #[test]
+    fn split_ack_bridge_capacity_covers_all_256_runtime_slots() {
+        let (drop_tx, drop_rx) = mpsc::channel();
+        let (mut render_owner, mut reaper_control, worker) =
+            super::CueSourceRenderOwnership::spawn_split(256).unwrap();
+        let worker_id = worker.thread_id();
+
+        for index in 0..super::MAX_ACTIVE_AUDIO_CUES_PER_ENDPOINT {
+            let cue = key(10_000 + index as u128, 1);
+            render_owner
+                .add(
+                    cue,
+                    CueSourcePayload::new(
+                        DropProbe::new(index * 2, drop_tx.clone()),
+                        DropProbe::new(index * 2 + 1, drop_tx.clone()),
+                    ),
+                )
+                .unwrap();
+        }
+
+        let retirement = render_owner.begin_retire_all();
+        assert_eq!(
+            retirement.attempted,
+            super::MAX_ACTIVE_AUDIO_CUES_PER_ENDPOINT
+        );
+        assert_eq!(retirement.queued, super::MAX_ACTIVE_AUDIO_CUES_PER_ENDPOINT);
+        assert_eq!(render_owner.occupied_count(), 256);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut bridge_received = 0;
+        let mut bridge_forwarded = 0;
+        let mut bridge_queue_full = 0;
+        let mut bridge_render_disconnected = 0;
+        let (bridge_pending, bridge_reaper_disconnected) = loop {
+            let report = reaper_control.pump_reaper_acknowledgements();
+            bridge_received += report.received;
+            bridge_forwarded += report.forwarded;
+            bridge_queue_full += report.render_queue_full;
+            bridge_render_disconnected += report.render_disconnected;
+            if bridge_forwarded == 256 {
+                break (report.pending, report.reaper_disconnected);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "not all Reaper acknowledgements reached the render queue"
+            );
+            thread::yield_now();
+        };
+
+        assert_eq!(bridge_received, 256);
+        assert_eq!(bridge_forwarded, 256);
+        assert_eq!(bridge_pending, 0);
+        assert_eq!(bridge_queue_full, 0);
+        assert_eq!(bridge_render_disconnected, 0);
+        assert!(!bridge_reaper_disconnected);
+        assert_eq!(reaper_control.pending_acknowledgement_count(), 0);
+
+        // Even all 256 forwarded acknowledgements cannot free a slot from the
+        // control thread. Only the render owner consumes them and releases slots.
+        assert_eq!(render_owner.occupied_count(), 256);
+        let render_report = render_owner.poll_retirement_acknowledgements();
+        assert_eq!(render_report.received, 256);
+        assert_eq!(render_report.acknowledged, 256);
+        assert_eq!(render_report.stale_or_invalid, 0);
+        assert_eq!(render_owner.occupied_count(), 0);
+
+        for _ in 0..512 {
+            let (_, dropped_thread, thread_name) = receive_drop(&drop_rx);
+            assert_eq!(dropped_thread, worker_id);
+            assert_eq!(thread_name, REAPER_THREAD_NAME);
+        }
+
+        drop(render_owner);
+        drop(reaper_control);
+        assert_eq!(worker.join().unwrap().retired_payloads, 256);
+    }
+
+    #[test]
+    fn split_reaper_control_retains_ack_when_render_queue_is_full() {
+        use crossbeam_channel::{bounded, unbounded};
+
+        let first_token = super::SlotToken {
+            index: 0,
+            generation: 1,
+        };
+        let pending_token = super::SlotToken {
+            index: 1,
+            generation: 2,
+        };
+        let (reaper_ack_sender, reaper_ack_receiver) = unbounded();
+        reaper_ack_sender.send(pending_token).unwrap();
+
+        let (render_ack_sender, render_ack_receiver) = bounded(1);
+        render_ack_sender.try_send(first_token).unwrap();
+
+        let mut control = super::CueSourceReaperControl {
+            acknowledgement_receiver: reaper_ack_receiver,
+            render_ack_sender,
+            pending_acknowledgements: std::collections::VecDeque::with_capacity(2),
+            reaper_disconnected: false,
+        };
+
+        let blocked = control.pump_reaper_acknowledgements();
+        assert_eq!(blocked.received, 1);
+        assert_eq!(blocked.forwarded, 0);
+        assert_eq!(blocked.pending, 1);
+        assert_eq!(blocked.render_queue_full, 1);
+        assert!(!blocked.reaper_disconnected);
+        assert_eq!(control.pending_acknowledgement_count(), 1);
+
+        assert_eq!(render_ack_receiver.try_recv(), Ok(first_token));
+
+        let retried = control.pump_reaper_acknowledgements();
+        assert_eq!(retried.received, 0);
+        assert_eq!(retried.forwarded, 1);
+        assert_eq!(retried.pending, 0);
+        assert_eq!(retried.render_queue_full, 0);
+        assert_eq!(control.pending_acknowledgement_count(), 0);
+        assert_eq!(render_ack_receiver.try_recv(), Ok(pending_token));
+
+        drop(reaper_ack_sender);
     }
 
     #[test]

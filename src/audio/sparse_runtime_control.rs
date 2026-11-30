@@ -1,13 +1,8 @@
-//! Stage 4.3a test-only Cue control bridge for the Sparse Runtime.
+//! Stage 4.3a atomic Cue control bridge for Sparse Runtime.
 //!
-//! The handle mirrors the small control surface currently used from
-//! `ActivePlayer` (pause, play, set_volume, stop, is_paused, empty) while
-//! publishing state through atomics. The renderer samples that state once per
-//! complete endpoint frame. It never acquires a mutex or owns control-side
-//! resources.
-//!
-//! This is deliberately test-only. Production Audio Worker integration is a
-//! later stage after this control contract is validated on Windows.
+//! The control Worker publishes pause, play, volume, stop and completion state
+//! through atomics. The endpoint renderer samples this state once per complete
+//! source frame and never acquires a mutex or owns control-side resources.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -108,6 +103,13 @@ impl SparseCueControlHandle {
     #[inline]
     pub(crate) fn empty(&self) -> bool {
         self.state.finished.load(Ordering::Acquire)
+    }
+
+    /// Marks a Cue finished when the render-side ownership table rejects its
+    /// Add command. The source payload is retired separately by the Reaper.
+    #[inline]
+    pub(crate) fn fail(&self) {
+        self.state.finished.store(true, Ordering::Release);
     }
 }
 

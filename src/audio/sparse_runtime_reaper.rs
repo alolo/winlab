@@ -1,12 +1,12 @@
-//! Stage 4.2b1 test-only bounded Reaper handoff primitive.
+//! Stage 4.2b1 bounded Reaper handoff primitive.
 //!
 //! The queue transfers ownership of retired resources to a dedicated worker.
 //! `try_retire` never waits for queue capacity and returns the original payload
 //! on both saturation and disconnection so the caller can retain it and retry.
 //! The receiver is owned exclusively by the worker after `spawn` returns.
 //!
-//! This module is included only under `#[cfg(test)]`. It does not participate
-//! in production playback or own live Rodio sources yet.
+//! The production Sparse Runtime Bridge uses this queue to move retired Cue
+//! payload destruction off the native render callback.
 
 use super::sparse_runtime_contract::RETIREMENT_QUEUE_CAPACITY;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};

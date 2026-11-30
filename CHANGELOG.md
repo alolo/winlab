@@ -4,9 +4,143 @@
 
 ## Русская версия
 
+### Unreleased — Audio Recovery Event-Driven Monitor Fix1 (focused Windows tests passed; hardware regression pending)
+
+- Удалён двухсекундный reconnect polling после потери ранее известного Windows-аудиоустройства.
+- Сохранены уведомления Windows Core Audio через `IMMNotificationClient`; событийный запрос запускает немедленное сканирование, а резервный интервал остаётся 60 секунд.
+- После событийного сканирования резервный deadline отсчитывается заново; повторные callback-события в уже заполненную очередь не создают дублирующих INFO-записей.
+- Подробности фонового hot-plug сканирования переведены на `DEBUG`; сообщения о реальных изменениях устройств и ошибках сохранены.
+- Пользователь применил PATCH к Windows working copy. `cargo test device_registry::tests -- --nocapture`: 14 passed, 0 failed, 355 filtered out.
+- Полная suite, `cargo fmt --check`, `cargo check`, `cargo build` и физический hot-plug regression ещё не подтверждены. Компиляция тестовой цели выдала отдельное future-incompatible warning в `src/ui/inspector.rs:148` (`1.0` → `1.0_f32`); этот файл не входит в scope патча.
+
+### Unreleased — Stage 4.3b3 Fix2 + UI Polish Fix1 (Windows verification pending)
+
+- Auto-Continue preflight now checks the complete automatic segment before
+  dispatch. Known offline routes, missing files, routing errors, downstream
+  runtime Audio / Play / Fade errors, Group audio-child errors, and runtime
+  errors on Play / Fade audio targets block the new segment.
+- Sparse GO-again replacement now preserves incoming and newer generations;
+  only the latest previous generation receives the existing 20 ms crossfade,
+  while older restart tails are retired.
+- Added eight focused tests for Auto-Continue segment collection, runtime
+  error classification, and Sparse generation replacement.
+- UI: Notes and Settings move to the upper-right project row; the Cue creation
+  toolbar receives symmetric 6 px vertical spacing.
+- Inspector Notes starts at 490×70 logical px, supports manual bottom-right
+  drag resizing, scrolls long text internally, and independently clamps its
+  displayed size to the available Inspector bounds. Per-Cue preferred size is
+  retained for the current application session.
+- Audio PATCH changes only `src/app.rs` and `src/audio/engine.rs`; UI PATCH
+  changes only `src/app.rs` and `src/ui/inspector.rs`.
+- Both code-only PATCH files apply sequentially to `tasq4.3b3fix1.zip`.
+  Windows compilation, tests and manual regression remain pending.
+
+### Stage 4.3b3 Fix1 Rebased — Windows validation completed
+
+- Пользователь подтвердил форматирование и все focused tests: Atomic
+  PlayBatch 4/4; UI colors / SVG 2/2; Inspector size 3/3.
+- Полная suite: 354 passed, 0 failed, 2 ignored; `cargo check` и
+  `cargo build` — PASS.
+
 В этом файле публикуются пользовательские изменения между версиями TaSQ.
 
-### Unreleased — внутренняя разработка Stage 4.2b / 4.3a (не часть релиза 0.9.1)
+### Stage 4.3b3 Fix1 Rebased — Windows validation completed
+
+- Предыдущий Fix1 не применился к фактической копии после `cargo fmt` из-за
+  несовпадения контекста; он заменён rebased PATCH на точной базе
+  `tasq4.3b3.zip` (SHA-256 `c2111bb7bfce789b31c53604705cff94097c79a5355efccc45aac71aad8349d4`).
+- Render-side Add handler сопоставляет успешный
+  `Result<SlotToken, _>` как `Ok(_)`.
+- Три теста `try_add_payload()` используют `assert!(...is_ok(), message)`
+  вместо `.expect()`, чтобы не требовать `Debug` от move-only payload.
+- Литерал толщины SVG/button border типизирован как `1.0_f32`.
+- Изменены только `src/audio/sparse_runtime_bridge.rs` и `src/app.rs`.
+- `git apply --check`, `git apply` и `git diff --check` прошли на точной
+  базе. Пользователь подтвердил форматирование, focused tests, полную suite
+  (354 passed, 0 failed, 2 ignored), `cargo check` и `cargo build` — PASS.
+
+### Stage 4.3b3 Atomic PlayBatch — Windows compile/tests passed; manual atomicity regression pending
+
+- PlayBatch теперь готовит все Cue во временном наборе и не меняет
+  предыдущие поколения, пока подготовка не завершена целиком.
+- Sparse Add-команды получают batch tracker; render thread обрабатывает
+  их FIFO и публикует общий start-frame gate только после успешной
+  установки всех Sparse payload.
+- Если подготовка Cue не удалась или render-side Ownership отклонил Add,
+  общий gate отменяется; новые Cue не начинают частичное воспроизведение,
+  предыдущие поколения остаются активными.
+- Замена предыдущих поколений и существующий 20 ms GO-again crossfade
+  выполняются только после подтверждения успешной установки batch.
+- Atomic guarantee действует внутри одного output endpoint / Worker.
+  Независимые физические endpoint имеют отдельные sample clocks и не
+  получают межустройственную фазовую синхронизацию.
+- Добавлены focused tests на render-side batch arm, отказ установки и
+  отменённый sample gate. После Rebased Fix1 все четыре audio focused tests,
+  полная suite (354 passed, 0 failed, 2 ignored), `cargo check` и `cargo build`
+  прошли на Windows. Ручная проверка all-or-nothing с намеренно сломанной
+  Cue и GO-again replacement остаётся открытой до Fix2.
+
+### UI Polish v53 — focused Windows tests passed; visual acceptance pending
+
+- Cues menu emoji заменены встроенными SVG.
+- Toolbar Cue-creation buttons объединены общей статичной поверхностью;
+  Notes и Settings остаются отдельными кнопками. Размер hit target — 28×28,
+  on-screen SVG — 20×20; hover +10% и press −5% масштабируют только SVG.
+- Для Dark / Black кнопки используют `#ffffe3`; Light использует фон
+  `#fcfced` и кнопки `#6c6d6d`.
+- Continue control центрирован по вертикали; popup ограничен шириной
+  окна, текст переносится и selected label обрезается по bounds с tooltip.
+- Inspector Notes editor в v53 был увеличен в 1.6 раза. Follow-up Fix1
+  заменяет это на фиксированный target 490×70 px с независимым clamp и
+  внутренней прокруткой длинного текста.
+
+### Unreleased — Stage 4.3b2 Fix1: compile corrections (Windows validation completed)
+
+- Исправлена передача `streams` в `request_sparse_player_retirement` в
+  `audio_worker_loop`: добавлено требуемое изменяемое заимствование.
+- В тесте Production Runtime Bridge аргументы `SamplesBuffer::new`
+  приведены к API Rodio 0.23 через `NonZeroU16` и `NonZeroU32`.
+- Удалён неиспользуемый импорт `rodio::Source`.
+- Изменены только `src/audio/engine.rs` и
+  `src/audio/sparse_runtime_bridge.rs`; production audio behavior
+  намеренно не перепроектировался.
+- `git apply --check`, `git apply` и `git diff --check` прошли на точной
+  загруженной базе. После Fix1 пользователь подтвердил `cargo fmt`,
+  `cargo test` — 348 passed, 0 failed, 2 ignored; `cargo check` и
+  `cargo build` — PASS.
+
+### Unreleased — Stage 4.3b2 Production Runtime Bridge (Windows validation completed)
+
+-   Добавлен production bounded Command Pump для Sparse endpoint.
+-   Реальные подготовленные Cue payload передаются из Audio Worker в
+    render-side fixed-slot Ownership; в callback не создаются и не
+    уничтожаются крупные source resources.
+-   Sparse Renderer подключается один раз к общему Rodio endpoint Mixer
+    и формирует один endpoint frame, маршрутизируя исходные каналы Cue
+    напрямую в назначенные выходы.
+-   Сохранён общий Decoder / Loop / Speed-Pitch / PCM Prefetch /
+    Volume Automation pipeline. Добавлены Sparse control handles для
+    Pause / Resume / Stop / Volume; live routing и output gains
+    обновляются через неблокирующие snapshots.
+-   Reaper ACK forwarding подключён к Worker control loop. В
+    `MIXER_OUTPUT_PROFILE` добавлен счётчик `sparse_active_cues`.
+-   Sparse включается только для ASIO и только при
+    `TASQ_SPARSE_RUNTIME=1`. Без переменной инициализируется прежний
+    Legacy Rodio path. При ошибке инициализации или переполнении Add queue
+    сохраняется fallback на Legacy.
+-   Пользовательская Windows-проверка: `cargo test` — 348 passed,
+    0 failed, 2 ignored; `cargo check` и `cargo build` — PASS.
+-   Ручная Legacy/Sparse проверка через DVS ASIO на 1 / 4 / 5 / 6 / 7
+    одновременно звучащих Cue прошла без наблюдаемого замедления;
+    синхронизация сохранилась. Sparse telemetry зафиксировала до 24
+    активных Cue; в одном окне callback average — 841.45 µs, maximum —
+    2573 µs, over-budget — 0.
+-   Stage 4.3b2 принят по Windows и DVS ASIO проверкам. Финальная
+    аппаратная регрессия на физической Dante системе остаётся в 4.3b5.
+-   Atomic PlayBatch — Stage 4.3b3; Reaper/recovery — Stage 4.3b4;
+    Legacy/Sparse switching и hardware comparison — Stage 4.3b5.
+
+### Unreleased — внутренняя разработка Stage 4.3b2b (не часть релиза 0.9.1)
 
 -   Stage 4.3a Sparse Cue Control Bridge принят после пользовательской
     Windows-проверки Fix1, но остаётся test-only; production Audio Engine
@@ -15,6 +149,42 @@
     342 passed, 0 failed, 2 intentionally ignored. `cargo check` и
     `cargo build` прошли. Fix1 устраняет timing race в синхронизации
     теста; это не исправление DVS и не production integration.
+-   Stage 4.3b1 Split Render / Control Ownership & Reaper ACK Bridge
+    принят после пользовательской Windows-проверки: Ownership 18/18;
+    Reaper 7/7; Runtime Contract 19/19; полная suite — 345 passed,
+    0 failed, 2 intentionally ignored. `cargo fmt`, `cargo check` и
+    `cargo build` прошли.
+-   Stage 4.3b2a Production Ownership Foundation принят после Windows-
+    проверки. Contract, Reaper и split Render / Control Ownership
+    переведены в production compilation; compatibility facade остаётся
+    test-only. Полная suite — 345 passed, 0 failed, 2 intentionally
+    ignored. Live playback не переключался на Sparse Runtime.
+-   Stage 4.3b2b Source Preparation Pipeline прошёл автоматическую
+    Windows-проверку: source preparation — 2/2; Channel Router — 44/44;
+    Time/Pitch — 13/13; полная suite — 347 passed, 0 failed, 2 intentionally
+    ignored. `cargo fmt --all -- --check`, `cargo check` и `cargo build`
+    прошли; предупреждение `dead_code` для `PreparedCueSource.source_channels`
+    остаётся. Ручной тест через Dante подтвердил отсутствие слышимых
+    артефактов до четырёх одновременно звучащих Cue и треск/искажения при
+    превышении четырёх. При пяти instances over-budget составил 856/1665
+    callback (51.4%), при шести — 1255/1359 (92.3%); период callback —
+    2.67 ms, максимум обработки — 4.757 ms. Потерь/восстановлений endpoint
+    не зарегистрировано; hardware underrun counter недоступен. Предупреждение
+    Symphonia `main_data_begin` на Anna ASTI также слышимым дефектом TaSQ
+    не признано: пользователь слышал похожий артефакт на другом устройстве,
+    поэтому вероятна проблема исходного аудиоматериала, но это не доказано.
+    Диагностический performance report не содержит MIDI batches/events
+    и OSC activity; это относится только к данной записи логов. Отдельные
+    аппаратные проверки пользователя подтвердили MIDI Output → Allen &
+    Heath dLive S5000 + DM32 и OSC Output → Resolume Arena. MIDI Input /
+    controller mapping через `nanoKONTROL2` в этой performance-сессии не
+    проверялся. MIDI/OSC Output работают и не входят в Sparse optimization
+    scope. Пользователь дополнительно подтвердил корректную работу
+    Speed/Pitch и Volume Automation на Anna ASTI и Sofia Rotaru. Реальный 6-channel файл отложен:
+    маршрутизация на нужные физические выходы уже проверена и не является
+    текущим блокером. Цель Sparse Runtime — устранить замедление Dante при
+    росте числа одновременных Cue; production integration ещё впереди.
+    Legacy Rodio пока остаётся production playback path.
 -   Stage 4.2b1 Bounded Reaper Handoff прошёл пользовательскую проверку
     на Windows: 7/7 новых тестов; полная suite — 313 passed и 2
     намеренно ignored.
@@ -105,9 +275,104 @@
 
 ## English Version
 
+### Unreleased — Audio Recovery Event-Driven Monitor Fix1 (focused Windows tests passed; hardware regression pending)
+
+- Removed the two-second reconnect polling loop after a previously known Windows audio endpoint disappears.
+- Preserved Windows Core Audio notifications through `IMMNotificationClient`; device events request an immediate scan, while the 60-second fallback interval remains active.
+- An event-triggered scan restarts the fallback deadline. Duplicate callbacks arriving while a refresh request is already queued no longer produce repeated INFO log entries.
+- Detailed background hot-plug scan output is now logged at `DEBUG`; actual device changes and registry errors remain visible.
+- The user applied the PATCH to the Windows working copy. `cargo test device_registry::tests -- --nocapture`: 14 passed, 0 failed, 355 filtered out.
+- The full test suite, `cargo fmt --check`, `cargo check`, `cargo build`, and physical hot-plug regression are not yet confirmed. The test target emitted a separate future-incompatible warning at `src/ui/inspector.rs:148` (`1.0` should be `1.0_f32`); that file is outside this patch's scope.
+
+### Unreleased — Stage 4.3b3 Fix2 + UI Polish Fix1 (Windows verification pending)
+
+- Fixed Sparse GO-again replacement: cleanup no longer retires the incoming
+  generation; the latest previous generation receives the existing 20 ms
+  crossfade and older restart tails are retired.
+- Added Auto-Continue chain preflight before dispatch. A known Audio / Play /
+  Fade preflight error, including an unavailable output endpoint, prevents
+  the checked automatic chain from starting.
+- Moved Notes / Settings to the top-right project-title row and added equal
+  6 px vertical spacing around the Cue-creation toolbar.
+- Inspector Notes targets 490×70 logical px, clamps width and height
+  independently, and scrolls long text internally without auto-growing.
+- The audio PATCH changes only `src/app.rs` and `src/audio/engine.rs`; the UI
+  PATCH changes only `src/app.rs` and `src/ui/inspector.rs`.
+- Both patches passed sequential `git apply --check` / `git apply` on the
+  post-Fix1 `tasq4.3b3.zip` source base. Windows compile/tests are pending.
+
+### Stage 4.3b3 Fix1 Rebased — Windows validation completed
+
+- The user confirmed formatting and all focused tests: Atomic PlayBatch 4/4;
+  UI colors / SVG 2/2; Inspector sizing 3/3.
+- Full suite: 354 passed, 0 failed, 2 ignored; `cargo check` and `cargo build`
+  passed.
+
+### Unreleased — Stage 4.3b3 Atomic PlayBatch (patch prepared; Windows verification pending)
+
+- PlayBatch stages every Cue in a temporary player set and does not modify
+  previous generations until the complete incoming batch is prepared.
+- Sparse Add commands carry a batch tracker. The render thread processes
+  Adds in FIFO order and publishes the shared start-frame gate only after
+  every queued Sparse payload has been installed successfully.
+- If Cue preparation fails or render-side Ownership rejects an Add, the
+  shared gate is cancelled. No partial batch starts and previous generations
+  remain active.
+- Previous-generation replacement and the existing 20 ms GO-again crossfade
+  are applied only after render-side batch installation is confirmed.
+- The atomic guarantee is endpoint-local. Independent physical endpoints
+  use separate sample clocks and are not phase-locked by this transaction.
+- Focused tests cover render-side batch arm, rejected installation and the
+  cancelled sample gate. Windows compilation and test execution are pending.
+
+### Unreleased — UI Polish v53 (UI-only patch prepared; manual verification pending)
+
+- Replaced emoji in the Cues menu with embedded SVG icons.
+- Cue-creation toolbar buttons now share one static background surface;
+  Notes and Settings remain separate buttons. Hit targets are 28×28 and
+  on-screen SVG glyphs are 20×20; hover +10% and press −5% animate only
+  the glyph.
+- Dark / Black toolbar surfaces use `#ffffe3`; Light uses a `#fcfced`
+  application background and `#6c6d6d` toolbar buttons.
+- Continue is vertically centered; popup width is constrained to the
+  window, option text wraps, and the selected label is clipped to its bounds
+  with a full-text tooltip.
+- Inspector Notes editor is initially 1.6× larger and scales down
+  proportionally when the available width or height is insufficient,
+  retaining a 6 px gap before the Timing & Continue column.
+
+### Unreleased — Stage 4.3b2 Fix1: compile corrections (Windows validation completed)
+
+- Added the required mutable borrow when passing `streams` to
+  `request_sparse_player_retirement` in `audio_worker_loop`.
+- Updated the Production Runtime Bridge test's `SamplesBuffer::new`
+  arguments for Rodio 0.23 using `NonZeroU16` and `NonZeroU32`.
+- Removed the unused `rodio::Source` import.
+- Only `src/audio/engine.rs` and `src/audio/sparse_runtime_bridge.rs` changed;
+  production audio behavior was not redesigned.
+- `git apply --check`, `git apply` and `git diff --check` passed on the exact
+  uploaded source archive. The user subsequently confirmed `cargo fmt`,
+  348 passed / 0 failed / 2 ignored, and successful `cargo check` / `cargo build`.
+
+
+
 This file records user-facing changes between TaSQ releases.
 
-### Unreleased — Stage 4.2b / 4.3a Internal Development (Not Part of Release 0.9.1)
+### Unreleased — Stage 4.3b2 Production Runtime Bridge (Windows validation completed)
+
+- The Production Runtime Bridge connects prepared Cue payloads to one shared
+  Sparse Renderer source on the ASIO endpoint mixer. Legacy Rodio remains
+  the default; Sparse is enabled only with `TASQ_SPARSE_RUNTIME=1`.
+- User-run Windows validation reported 348 passed, 0 failed and 2 ignored;
+  `cargo check` and `cargo build` passed.
+- Manual Legacy and Sparse testing through DVS ASIO covered 1 / 4 / 5 / 6 / 7
+  simultaneously sounding Cues without observed slowdown; synchronization
+  was preserved. Sparse logs recorded up to 24 active Cues; one measured
+  callback window averaged 841.45 µs, peaked at 2573 µs and had zero
+  over-budget callbacks.
+- Final physical Dante hardware regression remains part of Stage 4.3b5.
+
+### Unreleased — Stage 4.3b2b Internal Development (Not Part of Release 0.9.1)
 
 -   Stage 4.3a Sparse Cue Control Bridge was accepted after user-run
     Windows validation of Fix1, but remains test-only; the production Audio
@@ -116,6 +381,44 @@ This file records user-facing changes between TaSQ releases.
     342 passed, 0 failed, and 2 intentionally ignored. `cargo check` and
     `cargo build` succeeded. Fix1 resolves a timing race in the test
     synchronization; it is not a DVS fix or production integration.
+-   Stage 4.3b1 Split Render / Control Ownership & Reaper ACK Bridge was
+    accepted after user-run Windows validation: Ownership 18/18; Reaper
+    7/7; Runtime Contract 19/19; the full suite reported 345 passed,
+    0 failed, and 2 intentionally ignored. `cargo fmt`, `cargo check`, and
+    `cargo build` succeeded.
+-   Stage 4.3b2a Production Ownership Foundation was accepted after Windows
+    validation. The Contract, Reaper, and split Render / Control Ownership
+    foundations are included in production compilation; the compatibility
+    facade remains test-only. The full suite reported 345 passed, 0 failed,
+    and 2 intentionally ignored. Live playback was not switched to Sparse
+    Runtime.
+-   Stage 4.3b2b Source Preparation Pipeline passed automated Windows
+    validation: source preparation 2/2; Channel Router 44/44; Time/Pitch
+    13/13; full suite 347 passed, 0 failed, and 2 intentionally ignored.
+    `cargo fmt --all -- --check`, `cargo check`, and `cargo build` passed;
+    the `PreparedCueSource.source_channels` `dead_code` warning remains.
+    Manual listening through the Dante system was clean up to four
+    simultaneous Cues; crackle/distortion was reported above four. At five
+    instances, 856/1,665 callbacks (51.4%) exceeded the 2.67 ms budget; at
+    six, 1,255/1,359 (92.3%) did so. Maximum callback processing time was
+    4.757 ms. Endpoint losses/recoveries/failures were zero; no reliable
+    hardware underrun counter is exposed. The Anna ASTI MP3 decoder warning
+    is not treated as proof of a TaSQ audio defect; the user heard the
+    suspected artifact on another device as well, making source media a
+    plausible but unverified cause. The diagnostic performance report
+    recorded zero MIDI batches/events and zero OSC activity; this describes
+    that log capture only. Separate user-confirmed hardware checks established
+    MIDI Output → Allen & Heath dLive S5000 + DM32 and OSC Output → Resolume
+    Arena. MIDI input/controller mapping through `nanoKONTROL2` was not
+    exercised in that performance session. MIDI/OSC Output are working
+    subsystems and are outside the Sparse optimization scope. The user
+    additionally confirmed Speed/Pitch and Volume Automation working
+    correctly on Anna ASTI and Sofia Rotaru.
+    Playback of a real six-channel source file is deferred: routing to the
+    intended physical outputs has already been verified and is not a current
+    blocker. Sparse Runtime's purpose is to eliminate Dante playback
+    slowdown as concurrent Cue count increases; production integration is
+    still pending. Legacy Rodio remains the production playback path for now.
 -   Stage 4.2b1 Bounded Reaper Handoff passed user-run Windows validation:
     7/7 new tests; the full suite reported 313 passed and 2 intentionally
     ignored.

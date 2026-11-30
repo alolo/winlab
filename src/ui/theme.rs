@@ -72,14 +72,16 @@ impl ThemePalette {
 
     fn light() -> Self {
         Self {
-            bg_dark: Color32::from_rgb(242, 244, 247),
-            bg_panel: Color32::from_rgb(255, 255, 255),
-            bg_row: Color32::from_rgb(248, 249, 251),
-            bg_row_alt: Color32::from_rgb(237, 240, 244),
+            // Warm off-white surfaces reduce the stark white contrast while
+            // preserving clear separation between rows and editable fields.
+            bg_dark: Color32::from_rgb(252, 252, 237), // #fcfced
+            bg_panel: Color32::from_rgb(252, 252, 237),
+            bg_row: Color32::from_rgb(247, 247, 230),
+            bg_row_alt: Color32::from_rgb(240, 240, 222),
             bg_selected: Color32::from_rgb(210, 228, 248),
             bg_active: Color32::from_rgb(225, 244, 232),
             bg_paused: Color32::from_rgb(250, 241, 218),
-            hovered: Color32::from_rgb(225, 232, 241),
+            hovered: Color32::from_rgb(232, 232, 216),
             accent: Color32::from_rgb(40, 105, 190),
             accent2: Color32::from_rgb(30, 145, 90),
             text: Color32::from_rgb(32, 36, 42),
@@ -89,7 +91,7 @@ impl ThemePalette {
             field_border: Color32::BLACK,
             group_outline: Color32::from_rgb(30, 145, 90),
             button_bg: Color32::from_rgb(230, 234, 240),
-            input_bg: Color32::from_rgb(255, 255, 255),
+            input_bg: Color32::from_rgb(255, 255, 227),
             go_btn: Color32::from_rgb(35, 145, 75),
             stop_btn: Color32::from_rgb(185, 55, 55),
             pause_btn: Color32::from_rgb(170, 120, 20),

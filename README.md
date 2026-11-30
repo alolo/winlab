@@ -40,6 +40,8 @@ TaSQ развивается как инструмент для управлен�
 
 ### Состояние разработки
 
+Текущий Audio Recovery Event-Driven Monitor Fix1 применён пользователем на Windows: focused tests `device_registry::tests` — 14 passed, 0 failed. После потери устройства двухсекундный reconnect polling удалён; Windows Core Audio events запускают немедленное сканирование, а 60-секундная резервная проверка сохранена. Полная suite и физический hot-plug regression ещё ожидаются. Это не означает, что универсальное сопоставление всех ASIO-драйверов или весь сценарий восстановления аудиомаршрутов уже принят.
+
 TaSQ 0.9.1 планируется как **Preview Release**, а не как универсально
 подтверждённая production-stable версия.
 
@@ -51,10 +53,29 @@ TaSQ 0.9.1 планируется как **Preview Release**, а не как у�
     разработке.
 -   [CHANGELOG.md](CHANGELOG.md) --- история изменений по версиям.
 
-В частности, остаётся проблема производительности при высокой
-многоканальной нагрузке через Dante Virtual Soundcard. Sparse Mixer,
-который должен помочь с эффективностью многоканального суммирования,
-пока не интегрирован в рабочий Audio Engine. Stage 4.2b1, 4.2b2 и 4.2b3
+Ранее на Legacy Rodio при высокой многоканальной нагрузке через Dante
+Virtual Soundcard наблюдался callback overload и замедление воспроизведения.
+Stage 4.3b2 подключил Sparse Renderer к общему ASIO endpoint mixer.
+После Windows-сборки и 348 успешных автоматических тестов пользователь
+проверил Legacy и Sparse через DVS ASIO при 1, 4, 5, 6 и 7 одновременно
+звучащих Cue: замедления не наблюдалось, синхронизация сохранилась.
+В логах Sparse зафиксировано до 24 активных Cue; в одном измеренном окне
+callback average составил 841.45 µs, maximum — 2573 µs, over-budget —
+0. Legacy остаётся режимом по умолчанию; Sparse включается для ASIO через
+`TASQ_SPARSE_RUNTIME=1`. Финальная аппаратная регрессия на физической Dante
+системе остаётся в Stage 4.3b5; эти результаты не являются гарантией для
+любой конфигурации оборудования.
+
+Stage 4.3b3 Atomic PlayBatch + UI Polish v53 прошли Windows compilation и
+автоматические тесты после Rebased Fix1: 354 passed, 0 failed, 2 ignored;
+`cargo check` и `cargo build` — PASS. В последующих Legacy / Sparse логах
+выявлены два дефекта: Auto-Continue продолжал запуск при известной ошибке
+Cue, а Sparse GO-again cleanup мог остановить incoming generation.
+Подготовлены отдельный Audio Fix2 и UI Polish Fix1. UI включает ручное
+изменение размера Inspector Notes и внутреннюю прокрутку текста. Оба PATCH
+последовательно применяются к `tasq4.3b3fix1.zip`; Windows compile/tests и ручная
+приёмка после них ожидаются.
+ Stage 4.2b1, 4.2b2 и 4.2b3
 ранее прошли пользовательские Windows-проверки. Stage 4.2b4 — test-only
 Lifecycle & Stress Testing — также принят после Windows-проверки:
 Renderer — 9/9; Ownership — 15/15; Reaper — 7/7; Runtime Pump — 13/13;
@@ -73,134 +94,58 @@ Stage 4.3a — test-only Sparse Cue Control Bridge — принят после
 будущего Sparse Renderer, но остаётся test-only: production Audio Engine
 и обычное воспроизведение не менялись. Это не исправление DVS.
 
-**О маршрутизации:** для проектируемого Sparse Mixer 16 выходов —
-обязательный сценарий проверки, а не программный максимум. Искусственное
-ограничение в 16 выходов не планируется: число доступных направлений должно
-определяться выходными каналами выбранного endpoint и возможностями его
-драйвера/backend. Это архитектурная цель разработки, а не подтверждённая
-возможность текущей Preview-сборки; работа с большим числом каналов ещё
-должна пройти отдельные тесты.
+Stage 4.3b1 — Split Render / Control Ownership & Reaper ACK Bridge —
+принят после пользовательской Windows-проверки: `sparse_runtime_ownership`
+18/18; `sparse_runtime_reaper` 7/7; `sparse_runtime_contract` 19/19;
+полная suite — 345 passed, 0 failed, 2 intentionally ignored. Форматирование,
+`cargo check` и `cargo build` прошли.
 
-### Дальнейшая дорожная карта
+Stage 4.3b2a — Production Ownership Foundation — также принят после
+Windows-проверки. Contract, Reaper и split Render / Control Ownership
+переведены в production compilation; объединяющий `CueSourceOwnership`
+compatibility facade остаётся test-only. Command Pump, Renderer и Cue
+Control пока не подключены к обычному воспроизведению. Полная suite —
+345 passed, 0 failed, 2 intentionally ignored; `cargo fmt`, `cargo check`
+и `cargo build` прошли.
 
-В планах — собственные кроссплатформенные DSP-эффекты Reverb, Delay,
-Compressor, Gate и Limiter; обработка Cue и Master Bus через Insert,
-Send и Return; сохранение хвостов Reverb/Delay после естественного
-окончания исходной Cue; а также универсальный MIDI Map Mode для
-фейдеров, потенциометров, кнопок, команд и параметров эффектов.
-Контроллеры не привязываются к конкретной марке. Gated Reverb и
-MIDI-панорамирование в текущий scope не входят. Эти возможности не
-доступны в Preview 0.9.1.
-
-### Перед использованием
-
-1.  Сначала проверьте программу на тестовом проекте.
-2.  Проверьте используемый аудиоинтерфейс, драйвер, sample rate, размер
-    буфера и маршрутизацию.
-3.  Проверьте запуск, остановку, Pause / Resume, Loop и автоматизацию.
-4.  Сохраняйте резервные копии проектов.
-5.  Не используйте Preview-сборку как единственную систему
-    воспроизведения критически важного шоу без предварительных испытаний
-    на целевой конфигурации.
-
-Тестирование отдельных моделей аудиоинтерфейсов не означает
-гарантированную совместимость со всеми устройствами и версиями
-драйверов.
-
-### Сообщить об ошибке
-
-При сообщении об ошибке укажите:
-
--   версию TaSQ и Windows;
--   модель аудиоинтерфейса и версию драйвера;
--   тип драйвера: ASIO, WASAPI или DirectSound;
--   sample rate, размер буфера и число выходных каналов;
--   количество одновременно воспроизводимых Audio Cue;
--   последовательность действий, после которой возникла проблема;
--   диагностические логи, если они доступны.
-
-Не публикуйте конфиденциальные шоу-проекты, личные данные и
-аудиоматериалы, на распространение которых у вас нет прав.
-
-### Лицензия и распространение
-
-Условия использования и распространения определяются лицензией,
-опубликованной в репозитории. Если файл лицензии отсутствует, не следует
-предполагать, что исходный код разрешено свободно использовать, изменять
-или распространять.
-
-------------------------------------------------------------------------
-
-## English Version
-
-**TaSQ (Theatre Show Cue)** is an application for managing cues and
-event sequences during theatre productions, concerts, and other live
-events.
-
-**Version:** `0.9.1 Preview`\
-**Platform:** Windows\
-**Status:** Preview build intended for testing and feedback.
-
-TaSQ is being developed as a tool for audio playback, cue groups, and
-MIDI/OSC control. The application is under active development. Before
-using it in a live production, test it with your own equipment and a
-copy of your show project.
-
-### Features
-
--   Audio Cue management and playback.
--   Cue groups and event sequences.
--   Normal, Playlist, All Cues, and Timeline modes.
--   Auto-Continue and Auto-Follow for automatic transitions between cues
-    and groups.
--   Simultaneous playback of multiple Audio Cues.
--   Infinite Loop, Pause / Resume, Stop, and StopFade.
--   Playback volume, routing, and parameter automation.
--   MIDI Output and OSC Output.
--   MIDI Time Code (MTC) Output Cue is planned but is not implemented in
-    Preview 0.9.1.
--   Text Score export to PDF/DOCX and editable export templates are
-    planned but not yet implemented.
--   Native DSP effects (Reverb, Delay, Compressor, Gate, Limiter), FX
-    Insert / Send / Return, and a generic MIDI Map Mode are on the roadmap
-    and are not implemented yet.
-
-See [FEATURES.md](FEATURES.md) for the feature status and the scope of
-testing performed.
-
-### Development Status
-
-TaSQ 0.9.1 is intended as a **Preview Release**, not as a universally
-validated production-stable version.
-
-Known limitations and unfinished features are documented separately:
-
--   [KNOWN_ISSUES.md](KNOWN_ISSUES.md) --- known issues and limitations.
--   [FEATURES.md](FEATURES.md) --- available features and features in
-    development.
--   [CHANGELOG.md](CHANGELOG.md) --- version history.
-
-One known issue is performance under high multichannel load with Dante
-Virtual Soundcard. The Sparse Mixer, which is intended to improve
-multichannel mixing efficiency, has not yet been integrated into the
-production Audio Engine. Stages 4.2b1, 4.2b2, and 4.2b3 previously passed
-user-run Windows validation. Stage 4.2b4 — test-only Lifecycle & Stress
-Testing — has also been accepted after Windows validation: Renderer 9/9;
-Ownership 15/15; Reaper 7/7; Runtime Pump 13/13; Runtime Contract 19/19;
-Sparse Mixer 11 passed and 1 intentionally ignored. The full suite
-reported 340 discovered, 338 passed, 0 failed, and 2 intentionally
-ignored. `cargo fmt`, `cargo fmt --check`, `cargo check`, and `cargo build`
-succeeded. These stages remain outside normal playback: the production
-Audio Engine and DVS behavior have not changed, and the DVS issue is not
-considered fixed.
-
-Stage 4.3a — the test-only Sparse Cue Control Bridge — was accepted
-after user-run Windows validation of Fix1: the Reaper acknowledgement
-test passed 20/20 consecutive runs; Ownership passed 15/15; the full suite
-reported 342 passed, 0 failed, and 2 intentionally ignored. `cargo check`
-and `cargo build` succeeded. The stage validates the control contract for
-a future Sparse Renderer, but remains test-only: the production Audio
-Engine and normal playback were not changed. This is not a DVS fix.
+Stage 4.3b2b — Source Preparation Pipeline — passed automated Windows
+validation: source preparation 2/2; Channel Router 44/44; Time/Pitch 13/13;
+full suite 347 passed, 0 failed, and 2 intentionally ignored.
+`cargo fmt --all -- --check`, `cargo check`, and `cargo build` passed;
+check/build emitted one `dead_code` warning for the currently unread
+`PreparedCueSource.source_channels` field at the b2b stage. The 4.3b2
+Production Runtime Bridge now consumes this field; Windows `cargo check`
+must confirm the previous warning is cleared. Manual playback testing
+through the Dante system confirmed clean output up to four simultaneous Cues and
+audible crackle/distortion above four. Callback processing exceeded its
+2.67 ms budget in 856/1,665 callbacks at five instances and 1,255/1,359
+callbacks at six instances; the maximum was 4.757 ms. Endpoint losses,
+recoveries, and recovery failures remained zero; the backend has no
+reliable hardware underrun counter. Speed/Pitch and Volume Automation were separately confirmed by the user
+as working correctly on Anna ASTI and Sofia Rotaru. A real six-channel
+source file is deferred: routing to the intended physical outputs was
+already verified, so six-channel file playback is not a current acceptance
+gate. The Anna ASTI MP3 warning was logged at a non-zero source offset;
+the user also heard the suspected artifact on another device, so a
+source-media issue is plausible but unverified. The diagnostic
+performance report recorded zero MIDI batches/events and zero OSC activity;
+this describes that log capture only. Separate user-confirmed hardware
+checks established that TaSQ MIDI Output commands are received by the
+Allen & Heath dLive S5000 with DM32, and OSC Output commands are received
+by Resolume Arena. MIDI input/controller mapping through `nanoKONTROL2`
+was not exercised in that performance capture. MIDI/OSC output are working
+subsystems and are outside the Sparse optimization scope. Earlier Legacy Rodio tests showed callback overload and playback slowdown
+under high multichannel Dante Virtual Soundcard load. Stage 4.3b2 connected
+the Sparse Renderer to the shared ASIO endpoint mixer. After Windows
+compilation and 348 passing automated tests, the user tested Legacy and
+Sparse through DVS ASIO with 1, 4, 5, 6 and 7 simultaneously sounding Cues:
+no slowdown was observed and synchronization was preserved. Sparse logs
+recorded up to 24 active Cues; in one measured window callback average was
+841.45 µs, maximum was 2573 µs, and over-budget callbacks were 0. Legacy
+remains the default path; Sparse is enabled for ASIO only by setting
+`TASQ_SPARSE_RUNTIME=1`. Final hardware regression on the physical Dante
+system remains in Stage 4.3b5; these results are not a guarantee for every
+hardware configuration.
 
 **About routing scalability:** 16 output destinations are a mandatory
 validation scenario for the planned Sparse Mixer, not a software maximum.

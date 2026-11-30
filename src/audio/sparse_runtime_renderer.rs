@@ -1,27 +1,28 @@
-//! Stage 4.2b3 test-only sparse endpoint PCM renderer.
-//!
-//! Each Cue keeps a frame-sized scratch buffer for its own source-channel
-//! count. The renderer resamples to the endpoint rate without changing that
-//! channel count, then routes/sums directly into one preallocated endpoint
-//! frame. Cue payloads remain in the Stage 4.2b2 ownership table; render only
-//! borrows Active payloads and never takes ownership or performs retirement.
-//!
-//! This module is included under `#[cfg(test)]` and is not connected to the
-//! production DeviceOutput, CPAL/ASIO, WASAPI, DirectSound or Rodio playback.
+//! Sparse per-Cue render resources shared by the test renderer and the
+//! production Runtime Bridge. Each Cue keeps source-channel-sized scratch;
+//! routing is refreshed from control-side snapshots without blocking render.
 
 use super::db_to_linear;
+#[cfg(test)]
 use super::sparse_runtime_contract::{CueKey, SlotError, SlotToken};
 use super::sparse_runtime_control::SparseCueRenderControl;
+use super::sparse_runtime_ownership::CueSourcePayload;
+#[cfg(test)]
 use super::sparse_runtime_ownership::{
-    AckReport, AddSourceError, CueSourceOwnership, CueSourcePayload, RetireAllReport, RetireStatus,
-    RetryReport,
+    AckReport, AddSourceError, CueSourceOwnership, RetireAllReport, RetireStatus, RetryReport,
 };
-use crate::cue::{ChannelRoute, OutputChannelSetting};
+use crate::cue::ChannelRoute;
+#[cfg(test)]
+use crate::cue::OutputChannelSetting;
+use parking_lot::RwLock;
 use rodio::Source;
+#[cfg(test)]
 use std::num::{NonZeroU16, NonZeroU32};
+use std::sync::Arc;
 
 pub(crate) type SparseSource = Box<dyn Source<Item = f32> + Send>;
 pub(crate) type SparseRendererPayload = CueSourcePayload<SparseSource, SparseCueRenderResources>;
+#[cfg(test)]
 pub(crate) type SparseRendererOwnership =
     CueSourceOwnership<SparseSource, SparseCueRenderResources>;
 
@@ -39,9 +40,9 @@ struct SparseSourceChannelRoute {
 }
 
 #[derive(Clone, Copy)]
-struct SparseEndpointOutputSetting {
-    active: bool,
-    gain_linear: f32,
+pub(crate) struct SparseEndpointOutputSetting {
+    pub(crate) active: bool,
+    pub(crate) gain_linear: f32,
 }
 
 pub(crate) struct SparseCueRenderResources {
@@ -50,6 +51,11 @@ pub(crate) struct SparseCueRenderResources {
     routes: Vec<SparseSourceChannelRoute>,
     cue_trim: f32,
     control: Option<SparseCueRenderControl>,
+    live_routes: Option<Arc<RwLock<Vec<ChannelRoute>>>>,
+    live_output_gains: Option<Arc<RwLock<Vec<f32>>>>,
+    cached_output_gains: Vec<f32>,
+    frames_until_settings_refresh: usize,
+    output_channels: usize,
     finished: bool,
 }
 
@@ -74,7 +80,7 @@ impl SparseCueRenderResources {
                 .min(output_channels - 1);
             let gain_linear = db_to_linear(route.map(|route| route.gain_db).unwrap_or(0.0));
 
-            let mut destinations = Vec::new();
+            let mut destinations = Vec::with_capacity(output_channels);
             if let Some(route) = route {
                 for &output_channel in &route.output_channels {
                     if output_channel < output_channels
@@ -123,11 +129,138 @@ impl SparseCueRenderResources {
             routes: prepared_routes,
             cue_trim,
             control,
+            live_routes: None,
+            live_output_gains: None,
+            cached_output_gains: cue_output_gains_db.to_vec(),
+            frames_until_settings_refresh: 0,
+            output_channels,
             finished: false,
         }
     }
 
-    fn is_finished(&self) -> bool {
+    pub(crate) fn new_live(
+        source_channels: usize,
+        output_channels: usize,
+        routes: Arc<RwLock<Vec<ChannelRoute>>>,
+        cue_output_gains_db: Arc<RwLock<Vec<f32>>>,
+        cue_trim: f32,
+        control: SparseCueRenderControl,
+    ) -> Self {
+        let route_snapshot = routes.read().clone();
+        let gain_snapshot = cue_output_gains_db.read().clone();
+        let mut resources = Self::new(
+            source_channels,
+            output_channels,
+            &route_snapshot,
+            &gain_snapshot,
+            cue_trim,
+            Some(control),
+        );
+        resources.live_routes = Some(routes);
+        resources.live_output_gains = Some(cue_output_gains_db);
+        resources.frames_until_settings_refresh = 0;
+        resources
+    }
+
+    pub(crate) fn mark_finished(&mut self) {
+        self.finished = true;
+        if let Some(control) = &self.control {
+            control.mark_finished();
+        }
+    }
+
+    fn refresh_live_settings(&mut self) {
+        if self.frames_until_settings_refresh > 0 {
+            self.frames_until_settings_refresh -= 1;
+            return;
+        }
+        self.frames_until_settings_refresh = 127;
+
+        if let Some(routes) = self
+            .live_routes
+            .as_ref()
+            .and_then(|routes| routes.try_read())
+        {
+            for source_index in 0..self.routes.len() {
+                let cached = &mut self.routes[source_index];
+                if let Some(route) = routes.get(source_index) {
+                    cached.active = route.active;
+                    cached.master_enabled = route.master_enabled;
+                    cached.gain_linear = db_to_linear(route.gain_db);
+                    cached.destinations.clear();
+                    for &destination in &route.output_channels {
+                        if destination < self.output_channels
+                            && !cached
+                                .destinations
+                                .iter()
+                                .any(|item| item.output_channel == destination)
+                        {
+                            cached.destinations.push(SparseDestination {
+                                output_channel: destination,
+                                cue_output_gain_linear: db_to_linear(
+                                    self.cached_output_gains
+                                        .get(destination)
+                                        .copied()
+                                        .unwrap_or(0.0),
+                                ),
+                            });
+                        }
+                    }
+                    if cached.destinations.is_empty() && cached.active {
+                        let fallback = route.output_channel.min(self.output_channels - 1);
+                        cached.destinations.push(SparseDestination {
+                            output_channel: fallback,
+                            cue_output_gain_linear: db_to_linear(
+                                self.cached_output_gains
+                                    .get(fallback)
+                                    .copied()
+                                    .unwrap_or(0.0),
+                            ),
+                        });
+                    }
+                    cached
+                        .destinations
+                        .sort_unstable_by_key(|item| item.output_channel);
+                } else {
+                    cached.active = true;
+                    cached.master_enabled = true;
+                    cached.gain_linear = 1.0;
+                    cached.destinations.clear();
+                    cached.destinations.push(SparseDestination {
+                        output_channel: source_index.min(self.output_channels - 1),
+                        cue_output_gain_linear: db_to_linear(
+                            self.cached_output_gains
+                                .get(source_index.min(self.output_channels - 1))
+                                .copied()
+                                .unwrap_or(0.0),
+                        ),
+                    });
+                }
+            }
+        }
+
+        if let Some(gains) = self
+            .live_output_gains
+            .as_ref()
+            .and_then(|gains| gains.try_read())
+        {
+            for (cached, gain) in self.cached_output_gains.iter_mut().enumerate() {
+                *gain = gains.get(cached).copied().unwrap_or(0.0);
+            }
+            for route in &mut self.routes {
+                for destination in &mut route.destinations {
+                    destination.cue_output_gain_linear = db_to_linear(
+                        self.cached_output_gains
+                            .get(destination.output_channel)
+                            .copied()
+                            .unwrap_or(0.0),
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
         self.finished
             || self
                 .control
@@ -138,7 +271,7 @@ impl SparseCueRenderResources {
     /// Pulls one complete source-channel frame and sums only configured routes.
     /// All vectors and endpoint scratch are prepared before rendering.
     #[inline]
-    fn mix_next_frame_into(
+    pub(crate) fn mix_next_frame_into(
         &mut self,
         source: &mut SparseSource,
         output_frame: &mut [f32],
@@ -148,6 +281,7 @@ impl SparseCueRenderResources {
         if self.finished {
             return;
         }
+        self.refresh_live_settings();
 
         if let Some(control) = &self.control {
             if !control.begin_endpoint_frame() {
@@ -206,6 +340,7 @@ impl SparseCueRenderResources {
 
 /// Test-only renderer for one endpoint. It owns a fixed-slot Cue source table
 /// and one endpoint-sized PCM frame; each Cue owns only source-channel scratch.
+#[cfg(test)]
 pub(crate) struct SparseRuntimeRenderer {
     ownership: SparseRendererOwnership,
     output_channels: usize,
@@ -216,6 +351,7 @@ pub(crate) struct SparseRuntimeRenderer {
     master_gain: f32,
 }
 
+#[cfg(test)]
 impl SparseRuntimeRenderer {
     pub(crate) fn new(
         output_channels: usize,
@@ -397,6 +533,7 @@ impl SparseRuntimeRenderer {
     }
 }
 
+#[cfg(test)]
 impl Iterator for SparseRuntimeRenderer {
     type Item = f32;
 
@@ -417,6 +554,7 @@ impl Iterator for SparseRuntimeRenderer {
     }
 }
 
+#[cfg(test)]
 impl Source for SparseRuntimeRenderer {
     fn current_span_len(&self) -> Option<usize> {
         None

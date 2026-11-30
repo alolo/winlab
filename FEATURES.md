@@ -40,7 +40,7 @@
 
 #### MIDI и OSC
 
--   [x] MIDI Output проверен на Allen & Heath dLive S5000.
+-   [x] MIDI Output проверен на Allen & Heath dLive S5000 + DM32.
 -   [x] OSC Output проверен с Resolume Arena.
 
 #### Аудиодрайверы и оборудование
@@ -69,35 +69,29 @@ callback over-budget события в этом тесте не зарегист
 Следующие возможности не следует считать доступными в текущей
 Preview-сборке:
 
--   [ ] **Sparse Mixer / Dynamic PCM Mixer** --- более эффективное
-    суммирование аудио для многоканальных конфигураций. Этапы Runtime
-    Contract (4.1) и Runtime Command Pump (4.2a) прошли отдельные
-    пользовательские unit-тесты, но остаются test-only и не подключены
-    к обычному воспроизведению. Stage 4.2b1 прошёл Windows-проверку:
-    7/7 новых тестов; полная suite — 313 passed, 2 намеренно ignored.
-    Stage 4.2b2 принят после Windows-проверки: Ownership 12/12; Reaper
-    7/7; Runtime Pump 12/12; Runtime Contract 19/19; Sparse Mixer
-    11 passed, 1 ignored; полная suite — 325 passed, 0 failed, 2 ignored.
-    Stage 4.2b3 также принят после Windows-проверки: Renderer 5/5;
-    Runtime Pump 13/13; Ownership 12/12; Reaper 7/7; Runtime Contract
-    19/19; Sparse Mixer 11 passed, 1 ignored; полная suite — 331 passed,
-    0 failed, 2 ignored. `cargo fmt --check`, `cargo check` и `cargo build`
-    прошли. Stage 4.2b4 Lifecycle & Stress Testing принят после
-    пользовательской Windows-проверки: Renderer 9/9; Ownership 15/15;
-    Reaper 7/7; Runtime Pump 13/13; Runtime Contract 19/19; Sparse Mixer
-    11 passed, 1 intentionally ignored; полная suite — 340 discovered,
-    338 passed, 0 failed, 2 intentionally ignored. `cargo fmt`,
-    `cargo fmt --check`, `cargo check` и `cargo build` прошли. Все этапы
-    остаются test-only и не подключены к обычному воспроизведению.
-    Stage 4.3a — Sparse Cue Control Bridge — принят после Windows-проверки
-    Fix1: Reaper acknowledgement test 20/20; Ownership 15/15; полная
-    suite 342 passed, 0 failed, 2 intentionally ignored; `cargo check`
-    и `cargo build` прошли. Этап остаётся test-only и не подключён к
-    production Audio Engine; улучшение DVS не подтверждено. **Масштабирование Routing:** 16 output destinations —
-    обязательный тестовый сценарий, а не программный лимит. В Stage 4.2b3 синтетические тесты 16 / 32 / 64 / 128 destinations
-    прошли; это не подтверждение аппаратной поддержки. Искусственный
-    предел в 16 выходов не планируется; фактическое число должно
-    определяться возможностями endpoint/backend.
+-   [~] **Windows Audio Device Recovery monitor** --- событийное обновление реестра через `IMMNotificationClient`; двухсекундный reconnect polling удалён, резервное сканирование с интервалом 60 секунд сохранено. Focused Windows tests: 14 passed, 0 failed. Физический hot-plug, полная suite и восстановление всех типов ASIO-драйверов ещё не подтверждены.
+-   [~] **Sparse Runtime / Production ASIO Bridge** --- интеграция
+    production playback выполнена в Stage 4.3b2. Windows-проверка:
+    348 passed, 0 failed, 2 intentionally ignored; `cargo check` и
+    `cargo build` прошли. Пользователь вручную проверил Legacy и Sparse
+    через DVS ASIO при 1 / 4 / 5 / 6 / 7 одновременно звучащих Cue:
+    замедления не наблюдалось, синхронизация сохранилась. В логах
+    зафиксировано до 24 активных Sparse Cue; в одном окне callback average
+    841.45 µs, maximum 2573 µs, over-budget 0. Legacy остаётся default,
+    Sparse включается только для ASIO через `TASQ_SPARSE_RUNTIME=1`.
+    Финальная физическая Dante-регрессия остаётся в Stage 4.3b5; это не
+    гарантия для всех аппаратных конфигураций. Stage 4.3b3 Atomic PlayBatch
+    и UI Polish v53 прошли Windows compile/tests после Rebased Fix1
+    (354 passed, 0 failed, 2 ignored). Для двух дефектов, найденных в Legacy /
+    Sparse логах, подготовлен отдельный Audio Fix2; UI Polish Fix1 добавляет
+    ручное изменение размера Inspector Notes. Windows verification этих
+    последних PATCH ещё ожидается.
+    **Масштабирование Routing:** 16 output destinations —
+    обязательный тестовый сценарий, а не программный лимит. В Stage 4.2b3
+    синтетические тесты 16 / 32 / 64 / 128 destinations прошли; это не
+    подтверждение аппаратной поддержки. Искусственный предел в 16 выходов
+    не планируется; фактическое число определяется endpoint/backend.
+
 -   [ ] **До 256 одновременно звучащих Audio Cue на одном endpoint** ---
     целевой показатель будущего движка. Это не реализованный лимит
     текущей версии и не ограничение общего количества Cue в проекте.
@@ -153,7 +147,8 @@ Preview-сборке:
     аудиоустройств.
 -   Гарантированная работа любого количества Cue через Dante Virtual
     Soundcard.
--   Производственный Sparse Mixer.
+-   Универсальная гарантия производительности Sparse на любых Dante /
+    ASIO конфигурациях до завершения Stage 4.3b5 hardware regression.
 -   MIDI Time Code (MTC) Output.
 -   Экспорт Text Score / Cue Sheet в PDF и DOCX.
 -   Редактирование пользовательских шаблонов Text Score.
@@ -217,7 +212,7 @@ interface, or driver.
 
 #### MIDI and OSC
 
--   [x] MIDI Output tested with an Allen & Heath dLive S5000.
+-   [x] MIDI Output tested with an Allen & Heath dLive S5000 + DM32.
 -   [x] OSC Output tested with Resolume Arena.
 
 #### Audio Drivers and Hardware
@@ -246,38 +241,25 @@ performance on every system.
 The following features should not be considered available in the current
 Preview build:
 
--   [ ] **Sparse Mixer / Dynamic PCM Mixer** --- more efficient audio
-    summing for multichannel configurations. The Runtime Contract (4.1)
-    and Runtime Command Pump (4.2a) have passed separate user-run unit
-    tests, but remain test-only and are not connected to normal playback.
-    Stage 4.2b1 passed user-run Windows validation: 7/7 new tests, with
-    313 passed and 2 intentionally ignored in the full suite. Stage 4.2b2
-    was accepted after Windows validation: Ownership 12/12; Reaper 7/7;
-    Runtime Pump 12/12; Runtime Contract 19/19; Sparse Mixer 11 passed
-    and 1 ignored; full suite 325 passed, 0 failed, and 2 ignored.
-    `cargo fmt --check`, `cargo check`, and `cargo build` succeeded.
-    Stage 4.2b3 was also accepted after user-run Windows validation:
-    Renderer 5/5; Runtime Pump 13/13; Ownership 12/12; Reaper 7/7;
-    Runtime Contract 19/19; Sparse Mixer 11 passed, 1 ignored; full suite
-    331 passed, 0 failed, 2 ignored. Stage 4.2b4 Lifecycle & Stress
-    Testing was accepted after user-run Windows validation: Renderer 9/9;
-    Ownership 15/15; Reaper 7/7; Runtime Pump 13/13; Runtime Contract
-    19/19; Sparse Mixer 11 passed and 1 intentionally ignored; the full
-    suite reported 340 discovered, 338 passed, 0 failed, and 2
-    intentionally ignored. `cargo fmt`, `cargo fmt --check`, `cargo check`,
-    and `cargo build` succeeded. All these stages remain test-only and
-    are not connected to normal playback. Stage 4.3a — Sparse Cue Control Bridge — was accepted after Fix1
-    Windows validation: the Reaper acknowledgement test passed 20/20
-    consecutive runs; Ownership passed 15/15; the full suite reported
-    342 passed, 0 failed, and 2 intentionally ignored; `cargo check` and
-    `cargo build` succeeded. Stage 4.3a remains test-only and is not
-    integrated into the production Audio Engine; no DVS improvement is
-    confirmed. **Routing scalability:** 16 output
-    destinations are a mandatory test scenario, not a software limit.
-    Stage 4.2b3 synthetic tests for 16 / 32 / 64 / 128 destinations passed;
-    this does not establish hardware support. No artificial 16-output cap
-    is intended; the actual count should follow endpoint/backend
-    capabilities.
+-   [~] **Windows Audio Device Recovery monitor** --- event-driven registry refresh through `IMMNotificationClient`; the two-second reconnect polling loop has been removed and the 60-second fallback scan remains. Focused Windows tests: 14 passed, 0 failed. Physical hot-plug, the full test suite, and recovery across all ASIO driver implementations are not yet confirmed.
+-   [~] **Sparse Runtime / Production ASIO Bridge** --- production
+    playback integration was implemented in Stage 4.3b2. Windows validation:
+    348 passed, 0 failed, 2 intentionally ignored; `cargo check` and
+    `cargo build` passed. The user manually tested Legacy and Sparse through
+    DVS ASIO with 1 / 4 / 5 / 6 / 7 simultaneously sounding Cues: no slowdown
+    was observed and synchronization was preserved. Logs recorded up to 24
+    active Sparse Cues; one callback window averaged 841.45 µs, peaked at
+    2573 µs and had zero over-budget callbacks. Legacy remains the default;
+    Sparse is enabled only for ASIO with `TASQ_SPARSE_RUNTIME=1`. Final
+    physical Dante regression remains in Stage 4.3b5; this is not a guarantee
+    for every hardware configuration. Stage 4.3b3 Atomic PlayBatch is prepared
+    separately and awaits Windows verification.
+    **Routing scalability:** 16 output destinations are a mandatory test
+    scenario, not a software limit. Stage 4.2b3 synthetic tests for 16 / 32 /
+    64 / 128 destinations passed; this does not establish hardware support.
+    No artificial 16-output cap is intended; the actual count follows the
+    endpoint/backend capabilities.
+
 -   [ ] **Up to 256 simultaneously active Audio Cues on one endpoint**
     --- a target for the future engine. This is not an implemented limit
     in the current version and does not limit the total number of Cues
@@ -332,7 +314,8 @@ Preview build:
 -   Full synchronization between independent audio devices.
 -   Guaranteed operation with any number of Cues through Dante Virtual
     Soundcard.
--   Production Sparse Mixer.
+-   A universal Sparse performance guarantee across all Dante / ASIO
+    configurations before Stage 4.3b5 hardware regression is complete.
 -   MIDI Time Code (MTC) Output.
 -   Text Score / Cue Sheet export to PDF and DOCX.
 -   Editing custom Text Score templates.

@@ -39,8 +39,12 @@ pub const TOOLBAR_ICON_ROLES: &[(&str, &str)] = &[
     ("settings", "Settings"),
 ];
 
-const TOOLBAR_BUTTON_ICON_INSET: f32 = 6.0;
-const SVG_ICON_LOGICAL_SIZE: f32 = 38.0;
+pub const TOOLBAR_BUTTON_SIZE: f32 = 28.0;
+pub const TOOLBAR_GLYPH_SIZE: f32 = 20.0;
+const TOOLBAR_ICON_HOVER_SCALE: f32 = 1.10;
+const TOOLBAR_ICON_PRESS_SCALE: f32 = 0.95;
+const TOOLBAR_ICON_ANIMATION_SECONDS: f32 = 0.10;
+const SVG_ICON_LOGICAL_SIZE: f32 = TOOLBAR_GLYPH_SIZE;
 const SVG_SUPERSAMPLE_FACTOR: f32 = 4.0;
 const MAX_SVG_TEXTURE_SIDE: u32 = 1024;
 
@@ -161,14 +165,19 @@ fn normalize_icon_key(key: &str) -> Option<&'static str> {
     }
 }
 
-/// The top-toolbar button fill and SVG foreground are deliberately inverted:
-/// Light uses black buttons with white glyphs; Dark/Black use white buttons
-/// with black glyphs. Custom uses its own selected button fill and chooses a
+/// Toolbar colors use warm cream surfaces in dark rooms and muted charcoal
+/// surfaces in Light mode. Custom keeps its user-selected fill and chooses a
 /// contrasting black or white SVG glyph from that fill's luminance.
 pub fn toolbar_icon_colors(appearance: &AppearanceSettings) -> (Color32, Color32) {
     match appearance.preset {
-        ThemePreset::Light => (Color32::BLACK, Color32::WHITE),
-        ThemePreset::Dark | ThemePreset::Black => (Color32::WHITE, Color32::BLACK),
+        ThemePreset::Light => (
+            Color32::from_rgb(108, 109, 109), // #6c6d6d
+            Color32::from_rgb(255, 255, 227), // #ffffe3
+        ),
+        ThemePreset::Dark | ThemePreset::Black => (
+            Color32::from_rgb(255, 255, 227), // #ffffe3
+            Color32::from_rgb(24, 24, 24),
+        ),
         ThemePreset::Custom => {
             let [red, green, blue] = appearance.toolbar_button_color;
             let fill = Color32::from_rgb(red, green, blue);
@@ -205,7 +214,7 @@ fn svg_icon_bytes(key: &str) -> Option<&'static [u8]> {
 fn svg_icon_target_side(pixels_per_point: f32) -> u32 {
     (SVG_ICON_LOGICAL_SIZE * pixels_per_point * SVG_SUPERSAMPLE_FACTOR)
         .round()
-        .clamp(152.0, MAX_SVG_TEXTURE_SIDE as f32) as u32
+        .clamp(80.0, MAX_SVG_TEXTURE_SIDE as f32) as u32
 }
 
 fn render_svg_texture(
@@ -360,8 +369,41 @@ pub fn import_custom_icon(source: &Path, role: &str) -> Result<String, String> {
     Ok(destination.to_string_lossy().into_owned())
 }
 
-/// Draw a square toolbar button with a 38x38 SVG glyph inset into its 42x42
-/// clickable surface, leaving the contrasting button background visible.
+/// Resolve the hover/press animation for the SVG glyph only. The hit target
+/// and its background remain fixed, so neighbouring toolbar controls never move.
+fn animated_glyph_rect(ui: &Ui, response: &Response, rect: Rect) -> Rect {
+    let target_scale = if response.is_pointer_button_down_on() {
+        TOOLBAR_ICON_PRESS_SCALE
+    } else if response.hovered() {
+        TOOLBAR_ICON_HOVER_SCALE
+    } else {
+        1.0
+    };
+    let scale =
+        ui.ctx()
+            .animate_value_with_time(response.id, target_scale, TOOLBAR_ICON_ANIMATION_SECONDS);
+    let glyph_size = TOOLBAR_GLYPH_SIZE.min(rect.width().min(rect.height()));
+    Rect::from_center_size(rect.center(), Vec2::splat(glyph_size * scale))
+}
+
+/// Draw an icon-only toolbar hit target. It is intended for buttons inside a
+/// shared background group; only the SVG glyph responds to hover and press.
+pub fn icon_glyph_button(ui: &mut Ui, texture_id: TextureId, button_size: Vec2) -> Response {
+    let (rect, response) = ui.allocate_exact_size(button_size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let icon_rect = animated_glyph_rect(ui, &response, rect);
+        ui.painter().image(
+            texture_id,
+            icon_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+    response
+}
+
+/// Draw a standalone toolbar button with a fixed surface and an animated SVG
+/// glyph. The button background, border and clickable rectangle do not scale.
 pub fn icon_button(
     ui: &mut Ui,
     texture_id: TextureId,
@@ -372,24 +414,59 @@ pub fn icon_button(
     let (rect, response) = ui.allocate_exact_size(button_size, Sense::click());
     if ui.is_rect_visible(rect) {
         ui.painter().rect_filled(rect, 6_u8, fill);
-        if response.hovered() {
-            let hover_tint = if fill == Color32::WHITE {
-                Color32::from_rgba_unmultiplied(0, 0, 0, 14)
-            } else {
-                Color32::from_white_alpha(14)
-            };
-            ui.painter().rect_filled(rect, 6_u8, hover_tint);
-        }
         ui.painter()
             .rect_stroke(rect, 6_u8, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-        let icon_size =
-            (button_size.x.min(button_size.y) - TOOLBAR_BUTTON_ICON_INSET * 2.0).max(1.0);
-        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
+        let icon_rect = animated_glyph_rect(ui, &response, rect);
         ui.painter().image(
             texture_id,
             icon_rect,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,
+        );
+    }
+    response
+}
+
+/// A compact SVG-backed menu row. The full row remains the hit target while
+/// the icon and label follow the active egui theme.
+pub fn icon_menu_item(ui: &mut Ui, texture_id: TextureId, label: &str) -> Response {
+    let size = Vec2::new(
+        ui.available_width().max(176.0),
+        ui.spacing().interact_size.y,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.visuals();
+        if response.is_pointer_button_down_on() {
+            ui.painter()
+                .rect_filled(rect, 2_u8, visuals.widgets.active.bg_fill);
+        } else if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, 2_u8, visuals.widgets.hovered.bg_fill);
+        }
+
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 17.0, rect.center().y),
+            Vec2::splat(16.0),
+        );
+        ui.painter().image(
+            texture_id,
+            icon_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let font_id = ui
+            .style()
+            .text_styles
+            .get(&egui::TextStyle::Button)
+            .cloned()
+            .unwrap_or_else(|| egui::FontId::proportional(14.0));
+        ui.painter().text(
+            Pos2::new(rect.left() + 32.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font_id,
+            visuals.text_color(),
         );
     }
     response
@@ -430,19 +507,28 @@ mod tests {
         appearance.preset = ThemePreset::Dark;
         assert_eq!(
             toolbar_icon_colors(&appearance),
-            (Color32::WHITE, Color32::BLACK)
+            (
+                Color32::from_rgb(255, 255, 227),
+                Color32::from_rgb(24, 24, 24)
+            )
         );
 
         appearance.preset = ThemePreset::Black;
         assert_eq!(
             toolbar_icon_colors(&appearance),
-            (Color32::WHITE, Color32::BLACK)
+            (
+                Color32::from_rgb(255, 255, 227),
+                Color32::from_rgb(24, 24, 24)
+            )
         );
 
         appearance.preset = ThemePreset::Light;
         assert_eq!(
             toolbar_icon_colors(&appearance),
-            (Color32::BLACK, Color32::WHITE)
+            (
+                Color32::from_rgb(108, 109, 109),
+                Color32::from_rgb(255, 255, 227)
+            )
         );
     }
 
@@ -480,10 +566,10 @@ mod tests {
 
     #[test]
     fn svg_icon_texture_size_is_four_times_the_physical_glyph_size() {
-        assert_eq!(svg_icon_target_side(1.0), 152);
-        assert_eq!(svg_icon_target_side(1.25), 190);
-        assert_eq!(svg_icon_target_side(2.0), 304);
-        assert_eq!(svg_icon_target_side(3.0), 456);
+        assert_eq!(svg_icon_target_side(1.0), 80);
+        assert_eq!(svg_icon_target_side(1.25), 100);
+        assert_eq!(svg_icon_target_side(2.0), 160);
+        assert_eq!(svg_icon_target_side(3.0), 240);
     }
 
     #[test]

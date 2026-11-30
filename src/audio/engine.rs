@@ -18,7 +18,7 @@ use parking_lot::RwLock;
 use rodio::Source;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(target_os = "windows")]
 use std::ffi::{CStr, CString};
 #[cfg(target_os = "windows")]
@@ -1246,10 +1246,17 @@ impl AudioEngine {
                             // routing needs this metadata before the endpoint worker starts.
                             let channel_layouts = supported_output_channel_layouts(&device);
                             let channels = channel_layouts.last().copied().unwrap_or(0);
-                            info!(
-                                "Scanned output endpoint '{}' [{}]: channels={}, layouts={:?}",
-                                device_name, id, channels, channel_layouts
-                            );
+                            if include_asio {
+                                info!(
+                                    "Scanned output endpoint '{}' [{}]: channels={}, layouts={:?}",
+                                    device_name, id, channels, channel_layouts
+                                );
+                            } else {
+                                debug!(
+                                    "Scanned output endpoint '{}' [{}]: channels={}, layouts={:?}",
+                                    device_name, id, channels, channel_layouts
+                                );
+                            }
                             scan.endpoints.push(AudioEndpoint {
                                 id,
                                 backend,
@@ -1314,15 +1321,27 @@ impl AudioEngine {
         });
         scan.endpoints.dedup_by(|left, right| left.id == right.id);
 
-        info!(
-            "Audio endpoint scan completed: {} endpoint(s); completed backends={:?}; errors={:?}",
-            scan.endpoints.len(),
-            scan.completed_backends
-                .iter()
-                .map(|backend| backend.short_label())
-                .collect::<Vec<_>>(),
-            scan.errors
-        );
+        if include_asio {
+            info!(
+                "Audio endpoint scan completed: {} endpoint(s); completed backends={:?}; errors={:?}",
+                scan.endpoints.len(),
+                scan.completed_backends
+                    .iter()
+                    .map(|backend| backend.short_label())
+                    .collect::<Vec<_>>(),
+                scan.errors
+            );
+        } else {
+            debug!(
+                "Hot-plug audio endpoint scan completed: {} endpoint(s); completed backends={:?}; errors={:?}",
+                scan.endpoints.len(),
+                scan.completed_backends
+                    .iter()
+                    .map(|backend| backend.short_label())
+                    .collect::<Vec<_>>(),
+                scan.errors
+            );
+        }
         scan
     }
 
@@ -2466,11 +2485,70 @@ struct PendingStopCompletion {
     requested_at: Instant,
 }
 
+enum CuePlaybackSink {
+    Legacy(rodio::Player),
+    Sparse {
+        control: sparse_runtime_control::SparseCueControlHandle,
+        key: sparse_runtime_contract::CueKey,
+    },
+}
+
+impl CuePlaybackSink {
+    fn stop(&self) {
+        match self {
+            Self::Legacy(sink) => sink.stop(),
+            Self::Sparse { control, .. } => control.stop(),
+        }
+    }
+
+    fn pause(&self) {
+        match self {
+            Self::Legacy(sink) => sink.pause(),
+            Self::Sparse { control, .. } => control.pause(),
+        }
+    }
+
+    fn play(&self) {
+        match self {
+            Self::Legacy(sink) => sink.play(),
+            Self::Sparse { control, .. } => control.play(),
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        match self {
+            Self::Legacy(sink) => sink.is_paused(),
+            Self::Sparse { control, .. } => control.is_paused(),
+        }
+    }
+
+    fn empty(&self) -> bool {
+        match self {
+            Self::Legacy(sink) => sink.empty(),
+            Self::Sparse { control, .. } => control.empty(),
+        }
+    }
+
+    fn set_volume(&self, volume: f32) {
+        match self {
+            Self::Legacy(sink) => sink.set_volume(volume),
+            Self::Sparse { control, .. } => control.set_volume(volume),
+        }
+    }
+
+    fn sparse_key(&self) -> Option<sparse_runtime_contract::CueKey> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Sparse { key, .. } => Some(*key),
+        }
+    }
+}
+
 struct ActivePlayer {
     id: Uuid,
     generation: u64,
     file: PathBuf,
-    sink: rodio::Player,
+    sink: CuePlaybackSink,
     start_secs: f64,
     end_secs: f64,
     base_volume: f32,
@@ -2528,6 +2606,8 @@ struct ActivePlayer {
     start_frame_observed: Option<Arc<AtomicU64>>,
     start_frame_reported: bool,
     launch_transaction_id: Option<Uuid>,
+    batch_install_tracker: Option<Arc<sparse_runtime_bridge::SparseBatchInstallTracker>>,
+    batch_replacement_generations: Option<Arc<HashMap<Uuid, u64>>>,
 }
 
 impl ActivePlayer {
@@ -5230,6 +5310,12 @@ where
     }
 }
 
+/// A batch source remains silent until the endpoint publishes its shared
+/// target frame. A cancelled transaction ends every staged source without
+/// allowing a partial start.
+const SAMPLE_SCHEDULED_GATE_UNARMED: u64 = u64::MAX;
+const SAMPLE_SCHEDULED_GATE_CANCELLED: u64 = u64::MAX - 1;
+
 /// Holds a prepared Cue at silence until the endpoint's shared sample-frame
 /// clock reaches the batch target. The gate is armed only after every Cue in
 /// the batch has been decoded and attached to the same mixer.
@@ -5267,8 +5353,11 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         if !self.started {
             let target_frame = self.start_frame_gate.load(Ordering::Acquire);
+            if target_frame == SAMPLE_SCHEDULED_GATE_CANCELLED {
+                return None;
+            }
             let current_frame = self.frame_clock.load(Ordering::Relaxed);
-            if target_frame == u64::MAX || current_frame < target_frame {
+            if target_frame == SAMPLE_SCHEDULED_GATE_UNARMED || current_frame < target_frame {
                 return Some(0.0);
             }
             if let Some(observed) = &self.start_frame_observed {
@@ -5495,6 +5584,199 @@ where
     }
 }
 
+/// A decoder output before time/pitch processing, PCM prefetch, and automation.
+///
+/// The original channel layout and sample rate are captured before the source
+/// is moved into the shared preparation pipeline.
+struct DecodedCueSource {
+    source: Box<dyn Source<Item = f32> + Send>,
+    source_channels: usize,
+    source_sample_rate: u32,
+    loop_timeline: Option<LoopTimeline>,
+    producer_loop_remaining_state: Arc<AtomicI32>,
+    loop_source_active: bool,
+}
+
+/// A Cue source after decoding, looping, time/pitch processing, PCM prefetch,
+/// and volume automation, but before endpoint-specific routing and resampling.
+///
+/// This is the shared preparation boundary for the Legacy Rodio path and the
+/// future Sparse Runtime. The source retains its decoder channel count and
+/// sample rate; the selected output backend decides how it is routed later.
+struct PreparedCueSource {
+    source: VolumeAutomationSource<PcmPrefetchSource>,
+    source_channels: usize,
+    source_sample_rate: u32,
+}
+
+/// State and control channels required while a Cue source is prepared.
+///
+/// The callback is used only while priming the prefetch queue. It is never
+/// retained by the prepared source or called from its render path.
+struct CueSourcePreparationContext<'a> {
+    offset_secs: f64,
+    time_pitch: Arc<RwLock<TimePitchSettings>>,
+    position_state: Arc<AtomicU64>,
+    prefetch_underrun_count: Arc<AtomicU64>,
+    playback_elapsed_frames: Arc<AtomicU64>,
+    render_loop_remaining_state: Arc<AtomicI32>,
+    prefetch_underrun_frame_count: Arc<AtomicU64>,
+    render_loop_iterations: Arc<AtomicU64>,
+    render_loop_boundary_frame: Arc<AtomicU64>,
+    render_loop_boundary_position_bits: Arc<AtomicU64>,
+    render_loop_boundary_endpoint_frame: Arc<AtomicU64>,
+    sample_frame_clock: Option<Arc<AtomicU64>>,
+    render_loop_fingerprint: Arc<AtomicU64>,
+    render_loop_fingerprint_iteration: Arc<AtomicU64>,
+    loop_pcm_capture: Arc<LoopPcmCapture>,
+    automation_enabled: bool,
+    automation_points: Vec<[f64; 2]>,
+    automation_updates: Receiver<VolumeAutomationUpdate>,
+    retired_automation_points_tx: Sender<Vec<[f64; 2]>>,
+    pump_during_prefetch: &'a mut dyn FnMut(),
+}
+
+/// Opens and configures the decoder/loop source without creating a Rodio
+/// Player or applying endpoint-specific routing.
+fn open_cue_decoder_source(
+    file_path: &PathBuf,
+    offset_secs: f64,
+    loop_enabled: bool,
+    loop_start_secs: f64,
+    loop_end_secs: f64,
+    loops_remaining: Arc<AtomicI32>,
+    loop_iterations: Arc<AtomicU64>,
+) -> Option<DecodedCueSource> {
+    let file = std::fs::File::open(file_path).ok()?;
+    let decoder = rodio::Decoder::try_from(file).ok()?;
+    let source_channels = decoder.channels().get() as usize;
+    let source_sample_rate = decoder.sample_rate().get();
+    let loop_count_at_start = loops_remaining.load(Ordering::Acquire);
+    let producer_initial_remaining = if loop_enabled && loop_end_secs > loop_start_secs {
+        loop_count_at_start
+    } else {
+        0
+    };
+    let producer_loop_remaining_state = Arc::new(AtomicI32::new(producer_initial_remaining));
+    let loop_source_active = loop_enabled
+        && loop_end_secs > loop_start_secs
+        && (loop_count_at_start == -1 || loop_count_at_start > 1);
+    let (source, loop_timeline): (Box<dyn Source<Item = f32> + Send>, Option<LoopTimeline>) =
+        if loop_source_active {
+            let looping = LoopingSource::new(
+                decoder,
+                offset_secs.max(0.0),
+                loop_start_secs,
+                loop_end_secs,
+                true,
+                loops_remaining,
+                loop_iterations,
+                file_path.display().to_string(),
+            );
+            let timeline = looping.timeline.clone();
+            (Box::new(looping), timeline)
+        } else {
+            (
+                Box::new(decoder.skip_duration(Duration::from_secs_f64(offset_secs.max(0.0)))),
+                None,
+            )
+        };
+
+    Some(DecodedCueSource {
+        source,
+        source_channels,
+        source_sample_rate,
+        loop_timeline,
+        producer_loop_remaining_state,
+        loop_source_active,
+    })
+}
+
+/// Builds the decoder-independent portion of the shared Cue source pipeline.
+///
+/// Keeping this boundary separate from `rodio::Player` lets the future Sparse
+/// Runtime take ownership of the prepared source without inheriting the
+/// Legacy ChannelRouter or endpoint channel expansion.
+fn prepare_cue_source_pipeline(
+    decoded: DecodedCueSource,
+    context: CueSourcePreparationContext<'_>,
+) -> Option<PreparedCueSource> {
+    let DecodedCueSource {
+        source,
+        source_channels,
+        source_sample_rate,
+        loop_timeline,
+        producer_loop_remaining_state,
+        loop_source_active,
+    } = decoded;
+    let CueSourcePreparationContext {
+        offset_secs,
+        time_pitch,
+        position_state,
+        prefetch_underrun_count,
+        playback_elapsed_frames,
+        render_loop_remaining_state,
+        prefetch_underrun_frame_count,
+        render_loop_iterations,
+        render_loop_boundary_frame,
+        render_loop_boundary_position_bits,
+        render_loop_boundary_endpoint_frame,
+        sample_frame_clock,
+        render_loop_fingerprint,
+        render_loop_fingerprint_iteration,
+        loop_pcm_capture,
+        automation_enabled,
+        automation_points,
+        automation_updates,
+        retired_automation_points_tx,
+        pump_during_prefetch,
+    } = context;
+
+    let producer_position_state = Arc::new(AtomicU64::new(offset_secs.max(0.0).to_bits()));
+    let transformed = SpeedPitchSource::new_with_loop(
+        source,
+        offset_secs.max(0.0),
+        time_pitch,
+        producer_position_state.clone(),
+        loop_timeline,
+        producer_loop_remaining_state.clone(),
+    );
+    let prefetched = PcmPrefetchSource::new(
+        transformed,
+        producer_position_state,
+        position_state.clone(),
+        prefetch_underrun_count,
+        playback_elapsed_frames,
+        producer_loop_remaining_state,
+        render_loop_remaining_state,
+        prefetch_underrun_frame_count,
+        loop_source_active,
+        render_loop_iterations,
+        render_loop_boundary_frame,
+        render_loop_boundary_position_bits,
+        render_loop_boundary_endpoint_frame,
+        sample_frame_clock,
+        render_loop_fingerprint,
+        render_loop_fingerprint_iteration,
+        loop_pcm_capture,
+        pump_during_prefetch,
+    )?;
+    let automated = VolumeAutomationSource::new(
+        prefetched,
+        automation_enabled,
+        automation_points,
+        automation_updates,
+        retired_automation_points_tx,
+        position_state,
+    );
+
+    Some(PreparedCueSource {
+        source: automated,
+        source_channels,
+        source_sample_rate,
+    })
+}
+
 fn open_sink_at(
     mixer: &rodio::mixer::Mixer,
     file_path: &PathBuf,
@@ -5534,87 +5816,50 @@ fn open_sink_at(
     sample_frame_clock: Option<Arc<AtomicU64>>,
     start_frame_observed: Option<Arc<AtomicU64>>,
 ) -> Option<(rodio::Player, u32)> {
-    let file = std::fs::File::open(file_path).ok()?;
-    let decoder = rodio::Decoder::try_from(file).ok()?;
-    let source_channels = decoder.channels().get();
-    let source_sample_rate = decoder.sample_rate().get();
+    let decoded = open_cue_decoder_source(
+        file_path,
+        offset_secs,
+        loop_enabled,
+        loop_start_secs,
+        loop_end_secs,
+        loops_remaining,
+        loop_iterations,
+    )?;
     debug!(
         "CUE SOURCE FORMAT: file='{}', source={} channels @ {} Hz, endpoint={} channels @ {} Hz; TaSQ converts the source to endpoint format before sample scheduling",
         file_path.display(),
-        source_channels,
-        source_sample_rate,
+        decoded.source_channels,
+        decoded.source_sample_rate,
         output_channels,
         output_sample_rate
     );
-    let loop_count_at_start = loops_remaining.load(Ordering::Acquire);
-    let producer_initial_remaining = if loop_enabled && loop_end_secs > loop_start_secs {
-        loop_count_at_start
-    } else {
-        0
-    };
-    let producer_loop_remaining_state = Arc::new(AtomicI32::new(producer_initial_remaining));
-    let loop_source_active = loop_enabled
-        && loop_end_secs > loop_start_secs
-        && (loop_count_at_start == -1 || loop_count_at_start > 1);
-    let (source, loop_timeline): (Box<dyn Source<Item = f32> + Send>, Option<LoopTimeline>) =
-        if loop_source_active {
-            let looping = LoopingSource::new(
-                decoder,
-                offset_secs.max(0.0),
-                loop_start_secs,
-                loop_end_secs,
-                true,
-                loops_remaining,
-                loop_iterations,
-                file_path.display().to_string(),
-            );
-            let timeline = looping.timeline.clone();
-            (Box::new(looping), timeline)
-        } else {
-            (
-                Box::new(decoder.skip_duration(Duration::from_secs_f64(offset_secs.max(0.0)))),
-                None,
-            )
-        };
-    let producer_position_state = Arc::new(AtomicU64::new(offset_secs.max(0.0).to_bits()));
-    let transformed = SpeedPitchSource::new_with_loop(
-        source,
-        offset_secs.max(0.0),
-        time_pitch,
-        producer_position_state.clone(),
-        loop_timeline,
-        producer_loop_remaining_state.clone(),
-    );
-    let prefetched = PcmPrefetchSource::new(
-        transformed,
-        producer_position_state,
-        position_state.clone(),
-        prefetch_underrun_count,
-        playback_elapsed_frames,
-        producer_loop_remaining_state,
-        render_loop_remaining_state,
-        prefetch_underrun_frame_count,
-        loop_source_active,
-        render_loop_iterations,
-        render_loop_boundary_frame,
-        render_loop_boundary_position_bits,
-        render_loop_boundary_endpoint_frame,
-        sample_frame_clock.clone(),
-        render_loop_fingerprint,
-        render_loop_fingerprint_iteration,
-        loop_pcm_capture,
-        pump_during_prefetch,
+    let prepared = prepare_cue_source_pipeline(
+        decoded,
+        CueSourcePreparationContext {
+            offset_secs,
+            time_pitch,
+            position_state,
+            prefetch_underrun_count,
+            playback_elapsed_frames,
+            render_loop_remaining_state,
+            prefetch_underrun_frame_count,
+            render_loop_iterations,
+            render_loop_boundary_frame,
+            render_loop_boundary_position_bits,
+            render_loop_boundary_endpoint_frame,
+            sample_frame_clock: sample_frame_clock.clone(),
+            render_loop_fingerprint,
+            render_loop_fingerprint_iteration,
+            loop_pcm_capture,
+            automation_enabled,
+            automation_points,
+            automation_updates,
+            retired_automation_points_tx,
+            pump_during_prefetch,
+        },
     )?;
-    let automated = VolumeAutomationSource::new(
-        prefetched,
-        automation_enabled,
-        automation_points,
-        automation_updates,
-        retired_automation_points_tx,
-        position_state,
-    );
     let routed = ChannelRouter::new_with_profile(
-        automated,
+        prepared.source,
         routes,
         output_settings,
         output_gains,
@@ -5650,7 +5895,126 @@ fn open_sink_at(
         inner: queue_source,
     });
     player.play();
-    Some((player, source_sample_rate))
+    Some((player, prepared.source_sample_rate))
+}
+
+/// Builds a production Sparse Cue payload from the same prepared decoder,
+/// loop, Speed/Pitch, PCM prefetch and Volume Automation pipeline as Legacy.
+/// Routing is kept live through shared control-side snapshots; each Cue is
+/// resampled at its source channel count and mixed by the endpoint renderer.
+#[allow(clippy::too_many_arguments)]
+fn open_sparse_sink_at(
+    runtime: &mut sparse_runtime_bridge::SparseRuntimeEndpointControl,
+    key: sparse_runtime_contract::CueKey,
+    file_path: &PathBuf,
+    offset_secs: f64,
+    initial_vol: f32,
+    loop_enabled: bool,
+    loop_start_secs: f64,
+    loop_end_secs: f64,
+    loops_remaining: Arc<AtomicI32>,
+    loop_iterations: Arc<AtomicU64>,
+    playback_elapsed_frames: Arc<AtomicU64>,
+    render_loop_remaining_state: Arc<AtomicI32>,
+    stop_fade: StopFadeControl,
+    output_channels: usize,
+    output_sample_rate: u32,
+    routes: Arc<RwLock<Vec<ChannelRoute>>>,
+    output_gains: Arc<RwLock<Vec<f32>>>,
+    automation_enabled: bool,
+    automation_points: Vec<[f64; 2]>,
+    automation_updates: Receiver<VolumeAutomationUpdate>,
+    retired_automation_points_tx: Sender<Vec<[f64; 2]>>,
+    time_pitch: Arc<RwLock<TimePitchSettings>>,
+    position_state: Arc<AtomicU64>,
+    prefetch_underrun_count: Arc<AtomicU64>,
+    prefetch_underrun_frame_count: Arc<AtomicU64>,
+    render_loop_iterations: Arc<AtomicU64>,
+    render_loop_boundary_frame: Arc<AtomicU64>,
+    render_loop_boundary_position_bits: Arc<AtomicU64>,
+    render_loop_boundary_endpoint_frame: Arc<AtomicU64>,
+    loop_pcm_capture: Arc<LoopPcmCapture>,
+    render_loop_fingerprint: Arc<AtomicU64>,
+    render_loop_fingerprint_iteration: Arc<AtomicU64>,
+    pump_during_prefetch: &mut dyn FnMut(),
+    start_frame_gate: Option<Arc<AtomicU64>>,
+    sample_frame_clock: Option<Arc<AtomicU64>>,
+    start_frame_observed: Option<Arc<AtomicU64>>,
+) -> Option<(CuePlaybackSink, u32)> {
+    let decoded = open_cue_decoder_source(
+        file_path,
+        offset_secs,
+        loop_enabled,
+        loop_start_secs,
+        loop_end_secs,
+        loops_remaining,
+        loop_iterations,
+    )?;
+    let prepared = prepare_cue_source_pipeline(
+        decoded,
+        CueSourcePreparationContext {
+            offset_secs,
+            time_pitch,
+            position_state,
+            prefetch_underrun_count,
+            playback_elapsed_frames,
+            render_loop_remaining_state,
+            prefetch_underrun_frame_count,
+            render_loop_iterations,
+            render_loop_boundary_frame,
+            render_loop_boundary_position_bits,
+            render_loop_boundary_endpoint_frame,
+            sample_frame_clock: sample_frame_clock.clone(),
+            render_loop_fingerprint,
+            render_loop_fingerprint_iteration,
+            loop_pcm_capture,
+            automation_enabled,
+            automation_points,
+            automation_updates,
+            retired_automation_points_tx,
+            pump_during_prefetch,
+        },
+    )?;
+
+    let source_channels = std::num::NonZeroU16::new(prepared.source_channels as u16)?;
+    let endpoint_rate = std::num::NonZeroU32::new(output_sample_rate.max(1))?;
+    let resampled =
+        rodio::source::UniformSourceIterator::new(prepared.source, source_channels, endpoint_rate);
+    let scheduled: sparse_runtime_renderer::SparseSource =
+        if let (Some(gate), Some(clock)) = (start_frame_gate, sample_frame_clock) {
+            Box::new(SampleScheduledSource::new(
+                resampled,
+                clock,
+                gate,
+                start_frame_observed,
+            ))
+        } else {
+            Box::new(resampled)
+        };
+    let source: sparse_runtime_renderer::SparseSource =
+        Box::new(StopFadeSource::new(scheduled, stop_fade));
+    let control = sparse_runtime_control::SparseCueControlHandle::new();
+    control.set_volume(initial_vol);
+    let payload = sparse_runtime_bridge::SparseRuntimeEndpointControl::prepare_payload(
+        source,
+        source_channels.get() as usize,
+        output_channels,
+        routes,
+        output_gains,
+        control.render_control(),
+    );
+
+    if let Err(rejected_payload) = runtime.try_add_payload(key, payload) {
+        // The payload is returned intact and dropped here on the Worker thread,
+        // never from the native audio callback. Caller can safely use Legacy.
+        drop(rejected_payload);
+        return None;
+    }
+
+    Some((
+        CuePlaybackSink::Sparse { control, key },
+        prepared.source_sample_rate,
+    ))
 }
 
 /// Continuous multichannel test tone. `current_span_len = None` is deliberate:
@@ -5920,6 +6284,8 @@ struct AudioStreamHealth {
     callback_last_frames: AtomicU64,
     /// Low-overhead sampled timing for per-Cue source generation inside ChannelRouter.
     channel_router_active_instances: AtomicU64,
+    /// Number of active Cue payloads currently owned by the Sparse endpoint renderer.
+    sparse_active_cues: AtomicU64,
     channel_router_profile_samples: AtomicU64,
     channel_router_profiled_frames: AtomicU64,
     channel_router_source_total_ns: AtomicU64,
@@ -6066,6 +6432,10 @@ struct DeviceOutput {
     sample_rate: u32,
     performance: AudioPerformanceSettings,
     settings: SharedOutputSettings,
+    /// Present only when the opt-in Sparse Runtime path is enabled for ASIO.
+    /// The native stream field is declared first so it is dropped before the
+    /// control handle and its Reaper worker during endpoint teardown.
+    sparse_runtime: Option<sparse_runtime_bridge::SparseRuntimeEndpointControl>,
     /// Present for CPAL streams. DirectSound currently uses SDL's queued-output
     /// path and has no CPAL callback to monitor.
     stream_health: Option<Arc<AudioStreamHealth>>,
@@ -6104,6 +6474,26 @@ fn player_is_paused(streams: &HashMap<String, DeviceOutput>, player: &ActivePlay
     player.paused_at.is_some()
         || player.sink.is_paused()
         || player_output_is_globally_paused(streams, player)
+}
+
+/// Queues Sparse slot retirement from the Worker control thread. A full
+/// bounded queue leaves the ActivePlayer in place so the Worker can retry.
+fn request_sparse_player_retirement(
+    streams: &mut HashMap<String, DeviceOutput>,
+    player: &ActivePlayer,
+) -> bool {
+    let Some(key) = player.sink.sparse_key() else {
+        return true;
+    };
+    let Some(runtime) = streams
+        .get_mut(&player.output_device)
+        .and_then(|output| output.sparse_runtime.as_mut())
+    else {
+        // The endpoint is already being torn down; its render owner will be
+        // dropped only after the native stream has stopped.
+        return true;
+    };
+    runtime.try_remove(key, sparse_runtime_contract::RemoveReason::Stop)
 }
 
 const ASIO_STREAM_CALLBACK_STALL_TIMEOUT: Duration = Duration::from_millis(750);
@@ -6249,6 +6639,16 @@ fn output_config_candidates(
     candidates
 }
 
+fn sparse_runtime_requested(backend: AudioBackend) -> bool {
+    if backend != AudioBackend::Asio {
+        return false;
+    }
+    matches!(
+        std::env::var("TASQ_SPARSE_RUNTIME").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("on") | Ok("ON")
+    )
+}
+
 fn build_device_output(
     backend: AudioBackend,
     device: &Device,
@@ -6309,14 +6709,40 @@ fn build_device_output(
             )
         })?;
         let (mixer, source) = rodio::mixer::mixer(mixer_channels, mixer_sample_rate);
+        let settings = shared_output_settings(settings_by_device, device_name, channels);
         let stream_health = Arc::new(AudioStreamHealth::default());
+        let sample_frame_clock = Arc::new(AtomicU64::new(0));
+        let mut sparse_runtime = None;
+        if sparse_runtime_requested(backend) {
+            match sparse_runtime_bridge::SparseRuntimeEndpointControl::new(
+                channels,
+                sample_rate,
+                settings.clone(),
+                stream_health.clone(),
+                sample_frame_clock.clone(),
+            ) {
+                Ok((sparse_source, sparse_control)) => {
+                    mixer.add(sparse_source);
+                    sparse_runtime = Some(sparse_control);
+                    info!(
+                        "SPARSE_RUNTIME_ENABLED: endpoint='{}', channels={}, sample_rate={} Hz; opt-in ASIO renderer attached to the shared endpoint mixer",
+                        device_name, channels, sample_rate
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        "Could not initialize Sparse Runtime for '{}'; keeping Legacy Rodio playback: {}",
+                        device_name, error
+                    );
+                }
+            }
+        }
         let profiled_mixer_source =
             MixerOutputProfileSource::new(source, stream_health.clone(), channels);
         let transport_paused = Arc::new(AtomicBool::new(false));
         let gated_source =
             OutputTransportGateSource::new(profiled_mixer_source, transport_paused.clone());
         let metered_source = OutputPeakMeterSource::new(gated_source, output_peak_meter.clone());
-        let sample_frame_clock = Arc::new(AtomicU64::new(0));
         // Keep the endpoint frame clock outside the gate: it continues to count
         // silent hardware frames while the Cue mixer itself is frozen.
         let clocked_source =
@@ -6374,7 +6800,6 @@ fn build_device_output(
             performance.sample_rate,
             requested_buffer
         );
-        let settings = shared_output_settings(settings_by_device, device_name, channels);
         return Ok(DeviceOutput {
             _stream: OutputStreamHandle::Cpal(stream),
             mixer,
@@ -6382,6 +6807,7 @@ fn build_device_output(
             sample_rate,
             performance,
             settings,
+            sparse_runtime,
             stream_health: Some(stream_health),
             transport_paused: Some(transport_paused),
             sample_frame_clock,
@@ -6676,6 +7102,7 @@ fn build_directsound_device_output_with_spec(
             sample_rate: actual_sample_rate,
             performance,
             settings,
+            sparse_runtime: None,
             stream_health: None,
             transport_paused: None,
             sample_frame_clock,
@@ -7357,10 +7784,12 @@ fn poll_output_stream_diagnostics(streams: &mut HashMap<String, DeviceOutput>, n
             let router_estimated_ns = router_source_total_ns.saturating_add(router_route_total_ns);
             let mixer_unattributed_ns = mixer_output_total_ns.saturating_sub(router_estimated_ns);
             let post_mixer_ns = total_delta_ns.saturating_sub(mixer_output_total_ns);
+            let sparse_active_cues = health.sparse_active_cues.load(Ordering::Relaxed);
             info!(
-                "MIXER_OUTPUT_PROFILE: endpoint='{}', active_instances={}, sampled_frames={}, estimated_endpoint_frames={}, mixer_estimated_ms={:.2}, mixer_avg_us_per_endpoint_frame={:.3}, mixer_max_sample_us={:.2}, router_source_estimated_ms={:.2}, router_route_estimated_ms={:.2}, mixer_unattributed_ms={:.2}, post_mixer_estimated_ms={:.2}, callback_total_ms={:.2}",
+                "MIXER_OUTPUT_PROFILE: endpoint='{}', active_instances={}, sparse_active_cues={}, sampled_frames={}, estimated_endpoint_frames={}, mixer_estimated_ms={:.2}, mixer_avg_us_per_endpoint_frame={:.3}, mixer_max_sample_us={:.2}, router_source_estimated_ms={:.2}, router_route_estimated_ms={:.2}, mixer_unattributed_ms={:.2}, post_mixer_estimated_ms={:.2}, callback_total_ms={:.2}",
                 device_name,
                 router_active_instances,
+                sparse_active_cues,
                 mixer_profile_samples,
                 mixer_profiled_frames,
                 mixer_output_total_ns as f64 / 1_000_000.0,
@@ -7527,7 +7956,7 @@ fn audio_worker_loop(
                         );
                     } else {
                         // WASAPI/DirectSound can keep other per-Cue streams alive.
-                        players.retain(|player| {
+                        players.retain_mut(|player| {
                             if player.uses_global_default {
                                 info!(
                                     "Stopping cue {} on previous global output '{}'",
@@ -7540,7 +7969,13 @@ fn audio_worker_loop(
                                     state: CueState::Stopped,
                                 });
                                 player.sink.stop();
-                                false
+                                if request_sparse_player_retirement(&mut streams, player) {
+                                    false
+                                } else {
+                                    player.stopping = true;
+                                    player.stop_fade.complete_without_render();
+                                    true
+                                }
                             } else {
                                 true
                             }
@@ -7677,6 +8112,13 @@ fn audio_worker_loop(
             drop(retired_points);
         }
 
+        // Forward Reaper acknowledgements away from the native callback.
+        for output in streams.values_mut() {
+            if let Some(runtime) = output.sparse_runtime.as_mut() {
+                runtime.pump_reaper_acknowledgements();
+            }
+        }
+
         let diagnostics_now = Instant::now();
         poll_output_stream_diagnostics(&mut streams, diagnostics_now);
 
@@ -7708,15 +8150,65 @@ fn audio_worker_loop(
         let mut finished_ids: Vec<(Uuid, u64)> = Vec::new();
         let mut stopped_ids: Vec<(Uuid, u64)> = Vec::new();
         let mut completed_stop_acks: Vec<(PendingStopCompletion, String)> = Vec::new();
+
+        // A Sparse batch does not replace the old Cue generation until the
+        // renderer has installed every queued source and armed the shared gate.
+        let mut acknowledged_replacements: Vec<Arc<HashMap<Uuid, u64>>> = Vec::new();
+        for player in &players {
+            if let (Some(tracker), Some(replacement_ids)) = (
+                player.batch_install_tracker.as_ref(),
+                player.batch_replacement_generations.as_ref(),
+            ) {
+                if tracker.is_armed() && tracker.mark_replacement_committed() {
+                    acknowledged_replacements.push(replacement_ids.clone());
+                }
+            }
+        }
+        for replacement_generations in acknowledged_replacements {
+            retire_replaced_players_for_batch(&mut players, &replacement_generations, &mut streams);
+        }
+
         for player in &mut players {
+            if let Some(tracker) = player.batch_install_tracker.clone() {
+                if tracker.is_failed() {
+                    if tracker.mark_failure_reported() {
+                        warn!(
+                            "PLAY_BATCH_ABORTED: transaction_id={:?}, endpoint='{}', sparse_adds={}, reason=render_side_install_rejected",
+                            player.launch_transaction_id,
+                            player.output_device,
+                            tracker.queued_add_count()
+                        );
+                    }
+                    player.sink.stop();
+                    player.stop_fade.complete_without_render();
+                    player.stopping = true;
+                    player.batch_install_tracker = None;
+                    player.batch_replacement_generations = None;
+                } else if tracker.is_armed() {
+                    if tracker.mark_armed_reported() {
+                        info!(
+                            "SPARSE_RUNTIME_BATCH_ARMED: transaction_id={:?}, endpoint='{}', sparse_adds={}, target_frame={}",
+                            player.launch_transaction_id,
+                            player.output_device,
+                            tracker.queued_add_count(),
+                            tracker.target_frame()
+                        );
+                    }
+                    player.batch_install_tracker = None;
+                    player.batch_replacement_generations = None;
+                }
+            }
+
             if player.stopping {
                 if player.stop_fade.is_completed() || player.sink.empty() {
                     player.sink.stop();
-                    let device_name = player.output_device.clone();
-                    for pending in player.pending_stop_completions.drain(..) {
-                        completed_stop_acks.push((pending, device_name.clone()));
+                    if request_sparse_player_retirement(&mut streams, player) {
+                        let device_name = player.output_device.clone();
+                        for pending in player.pending_stop_completions.drain(..) {
+                            completed_stop_acks.push((pending, device_name.clone()));
+                        }
+                        stopped_ids.push((player.id, player.generation));
                     }
-                    stopped_ids.push((player.id, player.generation));
                 }
                 continue;
             }
@@ -7931,7 +8423,9 @@ fn audio_worker_loop(
 
             if (player.end_secs > 0.0 && pos >= player.end_secs) || player.sink.empty() {
                 player.sink.stop();
-                finished_ids.push((player.id, player.generation));
+                if request_sparse_player_retirement(&mut streams, player) {
+                    finished_ids.push((player.id, player.generation));
+                }
                 continue;
             }
 
@@ -8092,10 +8586,18 @@ fn handle_play_batch(
 
     let batch_size = cues.len();
     let cue_ids: Vec<Uuid> = cues.iter().map(|cue| cue.id).collect();
+    let mut unique_ids = HashSet::with_capacity(batch_size);
+    if cue_ids.iter().any(|cue_id| !unique_ids.insert(*cue_id)) {
+        warn!(
+            "PLAY_BATCH_REJECTED: transaction_id={}, reason=duplicate_cue_id, cue_ids={:?}",
+            transaction_id, cue_ids
+        );
+        return;
+    }
 
-    // Make sure the endpoint clock exists before preparing the batch. In the
-    // normal case the Worker already owns an open stream, so this is a lookup.
-    let output_ready = ensure_device_output(
+    // A transaction must have one endpoint clock. Never silently downgrade a
+    // multi-Cue batch to immediate, unsynchronized starts.
+    if ensure_device_output(
         backend,
         streams,
         default_device_name,
@@ -8104,21 +8606,46 @@ fn handle_play_batch(
         output_peak_meter,
         performance,
     )
-    .is_some();
+    .is_none()
+    {
+        warn!(
+            "PLAY_BATCH_REJECTED: transaction_id={}, reason=output_endpoint_unavailable, endpoint='{}'",
+            transaction_id, default_device_name
+        );
+        return;
+    }
 
-    let sample_frame_clock = output_ready
-        .then(|| {
-            streams
-                .get(default_device_name)
-                .map(|output| output.sample_frame_clock.clone())
-        })
-        .flatten();
+    let Some(frame_clock) = streams
+        .get(default_device_name)
+        .map(|output| output.sample_frame_clock.clone())
+    else {
+        warn!(
+            "PLAY_BATCH_REJECTED: transaction_id={}, reason=sample_frame_clock_unavailable, endpoint='{}'",
+            transaction_id, default_device_name
+        );
+        return;
+    };
 
-    // MAX means "not armed". Every scheduled source emits silence until this
-    // one shared gate is assigned after all decoders and queues are prepared.
-    let start_frame_gate = Arc::new(AtomicU64::new(u64::MAX));
+    // MAX means "not armed". No staged Cue can become audible while the
+    // Worker prepares the complete transaction.
+    let start_frame_gate = Arc::new(AtomicU64::new(SAMPLE_SCHEDULED_GATE_UNARMED));
+    let batch_tracker_started = streams
+        .get_mut(default_device_name)
+        .and_then(|output| output.sparse_runtime.as_mut())
+        .map(|runtime| runtime.begin_batch());
 
-    for cue in cues {
+    let replacing_ids: HashSet<Uuid> = players.iter().map(|player| player.id).collect();
+    let mut staged_players = Vec::with_capacity(batch_size);
+    let mut failed_cue: Option<Uuid> = None;
+
+    for mut cue in cues {
+        // Match the existing GO-again behavior: the incoming generation fades
+        // in over 20 ms while the newest active generation fades out.
+        if replacing_ids.contains(&cue.id) {
+            cue.fade_in_secs = cue.fade_in_secs.max(0.02);
+        }
+
+        let before = staged_players.len();
         handle_command(
             AudioCommand::Play {
                 id: cue.id,
@@ -8146,7 +8673,7 @@ fn handle_play_batch(
                 loop_count: cue.loop_count,
             },
             backend,
-            players,
+            &mut staged_players,
             streams,
             context,
             default_device_name,
@@ -8159,50 +8686,223 @@ fn handle_play_batch(
             Some(transaction_id),
             retired_automation_points_tx,
         );
+
+        if staged_players.len() != before + 1 {
+            failed_cue = Some(cue.id);
+            break;
+        }
     }
 
-    if let Some(frame_clock) = sample_frame_clock {
-        // Use at least one configured output buffer as a preparation margin.
-        // The exact target is selected only after all sources have been attached.
-        let configured_buffer_frames = streams
-            .get(default_device_name)
-            .and_then(|output| output.performance.buffer_size_frames)
-            .unwrap_or(512) as u64;
-        let preroll_frames = configured_buffer_frames.max(256);
-        let current_frame = frame_clock.load(Ordering::Relaxed);
-        let target_frame = current_frame.saturating_add(preroll_frames);
-        start_frame_gate.store(target_frame, Ordering::Release);
+    // Stop collecting Add acknowledgements before deciding whether to commit.
+    let sparse_batch_tracker = streams
+        .get_mut(default_device_name)
+        .and_then(|output| output.sparse_runtime.as_mut())
+        .and_then(|runtime| runtime.finish_batch())
+        .or(batch_tracker_started);
 
-        info!(
-            "Sample-synchronized PlayBatch armed: transaction_id={}, cues={}, cue_ids={:?}, endpoint='{}', backend={}, sample_rate={} Hz, current_frame={}, target_frame={}, preroll={} frames ({:.2} ms)",
-            transaction_id,
-            batch_size,
-            cue_ids,
-            default_device_name,
-            backend.short_label(),
-            streams
-                .get(default_device_name)
-                .map(|output| output.sample_rate)
-                .unwrap_or_default(),
-            current_frame,
-            target_frame,
-            preroll_frames,
-            preroll_frames as f64
-                * 1_000.0
-                / streams
-                    .get(default_device_name)
-                    .map(|output| output.sample_rate.max(1))
-                    .unwrap_or(48_000) as f64
-        );
-    } else {
-        // This fallback is only expected if the native endpoint cannot expose a
-        // render-frame clock. The prepared sources are released immediately.
+    if let Some(failed_cue) = failed_cue {
+        start_frame_gate.store(SAMPLE_SCHEDULED_GATE_CANCELLED, Ordering::Release);
+        let prepared_cues = staged_players.len();
+        rollback_staged_batch(&mut staged_players, players, streams);
         warn!(
-            "Sample-synchronized PlayBatch could not access an output frame clock for '{}'; cues will start immediately without sample alignment",
-            default_device_name
+            "PLAY_BATCH_ABORTED: transaction_id={}, expected_cues={}, prepared_cues={}, failed_cue={}, reason=cue_preparation_failed",
+            transaction_id, batch_size, prepared_cues, failed_cue
         );
-        start_frame_gate.store(0, Ordering::Release);
+        return;
     }
+
+    let configured_buffer_frames = streams
+        .get(default_device_name)
+        .and_then(|output| output.performance.buffer_size_frames)
+        .unwrap_or(512) as u64;
+    let preroll_frames = configured_buffer_frames.max(256);
+    let current_frame = frame_clock.load(Ordering::Acquire);
+    let target_frame = current_frame.saturating_add(preroll_frames);
+
+    let sparse_add_count = sparse_batch_tracker
+        .as_ref()
+        .map(|tracker| tracker.queued_add_count())
+        .unwrap_or(0);
+
+    let replacement_generations: HashMap<Uuid, u64> = staged_players
+        .iter()
+        .map(|player| (player.id, player.generation))
+        .collect();
+
+    if let Some(tracker) = sparse_batch_tracker.filter(|tracker| tracker.queued_add_count() > 0) {
+        let arm_queued = streams
+            .get_mut(default_device_name)
+            .and_then(|output| output.sparse_runtime.as_mut())
+            .is_some_and(|runtime| {
+                runtime.try_arm_batch(tracker.clone(), start_frame_gate.clone(), preroll_frames)
+            });
+
+        if !arm_queued {
+            start_frame_gate.store(SAMPLE_SCHEDULED_GATE_CANCELLED, Ordering::Release);
+            let prepared_cues = staged_players.len();
+            rollback_staged_batch(&mut staged_players, players, streams);
+            warn!(
+                "PLAY_BATCH_ABORTED: transaction_id={}, expected_cues={}, prepared_cues={}, reason=sparse_arm_queue_unavailable",
+                transaction_id, batch_size, prepared_cues
+            );
+            return;
+        }
+
+        let replacement_generations = Arc::new(replacement_generations.clone());
+        for player in &mut staged_players {
+            player.batch_install_tracker = Some(tracker.clone());
+            player.batch_replacement_generations = Some(replacement_generations.clone());
+        }
+    } else {
+        // Legacy-only batches, or batches where every Sparse Add safely fell
+        // back to Legacy, can publish the gate directly after full preparation.
+        start_frame_gate.store(target_frame, Ordering::Release);
+        retire_replaced_players_for_batch(players, &replacement_generations, streams);
+    }
+
+    // For Sparse batches, existing generations remain untouched until the
+    // render thread confirms every Add and publishes the shared start gate.
+    players.append(&mut staged_players);
+
+    info!(
+        "Sample-synchronized PlayBatch committed: transaction_id={}, cues={}, cue_ids={:?}, endpoint='{}', backend={}, sample_rate={} Hz, current_frame={}, target_frame={}, preroll={} frames ({:.2} ms), sparse_adds={}",
+        transaction_id,
+        batch_size,
+        cue_ids,
+        default_device_name,
+        backend.short_label(),
+        streams
+            .get(default_device_name)
+            .map(|output| output.sample_rate)
+            .unwrap_or_default(),
+        current_frame,
+        target_frame,
+        preroll_frames,
+        preroll_frames as f64
+            * 1_000.0
+            / streams
+                .get(default_device_name)
+                .map(|output| output.sample_rate.max(1))
+                .unwrap_or(48_000) as f64,
+        sparse_add_count
+    );
+}
+
+/// Roll back prepared but uncommitted Cue. A full bounded Remove queue keeps
+/// the player in the Worker list so the normal control loop can retry.
+fn rollback_staged_batch(
+    staged_players: &mut Vec<ActivePlayer>,
+    players: &mut Vec<ActivePlayer>,
+    streams: &mut HashMap<String, DeviceOutput>,
+) {
+    for mut player in staged_players.drain(..) {
+        player.sink.stop();
+        player.stop_fade.complete_without_render();
+        player.stopping = true;
+        player.batch_install_tracker = None;
+        if !request_sparse_player_retirement(streams, &player) {
+            players.push(player);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchReplacementAction {
+    KeepIncoming,
+    FadeLatestPrevious,
+    RetireOlderPrevious,
+}
+
+fn batch_replacement_action(
+    player_generation: u64,
+    incoming_generation: u64,
+    latest_previous_generation: u64,
+) -> BatchReplacementAction {
+    if player_generation >= incoming_generation {
+        BatchReplacementAction::KeepIncoming
+    } else if player_generation == latest_previous_generation {
+        BatchReplacementAction::FadeLatestPrevious
+    } else {
+        BatchReplacementAction::RetireOlderPrevious
+    }
+}
+
+/// Apply the existing GO-again crossfade only after the whole batch has been
+/// prepared. This prevents a failed Cue from disturbing the previous generation.
+fn retire_replaced_players_for_batch(
+    players: &mut Vec<ActivePlayer>,
+    incoming_generations: &HashMap<Uuid, u64>,
+    streams: &mut HashMap<String, DeviceOutput>,
+) {
+    let mut latest_previous_generations = HashMap::<Uuid, u64>::new();
+    for player in players.iter().filter(|player| {
+        incoming_generations
+            .get(&player.id)
+            .is_some_and(|incoming| player.generation < *incoming)
+    }) {
+        latest_previous_generations
+            .entry(player.id)
+            .and_modify(|generation| *generation = (*generation).max(player.generation))
+            .or_insert(player.generation);
+    }
+
+    let restart_fade_at = Instant::now();
+    players.retain_mut(|player| {
+        let Some(incoming_generation) = incoming_generations.get(&player.id) else {
+            return true;
+        };
+        let Some(previous_generation) = latest_previous_generations.get(&player.id) else {
+            return true;
+        };
+        if player.stopping {
+            return true;
+        }
+
+        match batch_replacement_action(
+            player.generation,
+            *incoming_generation,
+            *previous_generation,
+        ) {
+            // Sparse installation ACKs are processed after staged players have
+            // been appended. The incoming generation must never be mistaken
+            // for an older player and retired with its predecessor.
+            BatchReplacementAction::KeepIncoming => true,
+            BatchReplacementAction::RetireOlderPrevious => {
+                player.sink.stop();
+                if request_sparse_player_retirement(streams, player) {
+                    false
+                } else {
+                    player.stopping = true;
+                    player.stop_fade.complete_without_render();
+                    true
+                }
+            }
+            BatchReplacementAction::FadeLatestPrevious
+                if player_is_paused(streams, player) || player.current_volume <= 0.000_01 =>
+            {
+                player.sink.stop();
+                if request_sparse_player_retirement(streams, player) {
+                    false
+                } else {
+                    player.stopping = true;
+                    player.stop_fade.complete_without_render();
+                    true
+                }
+            }
+            BatchReplacementAction::FadeLatestPrevious => {
+                player.dynamic_fade = Some(DynamicFade {
+                    start_vol: player.current_volume,
+                    target_vol: 0.0,
+                    start_time: restart_fade_at,
+                    duration_secs: 0.02,
+                    stop_on_finish: true,
+                    curve: FadeCurve::Linear,
+                    custom_fade_points: vec![[0.0, 0.0], [1.0, 1.0]],
+                });
+                true
+            }
+        }
+    });
 }
 
 fn handle_command(
@@ -8282,7 +8982,13 @@ fn handle_command(
                     || player.current_volume <= 0.000_01
                 {
                     player.sink.stop();
-                    false
+                    if request_sparse_player_retirement(streams, player) {
+                        false
+                    } else {
+                        player.stopping = true;
+                        player.stop_fade.complete_without_render();
+                        true
+                    }
                 } else {
                     player.dynamic_fade = Some(DynamicFade {
                         start_vol: player.current_volume,
@@ -8388,51 +9094,118 @@ fn handle_command(
             } else {
                 0
             }));
-            let mut pump_during_prefetch = || {
-                #[cfg(target_os = "windows")]
-                pump_directsound_queues(streams);
-            };
             let stop_fade = StopFadeControl::new();
-            let sink_result = open_sink_at(
-                &mixer,
-                &file,
-                start_secs,
-                initial_volume,
-                loop_enabled,
-                loop_start,
-                effective_loop_end,
-                loops_remaining_state.clone(),
-                loop_iterations.clone(),
-                playback_elapsed_frames.clone(),
-                render_loop_remaining_state.clone(),
-                stop_fade.clone(),
-                output_channels,
-                sample_rate,
-                route_state.clone(),
-                output_settings.clone(),
-                output_gains_state.clone(),
-                channel_router_profile,
-                volume_automation_enabled,
-                volume_automation.clone(),
-                automation_update_rx.clone(),
-                retired_automation_points_tx.clone(),
-                time_pitch_state.clone(),
-                position_state.clone(),
-                prefetch_underrun_count.clone(),
-                prefetch_underrun_frame_count.clone(),
-                render_loop_iterations.clone(),
-                render_loop_boundary_frame.clone(),
-                render_loop_boundary_position_bits.clone(),
-                render_loop_boundary_endpoint_frame.clone(),
-                loop_pcm_capture.clone(),
-                render_loop_fingerprint.clone(),
-                render_loop_fingerprint_iteration.clone(),
-                &mut pump_during_prefetch,
-                scheduled_start_gate.clone(),
-                sample_frame_clock,
-                start_frame_observed.clone(),
-            );
-            drop(pump_during_prefetch);
+            let sparse_key = sparse_runtime_contract::CueKey {
+                id: sparse_runtime_contract::CueId(Uuid::new_v4().as_u128()),
+                generation,
+            };
+            let sparse_runtime_available = streams
+                .get(&device_name)
+                .is_some_and(|output| output.sparse_runtime.is_some());
+            let sparse_sink_result = if let Some(runtime) = streams
+                .get_mut(&device_name)
+                .and_then(|output| output.sparse_runtime.as_mut())
+            {
+                // Sparse is currently an explicit ASIO opt-in. Its prefetch
+                // path does not pump DirectSound queues.
+                let mut no_prefetch_pump = || {};
+                open_sparse_sink_at(
+                    runtime,
+                    sparse_key,
+                    &file,
+                    start_secs,
+                    initial_volume,
+                    loop_enabled,
+                    loop_start,
+                    effective_loop_end,
+                    loops_remaining_state.clone(),
+                    loop_iterations.clone(),
+                    playback_elapsed_frames.clone(),
+                    render_loop_remaining_state.clone(),
+                    stop_fade.clone(),
+                    output_channels,
+                    sample_rate,
+                    route_state.clone(),
+                    output_gains_state.clone(),
+                    volume_automation_enabled,
+                    volume_automation.clone(),
+                    automation_update_rx.clone(),
+                    retired_automation_points_tx.clone(),
+                    time_pitch_state.clone(),
+                    position_state.clone(),
+                    prefetch_underrun_count.clone(),
+                    prefetch_underrun_frame_count.clone(),
+                    render_loop_iterations.clone(),
+                    render_loop_boundary_frame.clone(),
+                    render_loop_boundary_position_bits.clone(),
+                    render_loop_boundary_endpoint_frame.clone(),
+                    loop_pcm_capture.clone(),
+                    render_loop_fingerprint.clone(),
+                    render_loop_fingerprint_iteration.clone(),
+                    &mut no_prefetch_pump,
+                    scheduled_start_gate.clone(),
+                    sample_frame_clock.clone(),
+                    start_frame_observed.clone(),
+                )
+            } else {
+                None
+            };
+
+            if sparse_runtime_available && sparse_sink_result.is_none() {
+                warn!(
+                    "SPARSE_RUNTIME_CUE_FALLBACK: cue={}, generation={}, endpoint='{}'; preparation or bounded Add enqueue failed, retrying through Legacy Rodio",
+                    id, generation, device_name
+                );
+            }
+            let sink_result = if let Some(sparse_result) = sparse_sink_result {
+                Some(sparse_result)
+            } else {
+                let mut pump_during_prefetch = || {
+                    #[cfg(target_os = "windows")]
+                    pump_directsound_queues(streams);
+                };
+                let legacy_result = open_sink_at(
+                    &mixer,
+                    &file,
+                    start_secs,
+                    initial_volume,
+                    loop_enabled,
+                    loop_start,
+                    effective_loop_end,
+                    loops_remaining_state.clone(),
+                    loop_iterations.clone(),
+                    playback_elapsed_frames.clone(),
+                    render_loop_remaining_state.clone(),
+                    stop_fade.clone(),
+                    output_channels,
+                    sample_rate,
+                    route_state.clone(),
+                    output_settings.clone(),
+                    output_gains_state.clone(),
+                    channel_router_profile,
+                    volume_automation_enabled,
+                    volume_automation.clone(),
+                    automation_update_rx.clone(),
+                    retired_automation_points_tx.clone(),
+                    time_pitch_state.clone(),
+                    position_state.clone(),
+                    prefetch_underrun_count.clone(),
+                    prefetch_underrun_frame_count.clone(),
+                    render_loop_iterations.clone(),
+                    render_loop_boundary_frame.clone(),
+                    render_loop_boundary_position_bits.clone(),
+                    render_loop_boundary_endpoint_frame.clone(),
+                    loop_pcm_capture.clone(),
+                    render_loop_fingerprint.clone(),
+                    render_loop_fingerprint_iteration.clone(),
+                    &mut pump_during_prefetch,
+                    scheduled_start_gate.clone(),
+                    sample_frame_clock.clone(),
+                    start_frame_observed.clone(),
+                );
+                drop(pump_during_prefetch);
+                legacy_result.map(|(sink, rate)| (CuePlaybackSink::Legacy(sink), rate))
+            };
             let Some((sink, source_sample_rate)) = sink_result else {
                 warn!("Cannot open audio file for playback: {:?}", file);
                 return;
@@ -8507,6 +9280,8 @@ fn handle_command(
                 start_frame_observed,
                 start_frame_reported: false,
                 launch_transaction_id,
+                batch_install_tracker: None,
+                batch_replacement_generations: None,
             });
         }
 
@@ -8651,6 +9426,27 @@ fn handle_command(
                     f64::MAX
                 };
                 let position = position_secs.clamp(min_position, max_position);
+                // Retire the previous Sparse source before adding the new
+                // seek-position source. Runtime Cue IDs are unique per source
+                // instance, so the old slot may safely await its Reaper ACK.
+                if let Some(old_key) = player.sink.sparse_key() {
+                    let queued = streams
+                        .get_mut(&player.output_device)
+                        .and_then(|output| output.sparse_runtime.as_mut())
+                        .is_some_and(|runtime| {
+                            runtime.try_remove(
+                                old_key,
+                                sparse_runtime_contract::RemoveReason::Reconfigure,
+                            )
+                        });
+                    if !queued {
+                        warn!(
+                            "Could not queue Sparse source retirement for cue {} during Seek; keeping the current source",
+                            id
+                        );
+                        return;
+                    }
+                }
                 player.sink.stop();
                 let endpoint_frame_clock = streams
                     .get(&player.output_device)
@@ -8658,10 +9454,6 @@ fn handle_command(
                 let channel_router_profile = streams
                     .get(&player.output_device)
                     .and_then(|output| output.stream_health.clone());
-                let mut pump_during_prefetch = || {
-                    #[cfg(target_os = "windows")]
-                    pump_directsound_queues(streams);
-                };
                 let stop_fade = StopFadeControl::new();
                 // Use the loop count at the audible render position, not the
                 // producer's read-ahead count, which can be up to the prefetch
@@ -8669,46 +9461,105 @@ fn handle_command(
                 let loops_remaining_for_seek = Arc::new(AtomicI32::new(
                     player.render_loop_remaining_state.load(Ordering::Acquire),
                 ));
-                let new_sink_result = open_sink_at(
-                    &player.mixer,
-                    &player.file,
-                    position,
-                    player.current_volume,
-                    player.loop_enabled,
-                    player.loop_start,
-                    player.loop_end,
-                    loops_remaining_for_seek.clone(),
-                    player.loop_iterations.clone(),
-                    player.playback_elapsed_frames.clone(),
-                    player.render_loop_remaining_state.clone(),
-                    stop_fade.clone(),
-                    player.output_channels,
-                    player.output_sample_rate,
-                    player.channel_routes.clone(),
-                    player.output_settings.clone(),
-                    player.output_gains.clone(),
-                    channel_router_profile,
-                    player.volume_automation_enabled,
-                    player.volume_automation.clone(),
-                    player.automation_update_rx.clone(),
-                    retired_automation_points_tx.clone(),
-                    player.time_pitch.clone(),
-                    player.position_state.clone(),
-                    player.prefetch_underrun_count.clone(),
-                    player.prefetch_underrun_frame_count.clone(),
-                    player.render_loop_iterations.clone(),
-                    player.render_loop_boundary_frame.clone(),
-                    player.render_loop_boundary_position_bits.clone(),
-                    player.render_loop_boundary_endpoint_frame.clone(),
-                    player.loop_pcm_capture.clone(),
-                    player.render_loop_fingerprint.clone(),
-                    player.render_loop_fingerprint_iteration.clone(),
-                    &mut pump_during_prefetch,
-                    None,
-                    endpoint_frame_clock,
-                    None,
-                );
-                drop(pump_during_prefetch);
+                let new_sparse_key = sparse_runtime_contract::CueKey {
+                    id: sparse_runtime_contract::CueId(Uuid::new_v4().as_u128()),
+                    generation: player.generation,
+                };
+                let sparse_result = if let Some(runtime) = streams
+                    .get_mut(&player.output_device)
+                    .and_then(|output| output.sparse_runtime.as_mut())
+                {
+                    let mut no_prefetch_pump = || {};
+                    open_sparse_sink_at(
+                        runtime,
+                        new_sparse_key,
+                        &player.file,
+                        position,
+                        player.current_volume,
+                        player.loop_enabled,
+                        player.loop_start,
+                        player.loop_end,
+                        loops_remaining_for_seek.clone(),
+                        player.loop_iterations.clone(),
+                        player.playback_elapsed_frames.clone(),
+                        player.render_loop_remaining_state.clone(),
+                        stop_fade.clone(),
+                        player.output_channels,
+                        player.output_sample_rate,
+                        player.channel_routes.clone(),
+                        player.output_gains.clone(),
+                        player.volume_automation_enabled,
+                        player.volume_automation.clone(),
+                        player.automation_update_rx.clone(),
+                        retired_automation_points_tx.clone(),
+                        player.time_pitch.clone(),
+                        player.position_state.clone(),
+                        player.prefetch_underrun_count.clone(),
+                        player.prefetch_underrun_frame_count.clone(),
+                        player.render_loop_iterations.clone(),
+                        player.render_loop_boundary_frame.clone(),
+                        player.render_loop_boundary_position_bits.clone(),
+                        player.render_loop_boundary_endpoint_frame.clone(),
+                        player.loop_pcm_capture.clone(),
+                        player.render_loop_fingerprint.clone(),
+                        player.render_loop_fingerprint_iteration.clone(),
+                        &mut no_prefetch_pump,
+                        None,
+                        endpoint_frame_clock.clone(),
+                        None,
+                    )
+                } else {
+                    None
+                };
+                let new_sink_result = if let Some(sparse_result) = sparse_result {
+                    Some(sparse_result)
+                } else {
+                    let mut pump_during_prefetch = || {
+                        #[cfg(target_os = "windows")]
+                        pump_directsound_queues(streams);
+                    };
+                    let legacy_result = open_sink_at(
+                        &player.mixer,
+                        &player.file,
+                        position,
+                        player.current_volume,
+                        player.loop_enabled,
+                        player.loop_start,
+                        player.loop_end,
+                        loops_remaining_for_seek.clone(),
+                        player.loop_iterations.clone(),
+                        player.playback_elapsed_frames.clone(),
+                        player.render_loop_remaining_state.clone(),
+                        stop_fade.clone(),
+                        player.output_channels,
+                        player.output_sample_rate,
+                        player.channel_routes.clone(),
+                        player.output_settings.clone(),
+                        player.output_gains.clone(),
+                        channel_router_profile,
+                        player.volume_automation_enabled,
+                        player.volume_automation.clone(),
+                        player.automation_update_rx.clone(),
+                        retired_automation_points_tx.clone(),
+                        player.time_pitch.clone(),
+                        player.position_state.clone(),
+                        player.prefetch_underrun_count.clone(),
+                        player.prefetch_underrun_frame_count.clone(),
+                        player.render_loop_iterations.clone(),
+                        player.render_loop_boundary_frame.clone(),
+                        player.render_loop_boundary_position_bits.clone(),
+                        player.render_loop_boundary_endpoint_frame.clone(),
+                        player.loop_pcm_capture.clone(),
+                        player.render_loop_fingerprint.clone(),
+                        player.render_loop_fingerprint_iteration.clone(),
+                        &mut pump_during_prefetch,
+                        None,
+                        endpoint_frame_clock,
+                        None,
+                    );
+                    drop(pump_during_prefetch);
+                    legacy_result.map(|(sink, rate)| (CuePlaybackSink::Legacy(sink), rate))
+                };
                 if let Some((new_sink, source_sample_rate)) = new_sink_result {
                     new_sink.pause();
                     player.sink = new_sink;
@@ -9020,6 +9871,104 @@ fn handle_command(
 mod channel_router_tests {
     use super::*;
     use rodio::buffer::SamplesBuffer;
+
+    fn prepare_test_source<S>(source: S) -> (PreparedCueSource, Receiver<Vec<[f64; 2]>>)
+    where
+        S: Source<Item = f32> + Send + 'static,
+    {
+        let source_channels = source.channels().get() as usize;
+        let source_sample_rate = source.sample_rate().get();
+        let decoded = DecodedCueSource {
+            source: Box::new(source),
+            source_channels,
+            source_sample_rate,
+            loop_timeline: None,
+            producer_loop_remaining_state: Arc::new(AtomicI32::new(0)),
+            loop_source_active: false,
+        };
+        let (_automation_updates_tx, automation_updates) = unbounded();
+        let (retired_automation_points_tx, retired_automation_points_rx) = unbounded();
+        let mut pump_during_prefetch = || {};
+
+        let prepared = prepare_cue_source_pipeline(
+            decoded,
+            CueSourcePreparationContext {
+                offset_secs: 0.0,
+                time_pitch: Arc::new(RwLock::new(TimePitchSettings::default())),
+                position_state: Arc::new(AtomicU64::new(0.0_f64.to_bits())),
+                prefetch_underrun_count: Arc::new(AtomicU64::new(0)),
+                playback_elapsed_frames: Arc::new(AtomicU64::new(0)),
+                render_loop_remaining_state: Arc::new(AtomicI32::new(0)),
+                prefetch_underrun_frame_count: Arc::new(AtomicU64::new(0)),
+                render_loop_iterations: Arc::new(AtomicU64::new(0)),
+                render_loop_boundary_frame: Arc::new(AtomicU64::new(0)),
+                render_loop_boundary_position_bits: Arc::new(AtomicU64::new(0.0_f64.to_bits())),
+                render_loop_boundary_endpoint_frame: Arc::new(AtomicU64::new(u64::MAX)),
+                sample_frame_clock: None,
+                render_loop_fingerprint: Arc::new(AtomicU64::new(0)),
+                render_loop_fingerprint_iteration: Arc::new(AtomicU64::new(0)),
+                loop_pcm_capture: Arc::new(LoopPcmCapture::new()),
+                automation_enabled: false,
+                automation_points: Vec::new(),
+                automation_updates,
+                retired_automation_points_tx,
+                pump_during_prefetch: &mut pump_during_prefetch,
+            },
+        )
+        .expect("test source should prime the PCM prefetch pipeline");
+
+        (prepared, retired_automation_points_rx)
+    }
+
+    #[test]
+    fn cue_source_preparation_preserves_mono_source_format_and_samples() {
+        use std::num::{NonZeroU16, NonZeroU32};
+
+        let samples = vec![0.125_f32, -0.25, 0.5, -0.75];
+        let (prepared, retired_points_rx) = prepare_test_source(SamplesBuffer::new(
+            NonZeroU16::new(1).unwrap(),
+            NonZeroU32::new(24_000).unwrap(),
+            samples.clone(),
+        ));
+
+        assert_eq!(prepared.source_channels, 1);
+        assert_eq!(prepared.source_sample_rate, 24_000);
+        assert_eq!(prepared.source.channels().get(), 1);
+        assert_eq!(prepared.source.sample_rate().get(), 24_000);
+        let mut source = prepared.source;
+        assert_eq!(
+            source.by_ref().take(samples.len()).collect::<Vec<_>>(),
+            samples
+        );
+        drop(source);
+        drop(retired_points_rx);
+    }
+
+    #[test]
+    fn cue_source_preparation_preserves_multichannel_source_format_and_samples() {
+        use std::num::{NonZeroU16, NonZeroU32};
+
+        let samples = vec![
+            0.125_f32, -0.125, 0.25, -0.25, 0.5, -0.5, 0.625, -0.625, 0.75, -0.75, 0.875, -0.875,
+        ];
+        let (prepared, retired_points_rx) = prepare_test_source(SamplesBuffer::new(
+            NonZeroU16::new(6).unwrap(),
+            NonZeroU32::new(32_000).unwrap(),
+            samples.clone(),
+        ));
+
+        assert_eq!(prepared.source_channels, 6);
+        assert_eq!(prepared.source_sample_rate, 32_000);
+        assert_eq!(prepared.source.channels().get(), 6);
+        assert_eq!(prepared.source.sample_rate().get(), 32_000);
+        let mut source = prepared.source;
+        assert_eq!(
+            source.by_ref().take(samples.len()).collect::<Vec<_>>(),
+            samples
+        );
+        drop(source);
+        drop(retired_points_rx);
+    }
 
     #[test]
     fn stop_fade_source_ramps_interleaved_audio_to_zero_without_channel_skew() {
@@ -9551,6 +10500,23 @@ mod channel_router_tests {
         assert_eq!(scheduled.next(), Some(0.75));
         assert_eq!(scheduled.next(), Some(1.0));
         assert_eq!(observed_start.load(Ordering::Acquire), 12);
+    }
+
+    #[test]
+    fn cancelled_play_batch_gate_ends_a_staged_source_without_audio() {
+        use std::num::{NonZeroU16, NonZeroU32};
+
+        let source = SamplesBuffer::new(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU32::new(48_000).unwrap(),
+            vec![0.25_f32, 0.5, 0.75, 1.0],
+        );
+        let frame_clock = Arc::new(AtomicU64::new(0));
+        let start_gate = Arc::new(AtomicU64::new(SAMPLE_SCHEDULED_GATE_CANCELLED));
+        let mut scheduled = SampleScheduledSource::new(source, frame_clock, start_gate, None);
+
+        assert_eq!(scheduled.next(), None);
+        assert_eq!(scheduled.next(), None);
     }
 
     #[test]
@@ -10976,32 +11942,77 @@ mod time_pitch_tests {
 #[path = "sparse_mixer.rs"]
 mod sparse_mixer_prototype;
 
-// Stage 4.1 runtime contract model. Test-only: it is not connected to playback.
-#[cfg(test)]
+// Stage 4.1 identity and slot contract. Token-only simulation remains a test
+// fixture; real prepared payloads use the Stage 4.3b2 production bridge.
+#[allow(dead_code)]
 #[path = "sparse_runtime_contract.rs"]
 mod sparse_runtime_contract;
 
-// Stage 4.2a command pump. Test-only: no PCM rendering or production playback.
+// Stage 4.2a command pump remains a test-only prototype until the Production
+// Runtime Bridge is implemented.
 #[cfg(test)]
 #[path = "sparse_runtime_pump.rs"]
 mod sparse_runtime_pump;
 
-// Stage 4.2b1 bounded Reaper handoff. Test-only: no production resource ownership.
-#[cfg(test)]
+// Stage 4.2b1 bounded Reaper handoff used by the production Sparse bridge.
+#[allow(dead_code)]
 #[path = "sparse_runtime_reaper.rs"]
 mod sparse_runtime_reaper;
 
-// Stage 4.2b2 move-only Cue source ownership. Test-only: no production playback integration.
-#[cfg(test)]
+// Stage 4.2b2 split Cue source ownership. The combined compatibility facade
+// remains test-only; production keeps render ownership inside the endpoint.
+#[allow(dead_code)]
 #[path = "sparse_runtime_ownership.rs"]
 mod sparse_runtime_ownership;
 
-// Stage 4.2b3 sparse endpoint PCM renderer. Test-only: no production integration.
-#[cfg(test)]
+// Shared sparse per-Cue render resources and the isolated renderer test harness.
+#[allow(dead_code)]
 #[path = "sparse_runtime_renderer.rs"]
 mod sparse_runtime_renderer;
 
-// Stage 4.3a atomic Cue control bridge. Test-only: no production integration.
-#[cfg(test)]
+// Atomic per-Cue render control used by the opt-in production bridge.
+#[allow(dead_code)]
 #[path = "sparse_runtime_control.rs"]
 mod sparse_runtime_control;
+
+// Stage 4.3b2 production Runtime Bridge; Legacy remains the default path.
+#[allow(dead_code)]
+#[path = "sparse_runtime_bridge.rs"]
+mod sparse_runtime_bridge;
+
+#[cfg(test)]
+mod play_batch_replacement_tests {
+    use super::{batch_replacement_action, BatchReplacementAction};
+
+    #[test]
+    fn sparse_batch_replacement_keeps_the_incoming_generation() {
+        assert_eq!(
+            batch_replacement_action(12, 12, 11),
+            BatchReplacementAction::KeepIncoming
+        );
+    }
+
+    #[test]
+    fn sparse_batch_replacement_keeps_a_newer_generation_from_a_late_ack() {
+        assert_eq!(
+            batch_replacement_action(13, 12, 11),
+            BatchReplacementAction::KeepIncoming
+        );
+    }
+
+    #[test]
+    fn sparse_batch_replacement_fades_only_the_latest_previous_generation() {
+        assert_eq!(
+            batch_replacement_action(11, 12, 11),
+            BatchReplacementAction::FadeLatestPrevious
+        );
+    }
+
+    #[test]
+    fn sparse_batch_replacement_retires_older_restart_tails() {
+        assert_eq!(
+            batch_replacement_action(10, 12, 11),
+            BatchReplacementAction::RetireOlderPrevious
+        );
+    }
+}
