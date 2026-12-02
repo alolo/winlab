@@ -604,8 +604,10 @@ impl Source for SparseRuntimeEndpointSource {
 
 #[cfg(test)]
 mod tests {
-    use super::{SparseRuntimeEndpointControl, SparseSource};
-    use crate::audio::engine::sparse_runtime_contract::{CueId, CueKey};
+    use super::{SparseRuntimeEndpointControl, SparseSource, REAPER_TEARDOWN_HANDOFF_TIMEOUT};
+    use crate::audio::engine::sparse_runtime_contract::{
+        CueId, CueKey, RemoveReason, RETIREMENT_QUEUE_CAPACITY,
+    };
     use crate::audio::engine::sparse_runtime_control::SparseCueControlHandle;
     use crate::cue::{ChannelRoute, OutputChannelSetting};
     use parking_lot::RwLock;
@@ -616,6 +618,7 @@ mod tests {
     struct DropProbeSource {
         samples: std::vec::IntoIter<f32>,
         dropped_on: std::sync::mpsc::Sender<(std::thread::ThreadId, String)>,
+        block: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     }
 
     impl Iterator for DropProbeSource {
@@ -650,6 +653,10 @@ mod tests {
 
     impl Drop for DropProbeSource {
         fn drop(&mut self) {
+            if let Some((started, release)) = self.block.take() {
+                let _ = started.send(());
+                let _ = release.recv();
+            }
             let current = std::thread::current();
             let _ = self.dropped_on.send((
                 current.id(),
@@ -697,6 +704,43 @@ mod tests {
         )
     }
 
+    fn drop_probe_payload(
+        control: &SparseCueControlHandle,
+        dropped_on: &std::sync::mpsc::Sender<(std::thread::ThreadId, String)>,
+        block: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    ) -> super::SparseRendererPayload {
+        let routes = Arc::new(RwLock::new(vec![
+            ChannelRoute {
+                active: true,
+                master_enabled: true,
+                output_channel: 0,
+                output_channels: vec![0],
+                gain_db: 0.0,
+            },
+            ChannelRoute {
+                active: true,
+                master_enabled: true,
+                output_channel: 1,
+                output_channels: vec![1],
+                gain_db: 0.0,
+            },
+        ]));
+        let gains = Arc::new(RwLock::new(vec![0.0_f32, 0.0_f32]));
+        let probe_source = DropProbeSource {
+            samples: vec![0.1_f32, 0.2].into_iter(),
+            dropped_on: dropped_on.clone(),
+            block,
+        };
+        SparseRuntimeEndpointControl::prepare_payload(
+            Box::new(probe_source),
+            2,
+            2,
+            routes,
+            gains,
+            control.render_control(),
+        )
+    }
+
     #[test]
     fn endpoint_source_drop_hands_active_payload_to_reaper() {
         let settings = Arc::new(RwLock::new(vec![
@@ -729,6 +773,7 @@ mod tests {
         let probe_source = DropProbeSource {
             samples: vec![0.1_f32, 0.2].into_iter(),
             dropped_on: dropped_tx,
+            block: None,
         };
         let payload = SparseRuntimeEndpointControl::prepare_payload(
             Box::new(probe_source),
@@ -806,6 +851,7 @@ mod tests {
         let probe_source = DropProbeSource {
             samples: vec![0.1_f32, 0.2].into_iter(),
             dropped_on: dropped_tx,
+            block: None,
         };
         let payload = SparseRuntimeEndpointControl::prepare_payload(
             Box::new(probe_source),
@@ -848,6 +894,130 @@ mod tests {
             thread_name,
             super::super::sparse_runtime_reaper::REAPER_THREAD_NAME
         );
+    }
+
+    #[test]
+    fn endpoint_source_drop_retries_unattached_payloads_when_reaper_queue_is_saturated() {
+        let settings = Arc::new(RwLock::new(vec![
+            OutputChannelSetting::default(),
+            OutputChannelSetting::default(),
+        ]));
+        let health = Arc::new(super::super::AudioStreamHealth::default());
+        let frame_clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (mut source, mut endpoint) =
+            SparseRuntimeEndpointControl::new(2, 48_000, settings, health, frame_clock).unwrap();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let cue_control = SparseCueControlHandle::new();
+        let key = CueKey {
+            id: CueId(912),
+            generation: 1,
+        };
+
+        let blocking_payload =
+            drop_probe_payload(&cue_control, &dropped_tx, Some((started_tx, release_rx)));
+        assert!(endpoint.try_add_payload(key, blocking_payload).is_ok());
+        let _ = source.next();
+        assert!(endpoint.try_remove(key, RemoveReason::Stop));
+        let _ = source.next();
+        let _ = source.next();
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("Reaper must begin dropping the blocking payload");
+
+        // Keep the Reaper occupied while rejected duplicate Adds fill its
+        // bounded queue and then the endpoint's unattached retry buffer.
+        for _ in 0..(RETIREMENT_QUEUE_CAPACITY + 44) {
+            let payload = drop_probe_payload(&cue_control, &dropped_tx, None);
+            assert!(endpoint.try_add_payload(key, payload).is_ok());
+        }
+        let _ = source.next();
+        let _ = source.next();
+        assert_eq!(source.pending_unattached.len(), 44);
+
+        let teardown_thread = std::thread::current().id();
+        let teardown_started = std::time::Instant::now();
+        drop(source);
+        let teardown_elapsed = teardown_started.elapsed();
+        assert!(teardown_elapsed >= REAPER_TEARDOWN_HANDOFF_TIMEOUT);
+        assert!(teardown_elapsed < std::time::Duration::from_secs(3));
+
+        let super::SparseRuntimeEndpointControl {
+            command_tx,
+            reaper_control,
+            _reaper_worker,
+            active_batch_tracker,
+        } = endpoint;
+        drop(command_tx);
+        drop(reaper_control);
+        drop(active_batch_tracker);
+        release_tx
+            .send(())
+            .expect("release the Reaper's blocking destructor");
+        let stats = _reaper_worker.join().unwrap();
+        assert_eq!(stats.retired_payloads, RETIREMENT_QUEUE_CAPACITY + 1);
+
+        let mut reaper_drops = 0;
+        let mut teardown_drops = 0;
+        for _ in 0..(RETIREMENT_QUEUE_CAPACITY + 45) {
+            let (thread_id, thread_name) = dropped_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("every accepted or retained payload must be destroyed");
+            if thread_name == super::super::sparse_runtime_reaper::REAPER_THREAD_NAME {
+                reaper_drops += 1;
+            } else {
+                assert_eq!(thread_id, teardown_thread);
+                teardown_drops += 1;
+            }
+        }
+        assert_eq!(reaper_drops, RETIREMENT_QUEUE_CAPACITY + 1);
+        assert_eq!(teardown_drops, 44);
+    }
+
+    #[test]
+    fn endpoint_source_drop_reports_reaper_disconnect_without_false_handoff() {
+        let settings = Arc::new(RwLock::new(vec![
+            OutputChannelSetting::default(),
+            OutputChannelSetting::default(),
+        ]));
+        let health = Arc::new(super::super::AudioStreamHealth::default());
+        let frame_clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (mut source, mut endpoint) =
+            SparseRuntimeEndpointControl::new(2, 48_000, settings, health, frame_clock).unwrap();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let cue_control = SparseCueControlHandle::new();
+        let key = CueKey {
+            id: CueId(913),
+            generation: 1,
+        };
+        let payload = drop_probe_payload(&cue_control, &dropped_tx, None);
+        assert!(endpoint.try_add_payload(key, payload).is_ok());
+        let _ = source.next();
+
+        let super::SparseRuntimeEndpointControl {
+            command_tx,
+            reaper_control,
+            _reaper_worker,
+            active_batch_tracker,
+        } = endpoint;
+        let stats = _reaper_worker.stop_and_join().unwrap();
+        assert_eq!(stats.retired_payloads, 0);
+
+        let teardown_thread = std::thread::current().id();
+        drop(source);
+        let (dropped_thread, thread_name) = dropped_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("retained payload must be released after Reaper disconnect");
+        assert_eq!(dropped_thread, teardown_thread);
+        assert_ne!(
+            thread_name,
+            super::super::sparse_runtime_reaper::REAPER_THREAD_NAME
+        );
+
+        drop(command_tx);
+        drop(reaper_control);
+        drop(active_batch_tracker);
     }
 
     #[test]

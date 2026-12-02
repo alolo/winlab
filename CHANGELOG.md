@@ -4,31 +4,58 @@
 
 ## Русская версия
 
-### Unreleased --- Sparse Runtime Endpoint Teardown Lifecycle Fix1 (Windows validation pending)
+### Unreleased --- Stage 4.3b4 Sparse Runtime / Worker Supervisor Lifecycle Verification
 
--   При завершении Sparse endpoint source активные Cue payload теперь
-    передаются в Reaper через `begin_retire_all()` и bounded retry loop
-    с teardown deadline 500 ms. Повторные попытки выполняются только
-    вне audio render callback.
--   Перед уничтожением receiver обрабатываются ещё не извлечённые
-    `Add`-команды: payload переводятся в unattached retirement, а
-    незавершённые batch trackers помечаются failed. Это закрывает
-    отдельный путь, при котором queued payload мог быть уничтожен при
-    drop command queue на потоке teardown.
--   При недоступном Reaper или превышении deadline записывается
-    диагностическое предупреждение с количеством оставшихся payload;
-    молчаливое подтверждение полного handoff не заявляется.
--   Добавлен regression test для queued Add payload, подтверждающий,
-    что destructor Cue source выполняется на выделенном Reaper thread.
-    Проверка активного payload при drop endpoint также включена в
-    lifecycle regression.
--   Изменён только `src/audio/sparse_runtime_bridge.rs`. MIDI/OSC,
-    Legacy playback, DSP, routing и обычный render path не меняются.
--   PATCH: `TaSQ_Stage4_3b4_Lifecycle_Fix1.patch`, SHA-256
-    `1feaffc3a4d7f5b6eff1dcd33abe593a2f38ab5d9ea4fff0b0167d9becc93f21`. База:
-    `tasq4.3b4-02.12(1).zip`, SHA-256 `548961a9b48367fd683e35091956f66fa1ab92e63d73f9b9ce18af8bee9eb9d3`. Windows
-    `cargo fmt`, focused tests, полный `cargo test`, `cargo check` и
-    `cargo build` ещё ожидаются.
+-   Lifecycle Fix1 в `SparseRuntimeEndpointSource::drop()` передаёт
+    активные ownership slots и ещё не обработанные `Add` payload в
+    Reaper. Handoff повторяется вне render callback с deadline 500 ms;
+    при disconnect или превышении deadline остаётся диагностическое
+    предупреждение.
+-   Добавлены regression tests для active payload и queued Add payload;
+    пользовательская Windows-проверка этих тестов прошла.
+-   Windows validation на Rust 1.100.1: `cargo fmt --all -- --check`
+    --- PASS; `endpoint_source_drop` --- 2/2 PASS;
+    `sparse_runtime_bridge` --- 5/5 PASS;
+    `sparse_runtime_ownership` --- 18/18 PASS;
+    полный `cargo test` --- 372 passed, 0 failed, 2 ignored;
+    `cargo check --locked --all-targets` и `cargo build` --- PASS.
+    `cargo clippy --locked --all-targets` завершился с 61 warning;
+    предупреждения не блокировали сборку.
+-   Пользователь подтвердил ручную регрессию: TASCAM US-366 в Legacy
+    и Sparse; Dante в Sparse; закрытие TaSQ во время активного
+    воспроизведения. DVS Recovery проверялось отдельно до Lifecycle Fix1.
+    Это подтверждает штатный shutdown, но не принудительное завершение
+    зависшего Worker через Supervisor.
+-   Lifecycle Fix2 добавил regression tests для Reaper Queue saturation
+    во время endpoint teardown, Reaper disconnect и Windows Job Object
+    Supervisor: принудительное завершение зарегистрированного процесса
+    и `KILL_ON_JOB_CLOSE`. Изменены только тестовые части
+    `src/audio/sparse_runtime_bridge.rs` и `src/audio/worker.rs`;
+    production playback path не менялся.
+-   При saturation Reaper очередь принимает bounded batch; оставшиеся
+    unattached payload удерживаются до deadline и после quiescence
+    уничтожаются на endpoint teardown thread. При Reaper disconnect
+    payload не считается переданным; отказ диагностируется, остаток
+    освобождается после quiescence.
+-   Windows validation на Rust 1.100.1 после Fix2: применение PATCH,
+    `git diff --check`, `cargo fmt --all` и `cargo fmt --all -- --check`
+    --- PASS; `endpoint_source_drop` --- 4/4; `sparse_runtime_bridge`
+    --- 7/7; `worker_shutdown_safety` --- 4/4; полный `cargo test` ---
+    376 passed, 0 failed, 2 ignored; `cargo check` и `cargo build` ---
+    PASS. `cargo clippy --locked --all-targets` после Fix2 не запускался;
+    предыдущий прогон после Fix1 завершился с 61 warning.
+-   Windows tests подтвердили принудительное завершение зарегистрированного
+    дочернего процесса через `AudioWorkerJobSupervisor::terminate_all()`
+    и завершение оставшихся дочерних процессов при закрытии Job Object
+    (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Это проверка Supervisor на
+    тестовых процессах, не отдельный тест падения production Worker.
+-   PATCH: `TaSQ_Stage4_3b4_Lifecycle_Fix2_Supervisor_Regression.patch`.
+    SHA-256:
+    `a331c5d4efb450b061af3a5bf9bb2c0593826e5c080475983cc1b8bab573504d`.
+    База: `tasq4.3b4Compete.zip`, Git HEAD `8208cc8`.
+-   Stage 4.3b4 функционально принят после успешных Windows tests.
+    Повторная ручная аппаратная проверка не требуется: Fix2 содержит
+    только regression tests и не меняет production playback path.
 
 ### Unreleased --- Default Stereo Pair Row Fix3 (Windows visual verification pending)
 

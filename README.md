@@ -52,21 +52,32 @@ fallback scan. Пользователь подтвердил, что ошибк�
 должны переинициализироваться ради восстановления отдельного endpoint;
 автоматического Resume Cue нет.
 
-Последняя Windows-проверка после UI Alignment Fix2:
-`cargo fmt --all -- --check` --- PASS; `cargo test --locked` --- 370
-passed, 0 failed, 2 ignored; `cargo check` и `cargo build` --- PASS.
-В выводе компилятора остаётся отдельное future-incompatible warning в
-`src/ui/inspector.rs:148` (`1.0` -> `1.0_f32`).
+Последняя Windows-проверка на Rust 1.100.1 после Stage 4.3b4
+Lifecycle Fix2: `git apply --ignore-space-change --check`,
+`git diff --check`, `cargo fmt --all` и `cargo fmt --all -- --check`
+--- PASS; `endpoint_source_drop` --- 4/4, `sparse_runtime_bridge`
+--- 7/7, `worker_shutdown_safety` --- 4/4; полный `cargo test` ---
+376 passed, 0 failed, 2 ignored; `cargo check` и `cargo build` ---
+PASS. Два ignored-теста являются ручными performance benchmarks.
+`cargo clippy --locked --all-targets` после Fix2 не запускался;
+предыдущий прогон после Fix1 завершился с 61 предупреждением.
+Массовая очистка предупреждений не входит в текущий Stage.
+
+Пользователь подтвердил нормальную работу TASCAM US-366 в Legacy и
+Sparse, Dante в Sparse, а также закрытие TaSQ во время активного
+воспроизведения. DVS Recovery проверялось отдельно до Lifecycle Fix1.
+Lifecycle Fix2 добавил и подтвердил Windows regression tests для
+Reaper queue saturation/disconnect и Windows Job Object Supervisor:
+`supervisor_terminates_registered_worker_job` и
+`closing_worker_job_terminates_remaining_child_processes` прошли.
+Это автоматическое подтверждение поведения Supervisor на тестовых
+дочерних процессах; штатное закрытие GUI во время playback остаётся
+отдельным подтверждённым ручным сценарием.
 
 Cue creation toolbar пользователь визуально принял: блок кнопок теперь
 расположен по вертикальному центру относительно Notes for selected
-event. Default Stereo Pair всё ещё не выровнен: кнопка `Use TaSQ Output
-1/2` переносит текст на две строки, а элементы строки визуально
-располагаются не на одной горизонтали. Подготовлен UI-only PATCH:
-вся строка строится как единый горизонтальный ряд, получает явные
-отступы по 3 logical px сверху и снизу, а ширина кнопки увеличена до
-210 logical px, чтобы текст оставался в одну строку. Windows visual
-verification этого исправления ещё ожидается. Положение Settings по Y
+event. Выравнивание Default Stereo Pair остаётся минорной UI-задачей и
+отложено до завершения критических Stage. Положение Settings по Y
 пользователь согласился оставить без дальнейших изменений.
 
 TaSQ 0.9.1 планируется как **Preview Release**, а не как универсально
@@ -96,10 +107,14 @@ Stage 4.3b5; эти результаты не являются гарантие�
 
 Stage 4.3b3 Atomic PlayBatch принят; ранее подтверждённые проверки
 атомарного запуска и поколений воспроизведения остаются закрытыми.
-Stage 4.3b4 продолжает включать завершение lifecycle/recovery acceptance;
-ASIO Recovery One-Shot Probe прошёл пользовательскую проверку на DVS и
-TASCAM. Stage 4.3b5 включает явное переключение Legacy/Sparse и
-финальную аппаратную регрессию. Stage 4.2b1, 4.2b2 и 4.2b3 ранее прошли
+Stage 4.3b4 Lifecycle Fix1 / Fix2 функционально принят после Windows
+validation: 376 passed, 0 failed, 2 ignored; Reaper / Sparse Bridge /
+Worker Supervisor focused tests --- 4/4, 7/7 и 4/4; `cargo check` и
+`cargo build` --- PASS. Fix2 изменил только regression tests и не
+затрагивает production playback path. `cargo clippy --locked --all-targets`
+после Fix2 не запускался. ASIO Recovery One-Shot Probe прошёл
+пользовательскую проверку на DVS и TASCAM. Stage 4.3b5 включает явное
+переключение Legacy/Sparse и финальную аппаратную регрессию. Stage 4.2b1, 4.2b2 и 4.2b3 ранее прошли
 пользовательские Windows-проверки. Stage 4.2b4 --- test-only Lifecycle &
 Stress Testing --- также принят после Windows-проверки: Renderer ---
 9/9; Ownership --- 15/15; Reaper --- 7/7; Runtime Pump --- 13/13;

@@ -5096,6 +5096,8 @@ mod endpoint_preferences_tests {
 
 #[cfg(test)]
 mod worker_shutdown_safety_tests {
+    #[cfg(windows)]
+    use super::AudioWorkerJob;
     use super::{AudioWorkerJobSupervisor, WORKER_FORCE_EXIT_TIMEOUT, WORKER_SHUTDOWN_TIMEOUT};
     use std::time::Duration;
 
@@ -5108,6 +5110,94 @@ mod worker_shutdown_safety_tests {
     #[test]
     fn empty_job_supervisor_can_be_terminated_safely() {
         AudioWorkerJobSupervisor::new().terminate_all();
+    }
+
+    #[cfg(windows)]
+    struct TestChild(std::process::Child);
+
+    #[cfg(windows)]
+    impl Drop for TestChild {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None) | Err(_)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn spawn_long_running_child() -> TestChild {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let child = Command::new("cmd.exe")
+            .args(["/C", "ping -t 127.0.0.1 > NUL"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("Windows command processor must be available for Job Object tests");
+        TestChild(child)
+    }
+
+    #[cfg(windows)]
+    fn wait_for_child_exit(child: &mut TestChild) -> std::process::ExitStatus {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.0.try_wait() {
+                Ok(Some(status)) => return status,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let _ = child.0.kill();
+                    let _ = child.0.wait();
+                    panic!("worker child process did not exit after Job Object termination");
+                }
+                Err(error) => {
+                    let _ = child.0.kill();
+                    let _ = child.0.wait();
+                    panic!("could not inspect worker child process exit: {error}");
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn supervisor_terminates_registered_worker_job() {
+        let supervisor = AudioWorkerJobSupervisor::new();
+        let job = AudioWorkerJob::new().expect("Windows Job Object must be created");
+        let mut child = spawn_long_running_child();
+        job.assign_process(&child.0)
+            .expect("worker child must be assigned to its Job Object");
+        supervisor.register(&job);
+
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "test child must still be running before supervisor termination"
+        );
+        supervisor.terminate_all();
+
+        let status = wait_for_child_exit(&mut child);
+        assert!(
+            !status.success(),
+            "TerminateJobObject must terminate the child with a failure status"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_worker_job_terminates_remaining_child_processes() {
+        let job = AudioWorkerJob::new().expect("Windows Job Object must be created");
+        let mut child = spawn_long_running_child();
+        job.assign_process(&child.0)
+            .expect("worker child must be assigned to its Job Object");
+
+        drop(job);
+
+        let _status = wait_for_child_exit(&mut child);
     }
 }
 
