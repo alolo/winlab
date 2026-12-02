@@ -4,6 +4,32 @@
 
 ## Русская версия
 
+### Unreleased --- Sparse Runtime Endpoint Teardown Lifecycle Fix1 (Windows validation pending)
+
+-   При завершении Sparse endpoint source активные Cue payload теперь
+    передаются в Reaper через `begin_retire_all()` и bounded retry loop
+    с teardown deadline 500 ms. Повторные попытки выполняются только
+    вне audio render callback.
+-   Перед уничтожением receiver обрабатываются ещё не извлечённые
+    `Add`-команды: payload переводятся в unattached retirement, а
+    незавершённые batch trackers помечаются failed. Это закрывает
+    отдельный путь, при котором queued payload мог быть уничтожен при
+    drop command queue на потоке teardown.
+-   При недоступном Reaper или превышении deadline записывается
+    диагностическое предупреждение с количеством оставшихся payload;
+    молчаливое подтверждение полного handoff не заявляется.
+-   Добавлен regression test для queued Add payload, подтверждающий,
+    что destructor Cue source выполняется на выделенном Reaper thread.
+    Проверка активного payload при drop endpoint также включена в
+    lifecycle regression.
+-   Изменён только `src/audio/sparse_runtime_bridge.rs`. MIDI/OSC,
+    Legacy playback, DSP, routing и обычный render path не меняются.
+-   PATCH: `TaSQ_Stage4_3b4_Lifecycle_Fix1.patch`, SHA-256
+    `1feaffc3a4d7f5b6eff1dcd33abe593a2f38ab5d9ea4fff0b0167d9becc93f21`. База:
+    `tasq4.3b4-02.12(1).zip`, SHA-256 `548961a9b48367fd683e35091956f66fa1ab92e63d73f9b9ce18af8bee9eb9d3`. Windows
+    `cargo fmt`, focused tests, полный `cargo test`, `cargo check` и
+    `cargo build` ещё ожидаются.
+
 ### Unreleased --- Default Stereo Pair Row Fix3 (Windows visual verification pending)
 
 -   Пользователь подтвердил, что Cue creation toolbar после UI Alignment

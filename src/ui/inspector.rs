@@ -145,7 +145,7 @@ fn show_resizable_inspector_notes(ui: &mut Ui, cue_id: Uuid, notes: &mut String)
                     editor_response.rect.bottom() - offset,
                 ),
             ],
-            Stroke::new(1.0, grip_color),
+            Stroke::new(1.0_f32, grip_color),
         );
     }
 }
