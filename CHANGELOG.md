@@ -4,13 +4,23 @@
 
 ## Русская версия
 
-### Unreleased --- Stage 4.3b5 Playback Engine Selector (Windows verification pending)
+### Актуализация 09.12.2026
 
-### Compile Warning Cleanup --- подготовлен патч (Windows verification pending)
+- Stage 4.3b5 Playback Engine Selector прошёл Windows compile / test / build validation после Compile Fix2 и Warning Cleanup. Sparse Runtime на ASIO DVS и TASCAM подтверждён приложенными логами; отказ Sparse на DirectSound был намеренным capability test.
+- Warning Cleanup принят: 379 passed, 0 failed, 2 ignored; fmt / check / clippy / build — PASS.
+- Старый проект, созданный в TaSQ 0.9.0, открыт в актуальной ревизии; совместимость этого проекта подтверждена пользователем.
+- Пользователь завершил ручной acceptance test Stage 4.3b5 project-scoped engine persistence: проект A сохранён с Legacy, проект B — с Sparse; после закрытия и повторного запуска TaSQ оба проекта открылись со своими движками, глобальный app default не перезаписался. Endpoint recovery и физический Dante receiver остаются отдельными проверками.
+- Следующий активный функциональный этап — Stage 19 Live Cue Editing: Fade / Waveform curve, Playing Seek, Loop и Start / End.
+- В Stage 5 Native DSP Effects & Routing добавлен Parametric Equalizer к ранее запланированным Reverb, Delay, Compressor, Gate и Limiter. Эффекты и FX graph пока не реализованы.
+
+
+### Stage 4.3b5 Playback Engine Selector — Windows validation completed
+
+### Compile Warning Cleanup — Windows validation completed
 
 - Подготовлены локальные исправления предупреждений Rust/Clippy: лишний `mut`, `dead_code` для сохранённого compatibility-конструктора, упрощение безопасных выражений и циклов, корректировка iterator-based обхода channel routes, а также точечные обоснованные `allow` для структурных API/enum и ownership-preserving `Result`.
 - Удалены пять прямых зависимостей, не используемых исходниками: `egui_extras`, `midly`, `notify`, `symphonia` (Rodio уже включает Symphonia через feature `symphonia-all`) и `tokio`. Транзитивные зависимости, необходимые другим crate, остаются в `Cargo.lock`.
-- Изменения не затрагивают MIDI/OSC поведение, аудиопротокол, runtime lifecycle или DSP. Патч не считается проверенным до Windows-прогона `cargo fmt`, `cargo test`, `cargo check --locked --all-targets`, `cargo clippy --locked --all-targets` и `cargo build`.
+- Изменения не затрагивают MIDI/OSC поведение, аудиопротокол, runtime lifecycle или DSP. Пользовательский Windows-прогон завершился успешно: fmt / fmt-check, `cargo test` (379 passed, 0 failed, 2 ignored), `cargo check --locked --all-targets`, `cargo clippy --locked --all-targets` и `cargo build` — PASS; в приложенном логе Clippy warnings не выведены.
 
 
 -   Добавлен явный `PlaybackEngine`: `Legacy (Rodio)` и `Sparse Runtime`.
@@ -509,7 +519,16 @@
 
 ## English Version
 
-### Unreleased --- Stage 4.3b5 Playback Engine Selector (Windows verification pending)
+### Current status — 09 Dec 2026
+
+- Stage 4.3b5 Playback Engine Selector passed Windows compile / test / build validation after Compile Fix2 and Warning Cleanup. Logs show Sparse Runtime on DVS ASIO and TASCAM ASIO; the Sparse + DirectSound refusal was an intentional capability test.
+- Warning Cleanup accepted: 379 passed, 0 failed, 2 ignored; fmt / check / clippy / build — PASS.
+- A project created in TaSQ 0.9.0 was opened in the current revision; the user confirmed compatibility of that specific project.
+- The next active functional stage is Stage 19 Live Cue Editing: Fade / Waveform curve, Playing Seek, Loop, and Start / End.
+- Parametric Equalizer has been added to the Stage 5 Native DSP Effects & Routing roadmap alongside Reverb, Delay, Compressor, Gate, and Limiter. The effects and FX graph are not implemented yet.
+
+
+### Stage 4.3b5 Playback Engine Selector — Windows validation completed
 
 -   Added an explicit `PlaybackEngine` choice: `Legacy (Rodio)` or
     `Sparse Runtime`; Legacy remains the default.

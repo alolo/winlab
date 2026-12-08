@@ -77,45 +77,34 @@ Preview-сборке:
     Пользователь подтвердил ручное восстановление TASCAM US-366 и
     появление DVS error outline. Полная Windows suite после Runtime
     Health Indicator Fix1: 369 passed, 0 failed, 2 ignored;
-    `cargo check` и `cargo build` прошли. Автоматическое восстановление
-    DVS после исчерпания пяти попыток остаётся открытым: подготовлен
-    one-shot Worker probe после каждого registry scan, включая unchanged
-    snapshot, manual Refresh Devices и 60-second fallback. Probe
-    использует точный stable endpoint ID, не сбрасывает исходный
-    пяти-попыточный budget и не переинициализирует ASIO host глобально;
-    Windows tests и ручная проверка нового PATCH ожидаются.
+    `cargo check` и `cargo build` прошли. ASIO Recovery One-Shot Probe
+    прошёл пользовательскую проверку на DVS и TASCAM: probe использует
+    точный stable endpoint ID, не сбрасывает исходный пяти-попыточный
+    budget и не переинициализирует ASIO host глобально.
 
--   \[\~\] **Sparse Runtime / Production ASIO Bridge** --- интеграция
-    production playback выполнена в Stage 4.3b2. Windows-проверка: 348
-    passed, 0 failed, 2 intentionally ignored; `cargo check` и
-    `cargo build` прошли. Пользователь вручную проверил Legacy и Sparse
-    через DVS ASIO при 1 / 4 / 5 / 6 / 7 одновременно звучащих Cue:
-    замедления не наблюдалось, синхронизация сохранилась. В логах
-    зафиксировано до 24 активных Sparse Cue; в одном окне callback
-    average 841.45 µs, maximum 2573 µs, over-budget 0. Legacy остаётся
-    default. Stage 4.3b5 добавляет явный выбор Legacy / Sparse в
-    Settings → Audio; app preference и project engine сохраняются
-    отдельно, project choice имеет приоритет при открытии. Sparse
-    доступен только для ASIO в текущей Windows-сборке. Скрытого
-    fallback на Legacy нет: ошибка блокирует новые старты и предлагает
-    оператору явно выбрать Legacy или повторить инициализацию. PATCH
-    подготовлен, Windows validation ожидается. Dante test scope:
-    Legacy максимум 4 Cue; нагрузка выше 4 проверяется только на Sparse. Stage 4.3b3 Atomic PlayBatch и UI Polish v53 прошли
-    Windows compile/tests после Rebased Fix1 (354 passed, 0 failed, 2
-    ignored). Для двух дефектов, найденных в Legacy / Sparse логах,
-    подготовлен отдельный Audio Fix2; UI Polish Fix1 добавляет ручное
-    изменение размера Inspector Notes. Windows verification этих
-    последних PATCH ещё ожидается. **Масштабирование Routing:** 16
+-   [x] **Sparse Runtime / Production ASIO Bridge** --- production
+    playback интегрирован в Stage 4.3b2 и прошёл пользовательскую DVS ASIO
+    регрессию. Пользователь подтвердил Legacy / Sparse playback в
+    проверенных сценариях. Текущая Windows-сборка Sparse поддерживает
+    только ASIO; Legacy остаётся default. Скрытого fallback на Legacy нет.
+-   [x] **Playback Engine Selector (Stage 4.3b5)** --- отдельные app
+    default и project engine preferences, ASIO capability gate и запрет
+    скрытого fallback реализованы. Пользовательский PowerShell log:
+    379 passed, 0 failed, 2 ignored; fmt / check / clippy / build PASS.
+    `logs(2).zip` подтверждает Sparse Runtime на DVS ASIO и TASCAM US-366
+    ASIO; DirectSound rejection был намеренным capability test.
+-   [~] Физическая Dante receiver regression остаётся отдельной
+    аппаратной проверкой; DVS software endpoint не заменяет её.
+
+-   [x] Stage 4.3b3 Atomic PlayBatch принят. Более поздняя текущая
+    Windows suite содержит regression tests для preflight и Sparse
+    generation replacement; отдельный аппаратный повтор этих сценариев
+    отмечать только при фактическом выполнении. **Масштабирование Routing:** 16
     output destinations --- обязательный тестовый сценарий, а не
     программный лимит. В Stage 4.2b3 синтетические тесты 16 / 32 / 64 /
     128 destinations прошли; это не подтверждение аппаратной поддержки.
     Искусственный предел в 16 выходов не планируется; фактическое число
     определяется endpoint/backend.
-
--   \[\~\] **Playback Engine Selector (Stage 4.3b5)** --- код выбора
-    Legacy / Sparse, separate application-default and project-engine persistence, ASIO capability gate,
-    запрет скрытого fallback и error prompt подготовлены. Ожидаются
-    Windows compile/tests и ручная регрессия переключения движка.
 
 -   [ ] **До 256 одновременно звучащих Audio Cue на одном endpoint** ---
     целевой показатель будущего движка. Это не реализованный лимит
@@ -138,8 +127,8 @@ Preview-сборке:
 
 -   [ ] **Undo / Redo** --- отмена и повтор изменений проекта.
 
--   [ ] **Waveform Seek во время воспроизведения** --- переход к
-    выбранной позиции без остановки Cue.
+-   [ ] **Live Cue Editing** --- runtime изменение Fade / Loop / Start / End;
+    Waveform Seek во время Playing должен продолжать воспроизведение.
 
 -   [ ] **Automatic Silence Trim** --- автоматическое пропускание тишины
     в начале и конце аудиофайла с возможностью включения и отключения.
@@ -168,7 +157,7 @@ Preview-сборке:
     проектировании.
 
 -   [ ] **Native DSP Effects & Routing** --- собственные Reverb, Delay,
-    Compressor, Gate и Limiter; Cue Insert / Send / FX Return и Master
+    Compressor, Parametric Equalizer, Gate и Limiter; Cue Insert / Send / FX Return и Master
     Insert / Send / Return. Reverb/Delay tails должны продолжать звучать
     после естественного окончания исходной Cue. Gated Reverb не входит в
     согласованный scope; обязательная зависимость от VST не планируется.
@@ -298,27 +287,15 @@ Preview build:
     reinitialize the ASIO host. Windows tests and manual verification of
     this new patch are pending.
 
--   \[\~\] **Sparse Runtime / Production ASIO Bridge** --- production
-    playback integration was implemented in Stage 4.3b2. Windows
-    validation: 348 passed, 0 failed, 2 intentionally ignored;
-    `cargo check` and `cargo build` passed. The user manually tested
-    Legacy and Sparse through DVS ASIO with 1 / 4 / 5 / 6 / 7
-    simultaneously sounding Cues: no slowdown was observed and
-    synchronization was preserved. Logs recorded up to 24 active Sparse
-    Cues; one callback window averaged 841.45 µs, peaked at 2573 µs and
-    had zero over-budget callbacks. Legacy remains the default. Stage
-    4.3b5 adds separate application-default and current-project
-    Legacy / Sparse selectors with independent persistence. Sparse currently requires ASIO on Windows;
-    hidden fallback is prohibited and engine errors block new playback
-    until the operator chooses an action. The selector PATCH awaits
-    Windows validation. Dante verification tests Legacy only up to four
-    Cues and Sparse above four Cues. Stage 4.3b3 Atomic
-    PlayBatch is prepared separately and awaits Windows verification.
-    **Routing scalability:** 16 output destinations are a mandatory test
-    scenario, not a software limit. Stage 4.2b3 synthetic tests for 16 /
-    32 / 64 / 128 destinations passed; this does not establish hardware
-    support. No artificial 16-output cap is intended; the actual count
-    follows the endpoint/backend capabilities.
+-   [x] **Sparse Runtime / Production ASIO Bridge** --- production
+    playback and Legacy / Sparse selection are implemented. The current
+    Windows build supports Sparse only on ASIO; hidden fallback is
+    prohibited. The user's latest Windows validation passed 379 tests
+    (0 failed, 2 ignored), fmt / check / clippy / build. Logs confirm
+    Sparse Runtime on DVS ASIO and TASCAM US-366 ASIO; the DirectSound
+    rejection was an intentional capability test.
+-   [~] Physical Dante receiver regression remains a separate hardware
+    check; DVS software endpoint testing does not replace it.
 
 -   [ ] **Up to 256 simultaneously active Audio Cues on one endpoint**
     --- a target for the future engine. This is not an implemented limit
@@ -341,8 +318,8 @@ Preview build:
 
 -   [ ] **Undo / Redo** --- undo and restore project edits.
 
--   [ ] **Waveform Seek during playback** --- jump to a selected
-    position without stopping the Cue.
+-   [ ] **Live Cue Editing** --- runtime Fade / Loop / Start / End changes;
+    Waveform Seek while Playing must continue playback from the selected position.
 
 -   [ ] **Automatic Silence Trim** --- automatically skip silence at the
     beginning and end of an audio file, with an enable/disable setting.
@@ -370,7 +347,7 @@ Preview build:
     The exact settings will be defined during design.
 
 -   [ ] **Native DSP Effects & Routing** --- built-in Reverb, Delay,
-    Compressor, Gate, and Limiter; Cue Insert / Send / FX Return and
+    Compressor, Parametric Equalizer, Gate, and Limiter; Cue Insert / Send / FX Return and
     Master Insert / Send / Return. Reverb/Delay tails should continue
     after the source Cue reaches natural EOF. Gated Reverb is outside
     the agreed scope; a VST dependency is not planned for the initial

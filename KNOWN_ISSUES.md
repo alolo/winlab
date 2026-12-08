@@ -9,8 +9,9 @@
 
 ### 1. Dante Virtual Soundcard: callback overload --- results after Sparse integration
 
-**Status: the previous issue was not reproduced in the latest DVS ASIO
-test; final physical Dante regression is scheduled for Stage 4.3b5.**
+**Status: Sparse ASIO performance has passed the recorded DVS software
+endpoint scenarios; physical Dante receiver validation remains separate
+and is not claimed complete.**
 
 Legacy Rodio previously showed playback slowdown and callback overload
 with five or more simultaneous Cues. Historical DVS ASIO measurements
@@ -32,63 +33,75 @@ One Performance Monitor file in the archive was empty, so full CPU /
 heartbeat statistics for the Sparse session could not be confirmed from
 it. The backend also exposes no reliable hardware underrun counter.
 
-**Next verification:** Stage 4.3b5 --- on the physical Dante system,
+**Remaining hardware verification:** on the physical Dante system,
 verify Legacy with 1 / 4 Cues only (4 is the known boundary), and Sparse
 with 1 / 4 / 5 / 6 / 7 Cues. Do not repeat Legacy tests above four Cues:
 the slowdown is already known and Sparse is intended to remove that
 limitation. Compare listening results and callback average / maximum /
-over-budget; extend Sparse load only if the initial run remains stable.
+over-budget. DVS software endpoint logs do not substitute for a physical
+Dante receiver test.
 
 The user separately confirmed Speed/Pitch and Volume Automation on Anna
 ASTI and Sofia Rotaru. A real six-channel source file is deferred
 because routing to the intended physical outputs has already been
 verified. This is not a current Sparse blocker.
 
-### 2. Выбор Playback Engine: Stage 4.3b5 — ожидает Windows-проверки
+### 2. Playback Engine Selector: Stage 4.3b5 — Windows validation completed
 
-Первый Windows compile выявил две ошибки: `playback_engine` не был
-передан в `ensure_device_output()` (E0425), а тестовый initializer
-`WorkerEngineMetadata` не задавал новое поле (E0063). Compile Fix1
-исправил эти места, но следующая компиляция обнаружила ещё три E0425
-в `handle_play_batch()` и `handle_command()`: параметр не был проведён
-через эти промежуточные обработчики. Подготовлен Compile Fix2:
-`playback_engine` добавлен в обе сигнатуры и передаётся из
-`audio_worker_loop()` и из PlayBatch во вложенный вызов `handle_command()`.
-Изменён только `src/audio/engine.rs`; runtime-логика не меняется.
+Stage 4.3b5 implementation and Compile Fix1 / Fix2 are present in the
+current source snapshot. Earlier E0425 / E0063 compile errors were fixed
+by threading `playback_engine` through `ensure_device_output()`,
+`handle_play_batch()` and `handle_command()`, and by updating the test
+`WorkerEngineMetadata` fixture.
 
-`TaSQ_Stage4_3b5_Compile_Fix2_CallChain.patch`; SHA-256:
-`3041ab0f67832185a276f2e48b4868fdb48e56854b1bd4ff72a81b8a3767bf66`.
-Применимость проверена на `tasq4.3b5fix1.zip` (Git HEAD `16d0a40`)
-командой `git apply --ignore-space-change --check`. Windows
-форматирование, компиляция и тесты после Compile Fix2 ожидаются.
+User-run Windows validation after `TaSQ_Compile_Warnings_Cleanup.patch`:
 
--   `AppSettings.playback_engine` — отдельный глобальный default для
-    новых проектов и старых проектов без собственного engine.
--   `ProjectSettings.playback_engine` — выбор конкретного проекта.
-    При открытии проекта его настройка имеет приоритет, не изменяя
-    глобальный default.
--   В Settings → Audio предусмотрены два независимых селектора:
-    **Application default** и **Current project**.
--   Sparse Runtime в текущей Windows-сборке требует ASIO. Для будущей
-    macOS-сборки нужно отдельно реализовать поддержку нативного backend,
-    например CoreAudio.
--   При инициализации Sparse, подготовке Cue или Seek запрещён скрытый
-    переход на Legacy. При ошибке новые запуски блокируются, оператор
-    получает окно с действиями Retry, Audio Settings и
-    Switch this project to Legacy.
--   Переключение движка разрешено только после остановки всех Cue.
-    Global Output, Default Stereo Pair и маршрутизация проекта не должны
-    изменяться.
+- `git apply --ignore-space-change --check` and apply — PASS.
+- `cargo fmt --all` and `cargo fmt --all -- --check` — PASS.
+- `cargo test` — 379 passed, 0 failed, 2 ignored.
+- `cargo check --locked --all-targets` — PASS.
+- `cargo clippy --locked --all-targets` — PASS; no warnings printed in the supplied log.
+- `cargo build` — PASS.
+- User confirmed the current build works in manual smoke testing.
+- The old test project created in TaSQ 0.9.0 was opened by the current revision; compatibility of that specific project was confirmed by the user.
 
-**Обязательная проверка:** `cargo fmt`, focused tests для выбора движка
-и миграции проекта, полный `cargo test`, `cargo check --locked
---all-targets`, `cargo clippy --locked --all-targets`, `cargo build`.
-Затем проверить переключение в обе стороны, сохранение и повторное
-открытие проектов с разными движками, Sparse + ASIO, отказ Sparse на
-не-ASIO, явный переход текущего проекта на Legacy после ошибки и
-сохранение выбранного движка при recovery endpoint.
+The supplied `logs(2).zip` shows Sparse Runtime enabled on DVS ASIO
+(128 channels) and TASCAM US-366 ASIO (6 channels). Sparse + DirectSound
+was deliberately attempted; the refusal stating that Sparse requires
+ASIO is expected capability behavior, not a defect.
 
-### 3. Sparse Runtime: Stage 4.3b3 Fix2 pending Windows verification
+- `AppSettings.playback_engine` is the application default.
+- `ProjectSettings.playback_engine` stores the current project's choice.
+- Sparse Runtime on the current Windows build requires ASIO.
+- Hidden Sparse → Legacy fallback is prohibited.
+- Engine switching is permitted only after all Cue are stopped.
+- The physical Dante receiver test and exhaustive two-project persistence /
+  recovery scenarios should be recorded separately if performed; the DVS
+  software endpoint is not a physical Dante receiver.
+
+### 3. Live Cue Editing — Stage 19 (current functional work)
+
+The following gaps were confirmed by the user and by source review of
+`tasq4.3b5Complete.zip`:
+
+- Editing Fade In / Fade Out while a Cue is Playing can reset the audible
+  level instead of preserving the instantaneous gain.
+- Waveform currently draws Fade In / Fade Out as linear line segments even
+  when another `FadeCurve` is selected.
+- Waveform Seek during Playing creates a replacement source and leaves it
+  paused; the Cue does not automatically continue from the selected point.
+- Loop Enable, Loop Start / End / Count and Audio Cue Start / End do not
+  have dedicated runtime update commands for an already-playing Cue.
+- Volume, Volume Automation, Speed / Pitch and routing / gain already have
+  live update paths and must remain functional.
+
+**Planned order:** Fade runtime update + curve-accurate Waveform; Playing
+Seek; live Loop; live Start / End. The full Legacy / Sparse source audit is
+recorded in the master checklist. Do not combine these into one large
+patch. Runtime updates must not block or allocate in the audio render
+callback.
+
+### 4. Sparse Runtime: Stage 4.3b3 Fix2 pending Windows verification
 
 Stage 4.3b2 Production Runtime Bridge and Stage 4.3b3 Rebased Fix1
 passed user-run Windows validation. Stage 4.3b3 Fix1: 354 passed, 0
@@ -337,7 +350,7 @@ fallback scan; после успешной инициализации красн
 -   MIDI Time Code (MTC) Output Cue;
 -   Экспорт Text Score / Cue Sheet в PDF и DOCX;
 -   Редактирование пользовательских шаблонов Text Score;
--   Native DSP Effects (Reverb, Delay, Compressor, Gate, Limiter) и
+-   Native DSP Effects (Reverb, Delay, Compressor, Parametric Equalizer, Gate, Limiter) и
     Cue/Master Insert / Send / Return;
 -   Generic MIDI Map Mode для назначения MIDI-сообщений на фейдеры,
     потенциометры, кнопки, команды и параметры эффектов.
@@ -416,40 +429,59 @@ not part of the current defect. A real six-channel source file is
 deferred because the user has already verified routing to the intended
 physical outputs. This is not a current Sparse Runtime acceptance gate.
 
-### 2. Playback Engine Selector: Stage 4.3b5 Windows validation pending
+### 2. Playback Engine Selector: Stage 4.3b5 — Windows validation completed
 
-The first Windows compile attempt after the main selector patch exposed
-two compile-wiring errors: `PlaybackEngine` was not threaded through the
-`ensure_device_output()` signature/call sites, and a test
-`WorkerEngineMetadata` initializer omitted the new field. A corrective
-`TaSQ_Stage4_3b5_Compile_Fix1.patch` has been prepared and its apply-check
-passed against the post-selector source. Windows compilation and runtime
-validation after this correction are still pending.
+The Stage 4.3b5 implementation and Compile Fix1 / Fix2 are present in the
+current source snapshot. Earlier E0425 / E0063 compile errors were fixed
+by passing `playback_engine` through `ensure_device_output()`,
+`handle_play_batch()` and `handle_command()`, and by updating the test
+`WorkerEngineMetadata` fixture.
 
--   The application preference is the default for new projects and old
-    projects without a project-scoped engine value.
--   A project-scoped engine value overrides the application preference
-    when that project is opened without overwriting the application preference. An operator-initiated engine change updates both
-    the application preference and the current project.
--   Sparse Runtime currently requires ASIO on Windows. A future macOS
-    backend (for example CoreAudio) must explicitly add its native driver
-    path.
--   Engine initialization, Cue preparation and Seek must not silently
-    fall back from Sparse to Legacy. On failure, playback starts remain
-    blocked and the operator receives an explicit error dialog with
-    Retry, Audio Settings and Switch this project to Legacy actions.
--   Engine switching is allowed only after all Cue are stopped. Global
-    Output, Default Stereo Pair and project routing must remain unchanged.
+User-run Windows validation after `TaSQ_Compile_Warnings_Cleanup.patch`:
 
-**Required validation:** Windows `cargo fmt`, focused playback-engine /
-project-migration tests, full `cargo test`, `cargo check --locked
---all-targets`, `cargo clippy --locked --all-targets`, and `cargo build`.
-Then test switching both directions, save/reopen projects with different
-engine selections, Sparse + ASIO, Sparse + non-ASIO rejection, explicit
-Legacy switch after an error, and endpoint recovery preserving the
-selected engine.
+- `git apply --ignore-space-change --check` and apply — PASS.
+- `cargo fmt --all` and `cargo fmt --all -- --check` — PASS.
+- `cargo test` — 379 passed, 0 failed, 2 ignored.
+- `cargo check --locked --all-targets` — PASS.
+- `cargo clippy --locked --all-targets` — PASS; no warnings printed.
+- `cargo build` — PASS.
+- The user reported that the current build works in manual smoke testing.
+- A test project created in TaSQ 0.9.0 was opened in the current revision;
+  compatibility of that specific project was confirmed by the user.
 
-### 3. Sparse Runtime: Stage 4.3b3 Fix2 Pending Windows Verification
+The supplied `logs(2).zip` records Sparse Runtime on DVS ASIO
+(128 channels) and TASCAM US-366 ASIO (6 channels). Sparse + DirectSound
+was deliberately attempted; refusal stating that Sparse requires ASIO is
+expected capability behavior, not a defect.
+
+Sparse Runtime currently requires ASIO on Windows. Hidden Sparse → Legacy
+fallback is prohibited. Engine switching is allowed only after all Cue
+are stopped. Physical Dante receiver validation and exhaustive two-project
+persistence / recovery scenarios should be tracked separately if performed;
+a DVS software endpoint is not a physical Dante receiver.
+
+### 3. Live Cue Editing — Stage 19 (current functional work)
+
+The user reported and source review of `tasq4.3b5Complete.zip`
+confirmed these gaps:
+
+- Editing Fade In / Fade Out while a Cue is Playing can reset the audible
+  level instead of preserving the instantaneous gain.
+- Waveform currently draws Fade In / Fade Out as linear line segments even
+  when another `FadeCurve` is selected.
+- Waveform Seek during Playing creates a replacement source and leaves it
+  paused; playback does not automatically continue from the selected point.
+- Loop Enable, Loop Start / End / Count and Audio Cue Start / End have no
+  dedicated runtime update commands for an already-playing Cue.
+- Volume, Volume Automation, Speed / Pitch and routing / gain already have
+  live update paths and must remain functional.
+
+**Planned order:** Fade runtime update + curve-accurate Waveform; Playing
+Seek; live Loop; live Start / End. The full Legacy / Sparse source audit is
+recorded in the master checklist. Keep the changes in separate, testable
+patches and do not block or allocate in the audio render callback.
+
+### 4. Sparse Runtime: Stage 4.3b3 Fix2 Pending Windows Verification
 
 Stage 4.3b2 Production Runtime Bridge and Stage 4.3b3 Rebased Fix1
 passed user-run Windows validation. Stage 4.3b3 Fix1: 354 passed, 0
@@ -699,7 +731,7 @@ implemented:
 -   MIDI Time Code (MTC) Output Cue;
 -   Text Score / Cue Sheet export to PDF and DOCX;
 -   Editing custom Text Score templates;
--   Native DSP Effects (Reverb, Delay, Compressor, Gate, Limiter) and
+-   Native DSP Effects (Reverb, Delay, Compressor, Parametric Equalizer, Gate, Limiter) and
     Cue/Master Insert / Send / Return;
 -   Generic MIDI Map Mode for mapping MIDI messages to faders, knobs,
     buttons, commands, and effect parameters.
