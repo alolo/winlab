@@ -157,6 +157,33 @@ impl AudioBackend {
     }
 }
 
+/// Audio rendering engine selected for the active project.
+/// Sparse currently requires a native ASIO endpoint on Windows. Future
+/// platform-native backends (for example CoreAudio) must be added explicitly
+/// when their renderer is implemented; they are never implicit fallbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PlaybackEngine {
+    #[default]
+    Legacy,
+    Sparse,
+}
+
+impl PlaybackEngine {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Legacy => "Legacy (Rodio)",
+            Self::Sparse => "Sparse Runtime",
+        }
+    }
+
+    pub fn supports_backend(self, backend: AudioBackend) -> bool {
+        match self {
+            Self::Legacy => true,
+            Self::Sparse => cfg!(target_os = "windows") && backend == AudioBackend::Asio,
+        }
+    }
+}
+
 /// User-selected output stream parameters for WASAPI and DirectSound. `None`
 /// delegates to the backend/device default. ASIO always normalizes this struct
 /// to `None` because its clock and hardware block size belong to the driver.
@@ -423,6 +450,10 @@ pub struct AppSettings {
     /// identity and for migration from settings created before combined selectors.
     #[serde(default)]
     pub audio_backend: AudioBackend,
+    /// Default playback engine for new projects and projects created before
+    /// project-scoped engine selection was introduced.
+    #[serde(default)]
+    pub playback_engine: PlaybackEngine,
     /// Device name paired with audio_backend; retained for display and legacy migration.
     pub audio_output_device: Option<String>,
     /// Stable CPAL/registry endpoint identity for the global output device.
@@ -499,6 +530,7 @@ impl Default for AppSettings {
             hotkeys: HotkeyConfig::default(),
             appearance: AppearanceSettings::default(),
             audio_backend: AudioBackend::Wasapi,
+            playback_engine: PlaybackEngine::Legacy,
             audio_output_device: None,
             audio_output_device_id: None,
             audio_sample_rate: None,
@@ -844,5 +876,34 @@ mod appearance_settings_compatibility_tests {
 
         assert_eq!(appearance.preset, ThemePreset::Custom);
         assert_eq!(appearance.toolbar_button_color, [255, 255, 255]);
+    }
+}
+
+#[cfg(test)]
+mod playback_engine_tests {
+    use super::{AppSettings, AudioBackend, PlaybackEngine};
+
+    #[test]
+    fn application_playback_engine_defaults_to_legacy_for_existing_settings() {
+        let settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.playback_engine, PlaybackEngine::Legacy);
+    }
+
+    #[test]
+    fn sparse_runtime_is_restricted_to_asio_while_legacy_supports_all_current_backends() {
+        assert_eq!(
+            PlaybackEngine::Sparse.supports_backend(AudioBackend::Asio),
+            cfg!(target_os = "windows")
+        );
+        assert!(!PlaybackEngine::Sparse.supports_backend(AudioBackend::Wasapi));
+        assert!(!PlaybackEngine::Sparse.supports_backend(AudioBackend::DirectSound));
+
+        for backend in [
+            AudioBackend::Asio,
+            AudioBackend::Wasapi,
+            AudioBackend::DirectSound,
+        ] {
+            assert!(PlaybackEngine::Legacy.supports_backend(backend));
+        }
     }
 }

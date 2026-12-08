@@ -8,7 +8,7 @@ use crate::audio::worker::{
     AudioWorkerManagerEvent, WorkerEngineMetadata, WorkerStartupConfig, WORKER_PROTOCOL_VERSION,
 };
 use crate::audio::OutputChannelInfo;
-use crate::config::{AudioBackend, AudioPerformanceSettings};
+use crate::config::{AudioBackend, AudioPerformanceSettings, PlaybackEngine};
 use crate::cue::{ChannelRoute, CueState, FadeCurve, OutputChannelSetting, TimePitchSettings};
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -93,6 +93,7 @@ pub struct AudioPlayRequest {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum AudioCommand {
     Play {
         id: Uuid,
@@ -235,7 +236,7 @@ pub struct PositionUpdate {
 fn host_for_backend(backend: AudioBackend) -> Result<Host> {
     #[cfg(target_os = "windows")]
     {
-        return match backend {
+        match backend {
             // CPAL's Windows default host is WASAPI even when the ASIO feature
             // is compiled in. Use that default directly so enabling ASIO never
             // changes or hides the normal shared-mode WASAPI path.
@@ -246,7 +247,7 @@ fn host_for_backend(backend: AudioBackend) -> Result<Host> {
             AudioBackend::DirectSound => {
                 anyhow::bail!("DirectSound uses the SDL2 output path, not the CPAL host")
             }
-        };
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -428,7 +429,7 @@ fn preferred_output_config(
     let config = configs
         .into_iter()
         .filter(|config| config.channels() == max_channels)
-        .filter(|config| requested_sample_rate.map_or(true, |rate| config.contains_rate(rate)))
+        .filter(|config| requested_sample_rate.is_none_or(|rate| config.contains_rate(rate)))
         .max_by_key(|config| {
             let min_rate = config.min_sample_rate();
             let max_rate = config.max_sample_rate();
@@ -466,6 +467,8 @@ fn preferred_output_config(
 
 pub struct AudioEngine {
     pub backend: AudioBackend,
+    playback_engine: PlaybackEngine,
+    playback_blocked: AtomicBool,
     pub cmd_tx: Sender<AudioCommand>,
     pub pos_rx: Receiver<PositionUpdate>,
     pub output_devices: Vec<String>,
@@ -551,17 +554,35 @@ impl AudioEngine {
         selected_device: Option<&str>,
         performance: AudioPerformanceSettings,
     ) -> Result<Self> {
+        Self::new_with_backend_and_endpoint_and_performance_and_playback_engine(
+            backend,
+            selected_device_id,
+            selected_device,
+            performance,
+            PlaybackEngine::Legacy,
+        )
+    }
+
+    pub fn new_with_backend_and_endpoint_and_performance_and_playback_engine(
+        backend: AudioBackend,
+        selected_device_id: Option<&str>,
+        selected_device: Option<&str>,
+        performance: AudioPerformanceSettings,
+        playback_engine: PlaybackEngine,
+    ) -> Result<Self> {
         let performance = AudioPerformanceSettings::for_backend(backend, performance);
         let device_registry = DeviceRegistry::from_scan(Self::scan_output_endpoints());
-        Self::new_with_backend_and_endpoint_using_registry_and_performance(
+        Self::new_with_backend_and_endpoint_using_registry_and_performance_and_playback_engine(
             backend,
             selected_device_id,
             selected_device,
             device_registry,
             performance,
+            playback_engine,
         )
     }
 
+    #[allow(dead_code)] // Retained as a compatibility constructor for internal callers.
     pub fn new_with_backend_and_endpoint_using_registry_and_performance(
         backend: AudioBackend,
         selected_device_id: Option<&str>,
@@ -569,10 +590,36 @@ impl AudioEngine {
         device_registry: DeviceRegistry,
         performance: AudioPerformanceSettings,
     ) -> Result<Self> {
+        Self::new_with_backend_and_endpoint_using_registry_and_performance_and_playback_engine(
+            backend,
+            selected_device_id,
+            selected_device,
+            device_registry,
+            performance,
+            PlaybackEngine::Legacy,
+        )
+    }
+
+    pub fn new_with_backend_and_endpoint_using_registry_and_performance_and_playback_engine(
+        backend: AudioBackend,
+        selected_device_id: Option<&str>,
+        selected_device: Option<&str>,
+        device_registry: DeviceRegistry,
+        performance: AudioPerformanceSettings,
+        playback_engine: PlaybackEngine,
+    ) -> Result<Self> {
+        if !playback_engine.supports_backend(backend) {
+            anyhow::bail!(
+                "Sparse Runtime: {} is not supported by the {} output backend; Sparse Runtime currently requires ASIO",
+                playback_engine.label(),
+                backend.short_label()
+            );
+        }
         let performance = AudioPerformanceSettings::for_backend(backend, performance);
         let config = WorkerStartupConfig {
             protocol_version: WORKER_PROTOCOL_VERSION,
             backend,
+            playback_engine,
             selected_device_id: selected_device_id.map(str::to_owned),
             selected_device: selected_device.map(str::to_owned),
             performance,
@@ -630,6 +677,8 @@ impl AudioEngine {
 
         Ok(Self {
             backend: metadata.backend,
+            playback_engine: metadata.playback_engine,
+            playback_blocked: AtomicBool::new(false),
             cmd_tx: manager_command_tx,
             pos_rx: manager_position_rx,
             output_devices: metadata.output_devices,
@@ -667,9 +716,17 @@ impl AudioEngine {
         selected_device: Option<&str>,
         mut device_registry: DeviceRegistry,
         performance: AudioPerformanceSettings,
+        playback_engine: PlaybackEngine,
         include_full_device_metadata: bool,
     ) -> Result<Self> {
         let performance = AudioPerformanceSettings::for_backend(backend, performance);
+        if !playback_engine.supports_backend(backend) {
+            anyhow::bail!(
+                "{} is not supported by the {} output backend; Sparse Runtime currently requires ASIO",
+                playback_engine.label(),
+                backend.short_label()
+            );
+        }
         if backend == AudioBackend::DirectSound {
             #[cfg(target_os = "windows")]
             {
@@ -848,7 +905,7 @@ impl AudioEngine {
                 out_dev.default_output_config().ok().filter(|config| {
                     performance
                         .sample_rate
-                        .map_or(true, |rate| config.sample_rate() == rate)
+                        .is_none_or(|rate| config.sample_rate() == rate)
                 })
             })
             .ok_or_else(|| {
@@ -962,6 +1019,7 @@ impl AudioEngine {
         let audio_thread = std::thread::spawn(move || {
             audio_worker(
                 backend,
+                playback_engine,
                 worker_default_device_id,
                 worker_default_device,
                 cmd_rx,
@@ -1016,6 +1074,8 @@ impl AudioEngine {
 
         Ok(Self {
             backend,
+            playback_engine,
+            playback_blocked: AtomicBool::new(false),
             cmd_tx,
             pos_rx,
             output_devices,
@@ -1098,6 +1158,8 @@ impl AudioEngine {
 
         Ok(Self {
             backend: AudioBackend::DirectSound,
+            playback_engine: PlaybackEngine::Legacy,
+            playback_blocked: AtomicBool::new(false),
             cmd_tx,
             pos_rx,
             output_devices: ready.output_devices,
@@ -2327,9 +2389,30 @@ impl AudioEngine {
     }
 
     pub fn send(&self, cmd: AudioCommand) {
+        if self.playback_blocked.load(Ordering::Acquire)
+            && matches!(
+                &cmd,
+                AudioCommand::Play { .. }
+                    | AudioCommand::PlayBatch { .. }
+                    | AudioCommand::Resume(_)
+                    | AudioCommand::ResumeAll
+                    | AudioCommand::Seek { .. }
+                    | AudioCommand::TestOutput { .. }
+            )
+        {
+            return;
+        }
         if let Err(e) = self.cmd_tx.send(cmd) {
             error!("Failed to send audio command: {}", e);
         }
+    }
+
+    pub fn playback_engine(&self) -> PlaybackEngine {
+        self.playback_engine
+    }
+
+    pub fn set_playback_blocked(&self, blocked: bool) {
+        self.playback_blocked.store(blocked, Ordering::Release);
     }
 
     pub fn drain_position_updates(&self) -> Vec<PositionUpdate> {
@@ -2423,6 +2506,7 @@ impl AudioEngine {
     pub(crate) fn worker_metadata(&self) -> crate::audio::worker::WorkerEngineMetadata {
         crate::audio::worker::WorkerEngineMetadata {
             backend: self.backend,
+            playback_engine: self.playback_engine,
             output_devices: self.output_devices.clone(),
             registry_endpoints: self.device_registry.snapshot_endpoints(),
             input_devices: self.input_devices.clone(),
@@ -3246,6 +3330,7 @@ impl<S> LoopingSource<S>
 where
     S: Source<Item = f32>,
 {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         source: S,
         offset_secs: f64,
@@ -4391,6 +4476,7 @@ impl PcmPrefetchSource {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new<S>(
         mut source: S,
         producer_position_state: Arc<AtomicU64>,
@@ -4451,11 +4537,7 @@ impl PcmPrefetchSource {
         let producer = thread::Builder::new()
             .name("tasq-pcm-prefetch".to_string())
             .spawn(move || {
-                loop {
-                    let mut chunk = match free_rx.recv() {
-                        Ok(chunk) => chunk,
-                        Err(_) => break,
-                    };
+                while let Ok(mut chunk) = free_rx.recv() {
                     chunk.samples.clear();
                     chunk.frame_end_positions.clear();
                     chunk.frame_loop_remaining.clear();
@@ -4487,7 +4569,7 @@ impl PcmPrefetchSource {
                         if frame_samples < channel_count {
                             chunk
                                 .samples
-                                .extend(std::iter::repeat(0.0).take(channel_count - frame_samples));
+                                .extend(std::iter::repeat_n(0.0, channel_count - frame_samples));
                             frame_eof = true;
                         }
 
@@ -5789,6 +5871,7 @@ fn prepare_cue_source_pipeline(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_sink_at(
     mixer: &rodio::mixer::Mixer,
     file_path: &PathBuf,
@@ -6444,7 +6527,8 @@ struct DeviceOutput {
     sample_rate: u32,
     performance: AudioPerformanceSettings,
     settings: SharedOutputSettings,
-    /// Present only when the opt-in Sparse Runtime path is enabled for ASIO.
+    playback_engine: PlaybackEngine,
+    /// Present only when Sparse Runtime is explicitly selected for an ASIO endpoint.
     /// The native stream field is declared first so it is dropped before the
     /// control handle and its Reaper worker during endpoint teardown.
     sparse_runtime: Option<sparse_runtime_bridge::SparseRuntimeEndpointControl>,
@@ -6542,7 +6626,7 @@ fn output_config_candidates(
     preferred: cpal::SupportedStreamConfig,
     requested_sample_rate: Option<u32>,
 ) -> Vec<cpal::SupportedStreamConfig> {
-    let mut candidates = vec![preferred.clone()];
+    let mut candidates = vec![preferred];
 
     if backend == AudioBackend::Asio {
         // ASIO's default configuration reflects the driver's active clock and
@@ -6651,18 +6735,10 @@ fn output_config_candidates(
     candidates
 }
 
-fn sparse_runtime_requested(backend: AudioBackend) -> bool {
-    if backend != AudioBackend::Asio {
-        return false;
-    }
-    matches!(
-        std::env::var("TASQ_SPARSE_RUNTIME").as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE") | Ok("on") | Ok("ON")
-    )
-}
-
+#[allow(clippy::too_many_arguments)]
 fn build_device_output(
     backend: AudioBackend,
+    playback_engine: PlaybackEngine,
     device: &Device,
     preferred_config: cpal::SupportedStreamConfig,
     device_name: &str,
@@ -6671,7 +6747,7 @@ fn build_device_output(
     performance: AudioPerformanceSettings,
 ) -> std::result::Result<DeviceOutput, String> {
     let performance = AudioPerformanceSettings::for_backend(backend, performance);
-    let preferred_config_for_order = preferred_config.clone();
+    let preferred_config_for_order = preferred_config;
     let candidate_sample_rate = if backend == AudioBackend::Asio {
         Some(preferred_config.sample_rate())
     } else {
@@ -6725,7 +6801,14 @@ fn build_device_output(
         let stream_health = Arc::new(AudioStreamHealth::default());
         let sample_frame_clock = Arc::new(AtomicU64::new(0));
         let mut sparse_runtime = None;
-        if sparse_runtime_requested(backend) {
+        if playback_engine == PlaybackEngine::Sparse {
+            if backend != AudioBackend::Asio {
+                return Err(format!(
+                    "Sparse Runtime requires ASIO; '{}' uses {}",
+                    device_name,
+                    backend.short_label()
+                ));
+            }
             match sparse_runtime_bridge::SparseRuntimeEndpointControl::new(
                 channels,
                 sample_rate,
@@ -6737,15 +6820,16 @@ fn build_device_output(
                     mixer.add(sparse_source);
                     sparse_runtime = Some(sparse_control);
                     info!(
-                        "SPARSE_RUNTIME_ENABLED: endpoint='{}', channels={}, sample_rate={} Hz; opt-in ASIO renderer attached to the shared endpoint mixer",
+                        "SPARSE_RUNTIME_ENABLED: endpoint='{}', channels={}, sample_rate={} Hz; explicitly selected ASIO renderer attached",
                         device_name, channels, sample_rate
                     );
                 }
                 Err(error) => {
-                    warn!(
-                        "Could not initialize Sparse Runtime for '{}'; keeping Legacy Rodio playback: {}",
+                    failures.push(format!(
+                        "Sparse Runtime initialization failed for '{}': {}",
                         device_name, error
-                    );
+                    ));
+                    continue;
                 }
             }
         }
@@ -6819,6 +6903,7 @@ fn build_device_output(
             sample_rate,
             performance,
             settings,
+            playback_engine,
             sparse_runtime,
             stream_health: Some(stream_health),
             transport_paused: Some(transport_paused),
@@ -7114,6 +7199,7 @@ fn build_directsound_device_output_with_spec(
             sample_rate: actual_sample_rate,
             performance,
             settings,
+            playback_engine: PlaybackEngine::Legacy,
             sparse_runtime: None,
             stream_health: None,
             transport_paused: None,
@@ -7140,6 +7226,7 @@ fn build_directsound_device_output_with_spec(
 
 fn open_device_output(
     backend: AudioBackend,
+    playback_engine: PlaybackEngine,
     device_name: &str,
     context: &AudioOutputContext,
     settings_by_device: &OutputSettingsByDevice,
@@ -7158,11 +7245,12 @@ fn open_device_output(
                     device.default_output_config().ok().filter(|config| {
                         performance
                             .sample_rate
-                            .map_or(true, |rate| config.sample_rate() == rate)
+                            .is_none_or(|rate| config.sample_rate() == rate)
                     })
                 })?;
             build_device_output(
                 backend,
+                playback_engine,
                 &device,
                 config,
                 device_name,
@@ -7220,8 +7308,10 @@ fn pump_directsound_queues(streams: &mut HashMap<String, DeviceOutput>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ensure_device_output(
     backend: AudioBackend,
+    playback_engine: PlaybackEngine,
     streams: &mut HashMap<String, DeviceOutput>,
     device_name: &str,
     context: &AudioOutputContext,
@@ -7244,6 +7334,7 @@ fn ensure_device_output(
     if !streams.contains_key(device_name) {
         let output = open_device_output(
             backend,
+            playback_engine,
             device_name,
             context,
             settings_by_device,
@@ -7262,8 +7353,10 @@ fn ensure_device_output(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn audio_worker(
     backend: AudioBackend,
+    playback_engine: PlaybackEngine,
     initial_device_id: String,
     initial_device_name: String,
     cmd_rx: Receiver<AudioCommand>,
@@ -7351,7 +7444,7 @@ fn audio_worker(
                 .filter(|config| {
                     performance
                         .sample_rate
-                        .map_or(true, |rate| config.sample_rate() == rate)
+                        .is_none_or(|rate| config.sample_rate() == rate)
                 })
         });
     let Some(initial_config) = initial_config else {
@@ -7367,6 +7460,7 @@ fn audio_worker(
 
     let initial_output = match build_device_output(
         backend,
+        playback_engine,
         &initial_device,
         initial_config,
         &initial_device_name,
@@ -7392,6 +7486,7 @@ fn audio_worker(
     let _ = ready_tx.send(Ok((initial_output.channels, initial_output.sample_rate)));
     audio_worker_loop(
         backend,
+        playback_engine,
         AudioOutputContext::Cpal(host),
         initial_output,
         initial_device_name,
@@ -7404,6 +7499,7 @@ fn audio_worker(
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 fn audio_worker_directsound(
     selected_device: Option<String>,
     selected_endpoint: Option<AudioEndpoint>,
@@ -7550,6 +7646,7 @@ fn audio_worker_directsound(
             info!("DirectSound audio worker initialized successfully");
             audio_worker_loop(
                 AudioBackend::DirectSound,
+                PlaybackEngine::Legacy,
                 context,
                 initial_output,
                 current_device,
@@ -7822,8 +7919,10 @@ fn poll_output_stream_diagnostics(streams: &mut HashMap<String, DeviceOutput>, n
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn audio_worker_loop(
     backend: AudioBackend,
+    playback_engine: PlaybackEngine,
     context: AudioOutputContext,
     initial_output: DeviceOutput,
     initial_device_name: String,
@@ -7883,6 +7982,7 @@ fn audio_worker_loop(
 
                     if let Some((_, channels, sample_rate, settings)) = ensure_device_output(
                         backend,
+                        playback_engine,
                         &mut streams,
                         &default_device_name,
                         &context,
@@ -7906,6 +8006,7 @@ fn audio_worker_loop(
                         streams.clear();
                         let restored = ensure_device_output(
                             backend,
+                            playback_engine,
                             &mut streams,
                             &default_device_name,
                             &context,
@@ -7997,6 +8098,7 @@ fn audio_worker_loop(
                     default_device_name = dev_name.clone();
                     if let Some((_, channels, sample_rate, settings)) = ensure_device_output(
                         backend,
+                        playback_engine,
                         &mut streams,
                         &dev_name,
                         &context,
@@ -8030,6 +8132,7 @@ fn audio_worker_loop(
                         {
                             ensure_device_output(
                                 backend,
+                                playback_engine,
                                 &mut streams,
                                 &previous_default_device,
                                 &context,
@@ -8090,6 +8193,7 @@ fn audio_worker_loop(
                     transaction_id,
                     cues,
                     backend,
+                    playback_engine,
                     &mut players,
                     &mut streams,
                     &context,
@@ -8104,6 +8208,7 @@ fn audio_worker_loop(
                 other => handle_command(
                     other,
                     backend,
+                    playback_engine,
                     &mut players,
                     &mut streams,
                     &context,
@@ -8547,8 +8652,7 @@ fn audio_worker_loop(
                         .any(|other| other.request_id == pending.request_id)
             });
             if still_waiting_on_device
-                || !registered_stop_ack_keys
-                    .insert((pending.request_id.clone(), device_name.clone()))
+                || !registered_stop_ack_keys.insert((pending.request_id, device_name.clone()))
             {
                 continue;
             }
@@ -8564,9 +8668,9 @@ fn audio_worker_loop(
             register_stop_callback_ack(
                 &mut streams,
                 std::iter::once(device_name),
-                pending.request_id.clone(),
-                pending.cue_id.clone(),
-                pending.requested_at.clone(),
+                pending.request_id,
+                pending.cue_id,
+                pending.requested_at,
             );
         }
 
@@ -8577,10 +8681,12 @@ fn audio_worker_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_play_batch(
     transaction_id: Uuid,
     cues: Vec<AudioPlayRequest>,
     backend: AudioBackend,
+    playback_engine: PlaybackEngine,
     players: &mut Vec<ActivePlayer>,
     streams: &mut HashMap<String, DeviceOutput>,
     context: &AudioOutputContext,
@@ -8611,6 +8717,7 @@ fn handle_play_batch(
     // multi-Cue batch to immediate, unsynchronized starts.
     if ensure_device_output(
         backend,
+        playback_engine,
         streams,
         default_device_name,
         context,
@@ -8685,6 +8792,7 @@ fn handle_play_batch(
                 loop_count: cue.loop_count,
             },
             backend,
+            playback_engine,
             &mut staged_players,
             streams,
             context,
@@ -8917,9 +9025,11 @@ fn retire_replaced_players_for_batch(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_command(
     cmd: AudioCommand,
     backend: AudioBackend,
+    playback_engine: PlaybackEngine,
     players: &mut Vec<ActivePlayer>,
     streams: &mut HashMap<String, DeviceOutput>,
     context: &AudioOutputContext,
@@ -9025,6 +9135,7 @@ fn handle_command(
             let device_name = output_device.unwrap_or_else(|| default_device_name.to_string());
             let Some((mixer, output_channels, sample_rate, output_settings)) = ensure_device_output(
                 backend,
+                playback_engine,
                 streams,
                 &device_name,
                 context,
@@ -9111,6 +9222,9 @@ fn handle_command(
                 id: sparse_runtime_contract::CueId(Uuid::new_v4().as_u128()),
                 generation,
             };
+            let sparse_runtime_selected = streams
+                .get(&device_name)
+                .is_some_and(|output| output.playback_engine == PlaybackEngine::Sparse);
             let sparse_runtime_available = streams
                 .get(&device_name)
                 .is_some_and(|output| output.sparse_runtime.is_some());
@@ -9118,8 +9232,8 @@ fn handle_command(
                 .get_mut(&device_name)
                 .and_then(|output| output.sparse_runtime.as_mut())
             {
-                // Sparse is currently an explicit ASIO opt-in. Its prefetch
-                // path does not pump DirectSound queues.
+                // Sparse is explicitly selected and currently restricted to ASIO.
+                // Its prefetch path does not pump DirectSound queues.
                 let mut no_prefetch_pump = || {};
                 open_sparse_sink_at(
                     runtime,
@@ -9163,14 +9277,38 @@ fn handle_command(
                 None
             };
 
-            if sparse_runtime_available && sparse_sink_result.is_none() {
-                warn!(
-                    "SPARSE_RUNTIME_CUE_FALLBACK: cue={}, generation={}, endpoint='{}'; preparation or bounded Add enqueue failed, retrying through Legacy Rodio",
-                    id, generation, device_name
-                );
-            }
-            let sink_result = if let Some(sparse_result) = sparse_sink_result {
-                Some(sparse_result)
+            let sink_result = if sparse_runtime_selected {
+                if !sparse_runtime_available {
+                    let message = format!(
+                        "Sparse Runtime: selected engine has no initialized runtime for endpoint '{}'",
+                        device_name
+                    );
+                    error!("{}", message);
+                    let _ = pos_tx.try_send(PositionUpdate {
+                        id,
+                        generation,
+                        position_secs: start_secs,
+                        state: CueState::Error(message),
+                    });
+                    return;
+                }
+                match sparse_sink_result {
+                    Some(sparse_result) => Some(sparse_result),
+                    None => {
+                        let message = format!(
+                            "Sparse Runtime: could not prepare Cue {} on '{}' or enqueue its render payload",
+                            id, device_name
+                        );
+                        error!("{}", message);
+                        let _ = pos_tx.try_send(PositionUpdate {
+                            id,
+                            generation,
+                            position_secs: start_secs,
+                            state: CueState::Error(message),
+                        });
+                        return;
+                    }
+                }
             } else {
                 let mut pump_during_prefetch = || {
                     #[cfg(target_os = "windows")]
@@ -9346,9 +9484,9 @@ fn handle_command(
                     }
                 }
                 player.pending_stop_completions.push(PendingStopCompletion {
-                    request_id: request_id.clone(),
+                    request_id,
                     cue_id: Some(id),
-                    requested_at: requested_at.clone(),
+                    requested_at,
                 });
             }
             info!(
@@ -9381,9 +9519,9 @@ fn handle_command(
                     }
                 }
                 player.pending_stop_completions.push(PendingStopCompletion {
-                    request_id: request_id.clone(),
+                    request_id,
                     cue_id: None,
-                    requested_at: requested_at.clone(),
+                    requested_at,
                 });
             }
             info!(
@@ -9438,6 +9576,7 @@ fn handle_command(
                     f64::MAX
                 };
                 let position = position_secs.clamp(min_position, max_position);
+                let was_sparse_sink = player.sink.sparse_key().is_some();
                 // Retire the previous Sparse source before adding the new
                 // seek-position source. Runtime Cue IDs are unique per source
                 // instance, so the old slot may safely await its Reaper ACK.
@@ -9523,8 +9662,8 @@ fn handle_command(
                 } else {
                     None
                 };
-                let new_sink_result = if let Some(sparse_result) = sparse_result {
-                    Some(sparse_result)
+                let new_sink_result = if was_sparse_sink {
+                    sparse_result
                 } else {
                     let mut pump_during_prefetch = || {
                         #[cfg(target_os = "windows")]
@@ -9582,6 +9721,19 @@ fn handle_command(
                     player.pending_stop_completions.clear();
                     player.paused_at = Some(position);
                     player.dynamic_fade = None;
+                } else if was_sparse_sink {
+                    let message = format!(
+                        "Sparse Runtime: could not prepare Cue {} at {:.3}s during Seek",
+                        id, position
+                    );
+                    error!("{}", message);
+                    player.stopping = true;
+                    let _ = pos_tx.try_send(PositionUpdate {
+                        id,
+                        generation: player.generation,
+                        position_secs: position,
+                        state: CueState::Error(message),
+                    });
                 } else {
                     warn!("Could not seek audio cue {} to {:.3}s", id, position);
                 }
@@ -9800,6 +9952,7 @@ fn handle_command(
             // only on the requested native interleaved channel.
             let Some((mixer, output_channels, sample_rate, _)) = ensure_device_output(
                 backend,
+                playback_engine,
                 streams,
                 &device_name,
                 context,
@@ -10637,7 +10790,7 @@ mod channel_router_tests {
 
         // The queue must report the first real source's layout before Rodio
         // constructs its UniformSourceIterator.
-        assert_eq!(queue_source.channels().get(), channels as u16);
+        assert_eq!(queue_source.channels().get(), channels);
 
         mixer.add(FrameAlignedPlayerQueue {
             inner: queue_source,

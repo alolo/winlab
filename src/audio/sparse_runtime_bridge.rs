@@ -199,6 +199,7 @@ impl SparseRuntimeEndpointControl {
 
     /// Queue a fully prepared source without waiting. On saturation the
     /// original payload is returned to the control thread for safe fallback.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn try_add_payload(
         &mut self,
         key: CueKey,

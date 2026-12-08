@@ -32,17 +32,63 @@ One Performance Monitor file in the archive was empty, so full CPU /
 heartbeat statistics for the Sparse session could not be confirmed from
 it. The backend also exposes no reliable hardware underrun counter.
 
-**Next verification:** Stage 4.3b5 --- repeat physical Dante testing
-with Legacy and Sparse, including 4 / 5 / 6 / 7 Cues; verify listening
-results, callback average / maximum / over-budget and long-run
-stability.
+**Next verification:** Stage 4.3b5 --- on the physical Dante system,
+verify Legacy with 1 / 4 Cues only (4 is the known boundary), and Sparse
+with 1 / 4 / 5 / 6 / 7 Cues. Do not repeat Legacy tests above four Cues:
+the slowdown is already known and Sparse is intended to remove that
+limitation. Compare listening results and callback average / maximum /
+over-budget; extend Sparse load only if the initial run remains stable.
 
 The user separately confirmed Speed/Pitch and Volume Automation on Anna
 ASTI and Sofia Rotaru. A real six-channel source file is deferred
 because routing to the intended physical outputs has already been
 verified. This is not a current Sparse blocker.
 
-### 2. Sparse Runtime: Stage 4.3b3 Fix2 pending Windows verification
+### 2. Выбор Playback Engine: Stage 4.3b5 — ожидает Windows-проверки
+
+Первый Windows compile выявил две ошибки: `playback_engine` не был
+передан в `ensure_device_output()` (E0425), а тестовый initializer
+`WorkerEngineMetadata` не задавал новое поле (E0063). Compile Fix1
+исправил эти места, но следующая компиляция обнаружила ещё три E0425
+в `handle_play_batch()` и `handle_command()`: параметр не был проведён
+через эти промежуточные обработчики. Подготовлен Compile Fix2:
+`playback_engine` добавлен в обе сигнатуры и передаётся из
+`audio_worker_loop()` и из PlayBatch во вложенный вызов `handle_command()`.
+Изменён только `src/audio/engine.rs`; runtime-логика не меняется.
+
+`TaSQ_Stage4_3b5_Compile_Fix2_CallChain.patch`; SHA-256:
+`3041ab0f67832185a276f2e48b4868fdb48e56854b1bd4ff72a81b8a3767bf66`.
+Применимость проверена на `tasq4.3b5fix1.zip` (Git HEAD `16d0a40`)
+командой `git apply --ignore-space-change --check`. Windows
+форматирование, компиляция и тесты после Compile Fix2 ожидаются.
+
+-   `AppSettings.playback_engine` — отдельный глобальный default для
+    новых проектов и старых проектов без собственного engine.
+-   `ProjectSettings.playback_engine` — выбор конкретного проекта.
+    При открытии проекта его настройка имеет приоритет, не изменяя
+    глобальный default.
+-   В Settings → Audio предусмотрены два независимых селектора:
+    **Application default** и **Current project**.
+-   Sparse Runtime в текущей Windows-сборке требует ASIO. Для будущей
+    macOS-сборки нужно отдельно реализовать поддержку нативного backend,
+    например CoreAudio.
+-   При инициализации Sparse, подготовке Cue или Seek запрещён скрытый
+    переход на Legacy. При ошибке новые запуски блокируются, оператор
+    получает окно с действиями Retry, Audio Settings и
+    Switch this project to Legacy.
+-   Переключение движка разрешено только после остановки всех Cue.
+    Global Output, Default Stereo Pair и маршрутизация проекта не должны
+    изменяться.
+
+**Обязательная проверка:** `cargo fmt`, focused tests для выбора движка
+и миграции проекта, полный `cargo test`, `cargo check --locked
+--all-targets`, `cargo clippy --locked --all-targets`, `cargo build`.
+Затем проверить переключение в обе стороны, сохранение и повторное
+открытие проектов с разными движками, Sparse + ASIO, отказ Sparse на
+не-ASIO, явный переход текущего проекта на Legacy после ошибки и
+сохранение выбранного движка при recovery endpoint.
+
+### 3. Sparse Runtime: Stage 4.3b3 Fix2 pending Windows verification
 
 Stage 4.3b2 Production Runtime Bridge and Stage 4.3b3 Rebased Fix1
 passed user-run Windows validation. Stage 4.3b3 Fix1: 354 passed, 0
@@ -358,9 +404,11 @@ losses, recoveries, and recovery failures --- 0. The backend exposes no
 reliable hardware underrun counter. Zero endpoint-loss counters do not
 negate callback overload or the user's report of audible artifacts.
 
-**Recommendation:** do not treat playback of five or more simultaneous
-Cues as stable until callback overload is resolved. Repeat the physical
-Dante test with 4 / 5 / 6 / 7 Cues after optimization.
+**Recommendation / Stage 4.3b5 test scope:** Legacy is checked only up
+to four Cues (four is the known boundary); do not repeat Legacy tests
+above four because the slowdown is already established. Test Sparse at
+1 / 4 / 5 / 6 / 7 Cues on the physical Dante system and compare listening
+results plus callback average / maximum / over-budget metrics.
 
 The user separately tested Speed/Pitch and Volume Automation on Anna
 ASTI and Sofia Rotaru and confirmed that both work correctly; they are
@@ -368,7 +416,40 @@ not part of the current defect. A real six-channel source file is
 deferred because the user has already verified routing to the intended
 physical outputs. This is not a current Sparse Runtime acceptance gate.
 
-### 2. Sparse Runtime: Stage 4.3b3 Fix2 Pending Windows Verification
+### 2. Playback Engine Selector: Stage 4.3b5 Windows validation pending
+
+The first Windows compile attempt after the main selector patch exposed
+two compile-wiring errors: `PlaybackEngine` was not threaded through the
+`ensure_device_output()` signature/call sites, and a test
+`WorkerEngineMetadata` initializer omitted the new field. A corrective
+`TaSQ_Stage4_3b5_Compile_Fix1.patch` has been prepared and its apply-check
+passed against the post-selector source. Windows compilation and runtime
+validation after this correction are still pending.
+
+-   The application preference is the default for new projects and old
+    projects without a project-scoped engine value.
+-   A project-scoped engine value overrides the application preference
+    when that project is opened without overwriting the application preference. An operator-initiated engine change updates both
+    the application preference and the current project.
+-   Sparse Runtime currently requires ASIO on Windows. A future macOS
+    backend (for example CoreAudio) must explicitly add its native driver
+    path.
+-   Engine initialization, Cue preparation and Seek must not silently
+    fall back from Sparse to Legacy. On failure, playback starts remain
+    blocked and the operator receives an explicit error dialog with
+    Retry, Audio Settings and Switch this project to Legacy actions.
+-   Engine switching is allowed only after all Cue are stopped. Global
+    Output, Default Stereo Pair and project routing must remain unchanged.
+
+**Required validation:** Windows `cargo fmt`, focused playback-engine /
+project-migration tests, full `cargo test`, `cargo check --locked
+--all-targets`, `cargo clippy --locked --all-targets`, and `cargo build`.
+Then test switching both directions, save/reopen projects with different
+engine selections, Sparse + ASIO, Sparse + non-ASIO rejection, explicit
+Legacy switch after an error, and endpoint recovery preserving the
+selected engine.
+
+### 3. Sparse Runtime: Stage 4.3b3 Fix2 Pending Windows Verification
 
 Stage 4.3b2 Production Runtime Bridge and Stage 4.3b3 Rebased Fix1
 passed user-run Windows validation. Stage 4.3b3 Fix1: 354 passed, 0

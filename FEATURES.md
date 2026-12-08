@@ -93,10 +93,14 @@ Preview-сборке:
     замедления не наблюдалось, синхронизация сохранилась. В логах
     зафиксировано до 24 активных Sparse Cue; в одном окне callback
     average 841.45 µs, maximum 2573 µs, over-budget 0. Legacy остаётся
-    default, Sparse включается только для ASIO через
-    `TASQ_SPARSE_RUNTIME=1`. Финальная физическая Dante-регрессия
-    остаётся в Stage 4.3b5; это не гарантия для всех аппаратных
-    конфигураций. Stage 4.3b3 Atomic PlayBatch и UI Polish v53 прошли
+    default. Stage 4.3b5 добавляет явный выбор Legacy / Sparse в
+    Settings → Audio; app preference и project engine сохраняются
+    отдельно, project choice имеет приоритет при открытии. Sparse
+    доступен только для ASIO в текущей Windows-сборке. Скрытого
+    fallback на Legacy нет: ошибка блокирует новые старты и предлагает
+    оператору явно выбрать Legacy или повторить инициализацию. PATCH
+    подготовлен, Windows validation ожидается. Dante test scope:
+    Legacy максимум 4 Cue; нагрузка выше 4 проверяется только на Sparse. Stage 4.3b3 Atomic PlayBatch и UI Polish v53 прошли
     Windows compile/tests после Rebased Fix1 (354 passed, 0 failed, 2
     ignored). Для двух дефектов, найденных в Legacy / Sparse логах,
     подготовлен отдельный Audio Fix2; UI Polish Fix1 добавляет ручное
@@ -107,6 +111,11 @@ Preview-сборке:
     128 destinations прошли; это не подтверждение аппаратной поддержки.
     Искусственный предел в 16 выходов не планируется; фактическое число
     определяется endpoint/backend.
+
+-   \[\~\] **Playback Engine Selector (Stage 4.3b5)** --- код выбора
+    Legacy / Sparse, separate application-default and project-engine persistence, ASIO capability gate,
+    запрет скрытого fallback и error prompt подготовлены. Ожидаются
+    Windows compile/tests и ручная регрессия переключения движка.
 
 -   [ ] **До 256 одновременно звучащих Audio Cue на одном endpoint** ---
     целевой показатель будущего движка. Это не реализованный лимит
@@ -297,10 +306,13 @@ Preview build:
     simultaneously sounding Cues: no slowdown was observed and
     synchronization was preserved. Logs recorded up to 24 active Sparse
     Cues; one callback window averaged 841.45 µs, peaked at 2573 µs and
-    had zero over-budget callbacks. Legacy remains the default; Sparse
-    is enabled only for ASIO with `TASQ_SPARSE_RUNTIME=1`. Final
-    physical Dante regression remains in Stage 4.3b5; this is not a
-    guarantee for every hardware configuration. Stage 4.3b3 Atomic
+    had zero over-budget callbacks. Legacy remains the default. Stage
+    4.3b5 adds separate application-default and current-project
+    Legacy / Sparse selectors with independent persistence. Sparse currently requires ASIO on Windows;
+    hidden fallback is prohibited and engine errors block new playback
+    until the operator chooses an action. The selector PATCH awaits
+    Windows validation. Dante verification tests Legacy only up to four
+    Cues and Sparse above four Cues. Stage 4.3b3 Atomic
     PlayBatch is prepared separately and awaits Windows verification.
     **Routing scalability:** 16 output destinations are a mandatory test
     scenario, not a software limit. Stage 4.2b3 synthetic tests for 16 /

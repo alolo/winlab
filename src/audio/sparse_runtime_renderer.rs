@@ -454,6 +454,7 @@ impl SparseRuntimeRenderer {
 
     /// Installs a fully prepared payload. Ownership-preserving rejection is
     /// delegated to Stage 4.2b2 and returned unchanged to the caller.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn add_payload(
         &mut self,
         key: CueKey,
@@ -904,7 +905,9 @@ mod tests {
 
     // Keep the receiver alive so automation point arrays are transferred
     // away from the Reaper/reference teardown paths rather than leaked.
-    fn retired_points_channel() -> (Sender<Vec<[f64; 2]>>, Receiver<Vec<[f64; 2]>>) {
+    type RetiredPoints = Vec<[f64; 2]>;
+
+    fn retired_points_channel() -> (Sender<RetiredPoints>, Receiver<RetiredPoints>) {
         unbounded()
     }
 

@@ -1,5 +1,6 @@
 // src/project/save_load.rs — сохранение и загрузка проектов .tsq
 
+use crate::config::PlaybackEngine;
 use crate::cue::{CueList, CueType};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -7,12 +8,17 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProjectSettings {
     pub name: String,
     pub author: String,
     pub osc_listen_port: u16,
     pub osc_send_addr: String,
     pub audio_device: String,
+    /// Explicit engine selection for this project. `None` is reserved for
+    /// projects created before project-scoped playback-engine persistence.
+    #[serde(default = "missing_project_playback_engine")]
+    pub playback_engine: Option<PlaybackEngine>,
     pub auto_crossfade: bool,
     pub crossfade_secs: f32,
 }
@@ -25,10 +31,15 @@ impl Default for ProjectSettings {
             osc_listen_port: 8000,
             osc_send_addr: "127.0.0.1:9000".to_string(),
             audio_device: "Default".to_string(),
+            playback_engine: Some(PlaybackEngine::Legacy),
             auto_crossfade: false,
             crossfade_secs: 2.0,
         }
     }
+}
+
+fn missing_project_playback_engine() -> Option<PlaybackEngine> {
+    None
 }
 
 /// Project-scoped logical audio configuration. Keys use the same
@@ -69,9 +80,8 @@ pub struct Project {
 impl Default for Project {
     fn default() -> Self {
         Self {
-            // Version 4 stores both per-Cue logical routes and the project's
-            // endpoint-specific Logical Output Mapping / Default Stereo Pair.
-            version: 4,
+            // Version 5 adds project-scoped playback-engine selection.
+            version: 5,
             settings: ProjectSettings::default(),
             cue_list: CueList::new("Main"),
             audio_routing: Some(ProjectAudioRouting::default()),
@@ -91,7 +101,7 @@ impl Project {
     /// inside the project directory. External media references remain absolute.
     pub fn save(&self, path: &Path) -> Result<()> {
         let mut project = self.clone();
-        project.version = project.version.max(4);
+        project.version = project.version.max(5);
         project
             .audio_routing
             .get_or_insert_with(ProjectAudioRouting::default);
@@ -134,7 +144,7 @@ impl Project {
     /// backup can be opened directly without losing its media references.
     pub fn save_backup(&self, backup_path: &Path, source_project_path: &Path) -> Result<()> {
         let mut project = self.clone();
-        project.version = project.version.max(4);
+        project.version = project.version.max(5);
         project
             .audio_routing
             .get_or_insert_with(ProjectAudioRouting::default);
@@ -265,7 +275,7 @@ fn project_directory(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod project_version_tests {
     use super::{Project, ProjectAudioRouting};
-    use crate::config::AudioBackend;
+    use crate::config::{AudioBackend, PlaybackEngine};
     use crate::cue::{ChannelRoute, Cue};
     use std::path::PathBuf;
     use uuid::Uuid;
@@ -369,15 +379,15 @@ mod project_version_tests {
             vec![4, 5, 0, 1, 2, 3]
         );
         assert_eq!(routing.default_output_pairs["ASIO::TASCAM"], [2, 3]);
-        assert_eq!(loaded.version, 4);
+        assert_eq!(loaded.version, 5);
 
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
-    fn new_projects_use_version_four_and_include_project_audio_routing() {
+    fn new_projects_use_version_five_and_include_project_audio_routing() {
         let project = Project::default();
-        assert_eq!(project.version, 4);
+        assert_eq!(project.version, 5);
         assert!(project.audio_routing.is_some());
     }
 
@@ -400,5 +410,32 @@ mod project_version_tests {
             serde_json::from_str(json).expect("version-one projects should still load");
         assert_eq!(project.version, 1);
         assert!(project.audio_routing.is_none());
+    }
+    #[test]
+    fn playback_engine_round_trips_and_missing_legacy_field_remains_unset() {
+        let mut project = Project::default();
+        project.settings.playback_engine = Some(PlaybackEngine::Sparse);
+
+        let path = std::env::temp_dir().join(format!(
+            "tasq-playback-engine-roundtrip-{}.tsq",
+            Uuid::new_v4()
+        ));
+        project.save(&path).unwrap();
+        let loaded = Project::load(&path).unwrap();
+        assert_eq!(
+            loaded.settings.playback_engine,
+            Some(PlaybackEngine::Sparse)
+        );
+        assert_eq!(loaded.version, 5);
+        std::fs::remove_file(&path).unwrap();
+
+        let mut legacy_json = serde_json::to_value(Project::default()).unwrap();
+        legacy_json["version"] = serde_json::json!(4);
+        legacy_json["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("playback_engine");
+        let legacy: Project = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.settings.playback_engine, None);
     }
 }

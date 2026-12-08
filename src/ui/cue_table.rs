@@ -270,11 +270,12 @@ fn wait_countdown_is_visible(
 }
 
 impl CueTable {
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         ui: &mut Ui,
         icons: &mut IconManager,
         appearance: &AppearanceSettings,
-        cues: &mut Vec<Cue>,
+        cues: &mut [Cue],
         output_issues: &HashMap<Uuid, String>,
         selected: &mut Option<Uuid>,
         selected_ids: &mut HashSet<Uuid>,
@@ -1597,6 +1598,7 @@ impl CueTable {
     }
 
     /// Ячейка Pre-Wait / Post-Wait с редактированием по двойному клику.
+    #[allow(clippy::too_many_arguments)]
     fn wait_cell(
         ui: &mut Ui,
         cue_id: Uuid,

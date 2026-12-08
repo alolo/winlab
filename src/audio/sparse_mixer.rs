@@ -55,10 +55,7 @@ impl SparseCue {
                 }
                 let duplicate = seen_destinations[destination.output_channel];
                 seen_destinations[destination.output_channel] = true;
-                if duplicate {
-                    return false;
-                }
-                true
+                !duplicate
             });
             if let Some(destination) = destinations
                 .iter()
@@ -321,7 +318,7 @@ mod tests {
         } else if both_stereo_channels_to_same_outputs {
             vec![(0..fanout).collect(), (0..fanout).collect()]
         } else {
-            let left_count = (fanout + 1) / 2;
+            let left_count = fanout.div_ceil(2);
             vec![(0..left_count).collect(), (left_count..fanout).collect()]
         }
     }

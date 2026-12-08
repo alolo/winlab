@@ -4,6 +4,78 @@
 
 ## Русская версия
 
+### Unreleased --- Stage 4.3b5 Playback Engine Selector (Windows verification pending)
+
+### Compile Warning Cleanup --- подготовлен патч (Windows verification pending)
+
+- Подготовлены локальные исправления предупреждений Rust/Clippy: лишний `mut`, `dead_code` для сохранённого compatibility-конструктора, упрощение безопасных выражений и циклов, корректировка iterator-based обхода channel routes, а также точечные обоснованные `allow` для структурных API/enum и ownership-preserving `Result`.
+- Удалены пять прямых зависимостей, не используемых исходниками: `egui_extras`, `midly`, `notify`, `symphonia` (Rodio уже включает Symphonia через feature `symphonia-all`) и `tokio`. Транзитивные зависимости, необходимые другим crate, остаются в `Cargo.lock`.
+- Изменения не затрагивают MIDI/OSC поведение, аудиопротокол, runtime lifecycle или DSP. Патч не считается проверенным до Windows-прогона `cargo fmt`, `cargo test`, `cargo check --locked --all-targets`, `cargo clippy --locked --all-targets` и `cargo build`.
+
+
+-   Добавлен явный `PlaybackEngine`: `Legacy (Rodio)` и `Sparse Runtime`.
+    Legacy остаётся default.
+-   Глобальная настройка приложения хранит engine preference для новых
+    проектов и старых проектов без project-scoped поля. Каждый проект
+    сохраняет собственный `settings.playback_engine`; при открытии
+    project selection имеет приоритет для открытого проекта, не перезаписывая глобальное app preference. В Settings → Audio есть отдельные controls для app default и engine текущего проекта; изменение project engine не перезаписывает app default.
+    Проекты старых версий без поля наследуют app preference при открытии.
+-   Версия project schema повышена до 5. Worker IPC protocol повышен до 6;
+    выбранный engine передаётся в global и per-Cue Workers и сохраняется
+    при recovery / restart.
+-   Sparse Runtime на текущей Windows-сборке разрешён только для ASIO.
+    Для будущей macOS-сборки отдельный platform-native backend (например,
+    CoreAudio) должен быть добавлен явно; ASIO не используется как
+    переносимая абстракция.
+-   Удалён выбор Sparse через `TASQ_SPARSE_RUNTIME`. Engine задаётся
+    настройкой, а не переменной окружения.
+-   Убраны скрытые переходы Sparse → Legacy при инициализации endpoint,
+    подготовке Cue и Seek. Если Sparse не может инициализироваться или
+    подготовить Cue, TaSQ сообщает об ошибке, блокирует новые старты и
+    показывает окно с действиями Retry, Audio Settings и Switch to Legacy.
+-   Переключение движка разрешено только когда все Cue остановлены.
+    Переключение не меняет Global Output, Default Stereo Pair или
+    project routing. Если выбранный engine несовместим с backend или не
+    запускается, playback остаётся заблокированным до явного решения
+    оператора.
+-   Добавлены тесты project engine serialization / migration и проверки
+    backend capability policy. PATCH SHA-256: `ec33af89d1eabbe2f37aa07322b8ecb5ef41ca5637afc9a4aaa6bb3234879f46`.
+    База: `tasq4.3b4test.zip`, SHA-256
+    `20426dfc25567a0e515c01ba1e23813a9960ce9e12802b3a478732906718ab33`,
+    Git HEAD `8208cc8` с Lifecycle Fix2. `git apply --check`, применение
+    и `git diff --check` прошли на точной базе; Windows compile/tests
+    ещё не запускались.
+-   Изменены `src/config/mod.rs`, `src/project/save_load.rs`,
+    `src/audio/engine.rs`, `src/audio/worker.rs`, `src/app.rs`.
+    MIDI, OSC, Atomic PlayBatch, crossfade и Sparse render algorithm не
+    перепроектировались.
+-   Первый Windows compile attempt выявил неполную передачу
+    `PlaybackEngine` в `ensure_device_output()` и отсутствующее поле
+    `playback_engine` в тестовом `WorkerEngineMetadata` initializer.
+    Compile Fix1 добавил параметр в `ensure_device_output()`, передачу
+    его в `open_device_output()` и `PlaybackEngine::Legacy` в тестовый
+    metadata fixture. Однако следующая Windows-компиляция выявила ещё
+    три E0425: значение не доходило до `handle_play_batch()` и
+    `handle_command()`. Поэтому Compile Fix1 был неполным.
+-   Compile Fix2 добавляет `playback_engine` в сигнатуры
+    `handle_play_batch()` и `handle_command()` и передаёт его из
+    `audio_worker_loop()` в обе ветви обработки команд, а также из
+    PlayBatch в вложенный вызов `handle_command()`. Изменён только
+    `src/audio/engine.rs`; логика воспроизведения не меняется, это
+    исправление передачи уже выбранного engine по call chain.
+    PATCH: `TaSQ_Stage4_3b5_Compile_Fix2_CallChain.patch`; SHA-256:
+    `3041ab0f67832185a276f2e48b4868fdb48e56854b1bd4ff72a81b8a3767bf66`.
+    База: `tasq4.3b5fix1.zip`, SHA-256:
+    `ad76f1b2e5d0bf3d0430d3a00397b7f80dcbd8629345b7aba74e8677a2488ed9`,
+    Git HEAD `16d0a40` (`main`). `git apply --ignore-space-change
+    --check` прошёл на точной базе. Windows formatting, compilation,
+    tests и runtime validation после Compile Fix2 ожидаются.
+-   Dante test scope: Legacy --- до 4 Cue включительно (4 является
+    пограничным сценарием); больше 4 Cue повторно на Legacy не проверяем.
+    Sparse --- 1 / 4 / 5 / 6 / 7 Cue и при необходимости более высокая
+    нагрузка. Причина: Legacy slowdown выше 4 Cue уже известен, а Sparse
+    и разрабатывается для устранения этого ограничения.
+
 ### Unreleased --- Stage 4.3b4 Sparse Runtime / Worker Supervisor Lifecycle Verification
 
 -   Lifecycle Fix1 в `SparseRuntimeEndpointSource::drop()` передаёт
@@ -436,6 +508,48 @@
 ------------------------------------------------------------------------
 
 ## English Version
+
+### Unreleased --- Stage 4.3b5 Playback Engine Selector (Windows verification pending)
+
+-   Added an explicit `PlaybackEngine` choice: `Legacy (Rodio)` or
+    `Sparse Runtime`; Legacy remains the default.
+-   The application preference is stored globally and is used for new
+    projects and older projects without a project-scoped engine field.
+    Each project stores `settings.playback_engine`; a project's value
+    takes precedence when it is opened and updates the global preference.
+-   Project schema version is now 5. Worker IPC protocol is now 6. The
+    selected engine is passed to global and per-Cue Workers and retained
+    during endpoint recovery / restart.
+-   Sparse Runtime currently requires ASIO on Windows. A future macOS
+    backend (for example CoreAudio) must be added explicitly; ASIO is
+    not treated as a cross-platform backend abstraction.
+-   Removed the `TASQ_SPARSE_RUNTIME` environment-variable selector.
+    Engine choice now comes from persisted application/project settings.
+-   Removed hidden Sparse → Legacy transitions during endpoint
+    initialization, Cue preparation and Seek. On failure TaSQ reports
+    the error, blocks new playback starts and offers Retry, Audio Settings
+    or an explicit Switch to Legacy action.
+-   Engine switching is allowed only after all Cue are stopped. It does
+    not change Global Output, Default Stereo Pair or project routing.
+    If the selected engine is incompatible with the backend or fails to
+    start, playback remains blocked until the operator makes an explicit
+    choice.
+-   Added project engine serialization/migration tests and backend
+    capability policy tests. PATCH SHA-256:
+    `ec33af89d1eabbe2f37aa07322b8ecb5ef41ca5637afc9a4aaa6bb3234879f46`.
+    Base: `tasq4.3b4test.zip`, SHA-256
+    `20426dfc25567a0e515c01ba1e23813a9960ce9e12802b3a478732906718ab33`,
+    Git HEAD `8208cc8` with Lifecycle Fix2. Apply-check / apply /
+    diff-check passed against the exact base; Windows compile/tests have
+    not yet been run.
+-   Changed `src/config/mod.rs`, `src/project/save_load.rs`,
+    `src/audio/engine.rs`, `src/audio/worker.rs` and `src/app.rs`.
+    MIDI, OSC, Atomic PlayBatch, crossfade and the Sparse render algorithm
+    are not being redesigned.
+-   Dante validation scope: Legacy is tested only up to 4 Cue (4 is the
+    known boundary); do not repeat Legacy tests above 4. Sparse is tested
+    at 1 / 4 / 5 / 6 / 7 Cue and higher only if needed. The known Legacy
+    slowdown above 4 Cue is the reason Sparse exists.
 
 ### Unreleased --- Default Stereo Pair Row Fix3 (Windows visual verification pending)
 

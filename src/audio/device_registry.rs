@@ -5,7 +5,7 @@
 //! expose the same stable native identifier through the API used by this app.
 
 use crate::config::AudioBackend;
-use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError, TrySendError};
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::thread;
@@ -961,10 +961,7 @@ impl DeviceRegistryMonitor {
     }
 
     pub fn try_recv(&self) -> Option<DeviceScanResult> {
-        match self.result_rx.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
-        }
+        self.result_rx.try_recv().ok()
     }
 }
 

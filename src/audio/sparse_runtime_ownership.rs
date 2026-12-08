@@ -438,17 +438,12 @@ where
     /// waiting. Only an exact token for an AwaitingReaperAck slot frees it.
     pub(crate) fn poll_retirement_acknowledgements(&mut self) -> AckReport {
         let mut report = AckReport::default();
-        loop {
-            match self.render_ack_receiver.try_recv() {
-                Ok(token) => {
-                    report.received += 1;
-                    if self.apply_retirement_acknowledgement(token).is_ok() {
-                        report.acknowledged += 1;
-                    } else {
-                        report.stale_or_invalid += 1;
-                    }
-                }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        while let Ok(token) = self.render_ack_receiver.try_recv() {
+            report.received += 1;
+            if self.apply_retirement_acknowledgement(token).is_ok() {
+                report.acknowledged += 1;
+            } else {
+                report.stale_or_invalid += 1;
             }
         }
         report

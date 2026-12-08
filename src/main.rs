@@ -2,6 +2,7 @@
 // Entry point
 
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
+#![cfg_attr(test, allow(clippy::field_reassign_with_default))]
 
 use eframe::egui;
 use tracing_subscriber::EnvFilter;

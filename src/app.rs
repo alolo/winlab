@@ -9,7 +9,8 @@ use crate::audio::waveform::{
 use crate::audio::worker::AudioWorkerManagerEvent;
 use crate::config::{
     AppAction, AppSettings, AudioBackend, AudioPerformanceSettings, IconOverride,
-    MidiControlBinding, MidiControlKind, ThemePreset, UiDesign, UiScalePreset, MAX_RECENT_PROJECTS,
+    MidiControlBinding, MidiControlKind, PlaybackEngine, ThemePreset, UiDesign, UiScalePreset,
+    MAX_RECENT_PROJECTS,
 };
 use crate::cue::{
     ContinueMode, Cue, CueList, CueState, CueType, FadeCurve, GroupMode, MidiMessageKind,
@@ -435,7 +436,7 @@ fn sanitize_project_name(name: &str) -> Option<String> {
         .collect();
     let sanitized = sanitized
         .trim()
-        .trim_end_matches(|character: char| character == ' ' || character == '.')
+        .trim_end_matches([' ', '.'])
         .trim()
         .to_string();
 
@@ -863,6 +864,9 @@ pub struct TheatreShowCueApp {
     assets: AssetManager,
     report: SessionReport,
     settings: AppSettings,
+    playback_engine: PlaybackEngine,
+    playback_engine_error: Option<String>,
+    playback_engine_prompt_open: bool,
     settings_open: bool,
     settings_window_center_on_open: bool,
     settings_tab: SettingsTab,
@@ -1003,51 +1007,75 @@ impl TheatreShowCueApp {
             AudioPerformanceSettings::for_backend(requested_backend, saved_performance);
         Theme::apply(&cc.egui_ctx, &settings.appearance);
         let icons = IconManager::new(&cc.egui_ctx);
-        let mut audio = match AudioEngine::new_with_backend_and_endpoint_and_performance(
-            settings.audio_backend,
-            settings.audio_output_device_id.as_deref(),
-            settings.audio_output_device.as_deref(),
-            requested_performance,
-        ) {
-            Ok(audio) => audio,
-            Err(error) => {
-                warn!(
+        let requested_playback_engine = settings.playback_engine;
+        let mut playback_engine_error = None;
+        let mut audio =
+            match AudioEngine::new_with_backend_and_endpoint_and_performance_and_playback_engine(
+                settings.audio_backend,
+                settings.audio_output_device_id.as_deref(),
+                settings.audio_output_device.as_deref(),
+                requested_performance,
+                requested_playback_engine,
+            ) {
+                Ok(audio) => audio,
+                Err(error) if requested_playback_engine == PlaybackEngine::Sparse => {
+                    let message = format!("Sparse Runtime could not initialize: {error:#}");
+                    warn!(
+                        "{message}; playback remains blocked until the operator chooses an engine"
+                    );
+                    playback_engine_error = Some(message);
+                    let shell = AudioEngine::new_with_backend_and_endpoint_and_performance(
+                    settings.audio_backend,
+                    settings.audio_output_device_id.as_deref(),
+                    settings.audio_output_device.as_deref(),
+                    requested_performance,
+                )
+                .or_else(|_| AudioEngine::new_with_backend(settings.audio_backend))
+                .or_else(|_| AudioEngine::new())
+                .unwrap_or_else(|shell_error| {
+                    panic!("Cannot create audio control shell after Sparse Runtime failure: {shell_error}");
+                });
+                    shell.set_playback_blocked(true);
+                    shell
+                }
+                Err(error) => {
+                    warn!(
                     "Could not initialise saved audio endpoint '{} — {}' with performance settings {:?}: {}. Retrying the same endpoint with backend defaults.",
                     settings.audio_backend.short_label(),
                     settings.audio_output_device.as_deref().unwrap_or("System Default"),
                     requested_performance,
                     error
                 );
-                match AudioEngine::new_with_backend_and_endpoint_and_performance(
-                    settings.audio_backend,
-                    settings.audio_output_device_id.as_deref(),
-                    settings.audio_output_device.as_deref(),
-                    AudioPerformanceSettings::default(),
-                ) {
-                    Ok(audio) => {
-                        settings.audio_sample_rate = None;
-                        settings.audio_buffer_size_frames = None;
-                        let _ = settings.save();
-                        audio
-                    }
-                    Err(backend_error) => {
-                        warn!(
+                    match AudioEngine::new_with_backend_and_endpoint_and_performance(
+                        settings.audio_backend,
+                        settings.audio_output_device_id.as_deref(),
+                        settings.audio_output_device.as_deref(),
+                        AudioPerformanceSettings::default(),
+                    ) {
+                        Ok(audio) => {
+                            settings.audio_sample_rate = None;
+                            settings.audio_buffer_size_frames = None;
+                            let _ = settings.save();
+                            audio
+                        }
+                        Err(backend_error) => {
+                            warn!(
                             "Could not initialise {} backend: {}. Falling back to WASAPI/system default.",
                             settings.audio_backend.label(),
                             backend_error
                         );
-                        settings.audio_backend = AudioBackend::Wasapi;
-                        settings.audio_output_device = None;
-                        settings.audio_output_device_id = None;
-                        settings.audio_sample_rate = None;
-                        settings.audio_buffer_size_frames = None;
-                        AudioEngine::new().unwrap_or_else(|fallback_error| {
-                            panic!("Cannot initialise audio engine: {fallback_error}");
-                        })
+                            settings.audio_backend = AudioBackend::Wasapi;
+                            settings.audio_output_device = None;
+                            settings.audio_output_device_id = None;
+                            settings.audio_sample_rate = None;
+                            settings.audio_buffer_size_frames = None;
+                            AudioEngine::new().unwrap_or_else(|fallback_error| {
+                                panic!("Cannot initialise audio engine: {fallback_error}");
+                            })
+                        }
                     }
                 }
-            }
-        };
+            };
         let active_performance_key = AudioEngine::output_device_settings_key_for_backend(
             audio.backend,
             &audio.current_device,
@@ -1172,7 +1200,8 @@ impl TheatreShowCueApp {
             settings.default_output_pairs.clone(),
         );
         let initial_cue_list = CueList::new("Main");
-        let initial_project = Project::with_audio_routing(initial_project_audio_routing);
+        let mut initial_project = Project::with_audio_routing(initial_project_audio_routing);
+        initial_project.settings.playback_engine = Some(requested_playback_engine);
         let saved_project_snapshot =
             serialize_project_snapshot(&initial_project, &initial_cue_list);
 
@@ -1182,6 +1211,7 @@ impl TheatreShowCueApp {
         let audio_import_generation = audio_import_manager.begin_generation();
         let waveform_cache_stats_before = audio_analysis_cache_stats();
 
+        let playback_engine_prompt_open = playback_engine_error.is_some();
         info!("Theatre Show Cue initialization complete; creating the main window");
 
         Self {
@@ -1203,6 +1233,9 @@ impl TheatreShowCueApp {
             assets: AssetManager::new(),
             report: SessionReport::new("Untitled Project"),
             settings,
+            playback_engine: requested_playback_engine,
+            playback_engine_error,
+            playback_engine_prompt_open,
             settings_open: false,
             settings_window_center_on_open: false,
             settings_tab: SettingsTab::Audio,
@@ -3600,7 +3633,7 @@ impl TheatreShowCueApp {
                     let Some(target) = self.cue_list.find(audio_id).cloned() else {
                         continue;
                     };
-                    let target_vol = target_volume.unwrap_or_else(|| {
+                    let target_vol = target_volume.unwrap_or({
                         if fade_in {
                             if target.volume <= 0.000_001 {
                                 1.0
@@ -5491,10 +5524,10 @@ impl TheatreShowCueApp {
             CueType::Play { target_id }
             | CueType::Pause { target_id }
             | CueType::Stop { target_id }
-            | CueType::Fade { target_id, .. } => {
-                if target_id.is_none() {
-                    *target_id = default_target;
-                }
+            | CueType::Fade { target_id, .. }
+                if target_id.is_none() =>
+            {
+                *target_id = default_target;
             }
             _ => {}
         }
@@ -5942,6 +5975,7 @@ impl TheatreShowCueApp {
         }
 
         self.project.settings.name = project_name_from_path(&path);
+        self.project.settings.playback_engine = Some(self.playback_engine);
         self.report.project_name = self.project.settings.name.clone();
         self.project.cue_list = self.cue_list.clone();
 
@@ -6003,6 +6037,7 @@ impl TheatreShowCueApp {
 
         let mut project = self.project.clone();
         project.settings.name = project_name_from_path(&path);
+        project.settings.playback_engine = Some(self.playback_engine);
         project.cue_list = self.cue_list.clone();
 
         match project.save(&path) {
@@ -6143,6 +6178,7 @@ impl TheatreShowCueApp {
 
         let mut project = self.project.clone();
         project.settings.name = bundle_name.clone();
+        project.settings.playback_engine = Some(self.playback_engine);
         project.cue_list = bundle_cues.clone();
 
         match project.save(&bundle_project_path) {
@@ -6488,11 +6524,7 @@ impl TheatreShowCueApp {
             self.waveform_scheduled_cues.remove(&cue_id);
         }
 
-        self.queue_waveform_analysis_jobs(
-            jobs.into_values()
-                .map(|(path, cue_ids)| (path, cue_ids))
-                .collect(),
-        );
+        self.queue_waveform_analysis_jobs(jobs.into_values().collect());
     }
 
     fn set_audio_cue_file(&mut self, cue_id: Uuid, source_path: PathBuf) {
@@ -6801,6 +6833,36 @@ impl TheatreShowCueApp {
         self.stop_all();
         match Project::load(&path) {
             Ok(mut proj) => {
+                let project_playback_engine = proj
+                    .settings
+                    .playback_engine
+                    .unwrap_or(self.settings.playback_engine);
+                proj.settings.playback_engine = Some(project_playback_engine);
+                let playback_engine_needs_apply = project_playback_engine
+                    != self.audio.playback_engine()
+                    || self.playback_engine_error.is_some();
+                self.playback_engine = project_playback_engine;
+                if playback_engine_needs_apply {
+                    self.stop_all();
+                    match self.try_reinitialize_playback_engine(project_playback_engine) {
+                        Ok(()) => {
+                            self.playback_engine_error = None;
+                            self.playback_engine_prompt_open = false;
+                        }
+                        Err(engine_error) => {
+                            self.audio.set_playback_blocked(true);
+                            let message = format!(
+                                "Project '{}' requests {}, but it cannot be activated: {}. No automatic engine fallback was performed.",
+                                proj.settings.name,
+                                project_playback_engine.label(),
+                                engine_error
+                            );
+                            error!("{}", message);
+                            self.playback_engine_error = Some(message);
+                            self.playback_engine_prompt_open = true;
+                        }
+                    }
+                }
                 let mut cl = proj.cue_list.clone();
                 let migration_output_orders = proj
                     .audio_routing
@@ -6883,7 +6945,7 @@ impl TheatreShowCueApp {
                     )
                 });
                 proj.audio_routing = Some(project_audio_routing.clone());
-                proj.version = proj.version.max(4);
+                proj.version = proj.version.max(5);
                 self.audio
                     .set_output_channel_orders(project_audio_routing.output_channel_orders.clone());
                 self.audio
@@ -6955,12 +7017,7 @@ impl TheatreShowCueApp {
                 self.project_needs_save_as = false;
                 self.begin_waveform_generation();
                 self.begin_audio_import_generation();
-                self.queue_waveform_analysis_jobs(
-                    waveform_jobs
-                        .into_values()
-                        .map(|(path, cue_ids)| (path, cue_ids))
-                        .collect(),
-                );
+                self.queue_waveform_analysis_jobs(waveform_jobs.into_values().collect());
                 self.mark_project_snapshot_saved();
                 self.last_backup_at = Instant::now();
                 self.last_media_scan_at = Instant::now();
@@ -6995,8 +7052,32 @@ impl TheatreShowCueApp {
         self.active_timelines.clear();
         self.cue_clipboard.clear();
         self.time_trigger_last_fired.clear();
+        let new_project_engine = self.settings.playback_engine;
+        let engine_needs_apply = new_project_engine != self.audio.playback_engine()
+            || self.playback_engine_error.is_some();
+        self.playback_engine = new_project_engine;
+        if engine_needs_apply {
+            match self.try_reinitialize_playback_engine(new_project_engine) {
+                Ok(()) => {
+                    self.playback_engine_error = None;
+                    self.playback_engine_prompt_open = false;
+                }
+                Err(engine_error) => {
+                    self.audio.set_playback_blocked(true);
+                    let message = format!(
+                        "The application default engine {} cannot be activated for a new project: {}. No automatic engine fallback was performed.",
+                        new_project_engine.label(),
+                        engine_error
+                    );
+                    error!("{}", message);
+                    self.playback_engine_error = Some(message);
+                    self.playback_engine_prompt_open = true;
+                }
+            }
+        }
         let audio_routing = self.current_project_audio_routing();
         self.project = Project::with_audio_routing(audio_routing);
+        self.project.settings.playback_engine = Some(new_project_engine);
         self.apply_project_audio_routing();
         self.project_path = None;
         self.project_needs_save_as = false;
@@ -7031,8 +7112,18 @@ impl TheatreShowCueApp {
                     }
                 }
             }
-            if matches!(&update.state, CueState::Error(_)) {
+            if let CueState::Error(message) = &update.state {
                 self.continuation_suppressed_once.remove(&update.id);
+                if self.playback_engine == PlaybackEngine::Sparse
+                    && message.starts_with("Sparse Runtime:")
+                {
+                    self.audio.set_playback_blocked(true);
+                    self.playback_engine_error = Some(format!(
+                        "{}. Switch to Legacy if you need to continue the show.",
+                        message
+                    ));
+                    self.playback_engine_prompt_open = true;
+                }
             }
         }
 
@@ -7248,21 +7339,17 @@ impl TheatreShowCueApp {
                 }
                 MidiMessage::CC {
                     channel: _,
-                    cc,
+                    cc: 7,
                     value,
                 } => {
-                    if cc == 7 {
-                        let percent = midi_cc_to_master_volume_percent(value);
-                        if self.master_vol != percent {
-                            self.master_vol = percent;
-                            self.mark_master_volume_changed();
-                            let linear_gain = master_volume_linear_gain(percent);
-                            for cue in self.cue_list.cues.iter().filter(|c| c.is_active()) {
-                                self.audio.send(AudioCommand::SetVolume(
-                                    cue.id,
-                                    cue.volume * linear_gain,
-                                ));
-                            }
+                    let percent = midi_cc_to_master_volume_percent(value);
+                    if self.master_vol != percent {
+                        self.master_vol = percent;
+                        self.mark_master_volume_changed();
+                        let linear_gain = master_volume_linear_gain(percent);
+                        for cue in self.cue_list.cues.iter().filter(|c| c.is_active()) {
+                            self.audio
+                                .send(AudioCommand::SetVolume(cue.id, cue.volume * linear_gain));
                         }
                     }
                 }
@@ -7840,7 +7927,6 @@ impl TheatreShowCueApp {
                 if let Some(parent_id) = self.parent_group_of(selected_id) {
                     self.expanded_groups.remove(&parent_id);
                     self.select_only(parent_id);
-                    return;
                 }
             }
         }
@@ -7926,20 +8012,198 @@ impl TheatreShowCueApp {
         }
     }
 
+    fn try_reinitialize_playback_engine(
+        &mut self,
+        playback_engine: PlaybackEngine,
+    ) -> Result<(), String> {
+        let backend = self.audio.backend;
+        if !playback_engine.supports_backend(backend) {
+            return Err(format!(
+                "{} requires an ASIO endpoint; the current endpoint uses {}",
+                playback_engine.label(),
+                backend.short_label()
+            ));
+        }
+
+        self.audio.set_playback_blocked(true);
+        let endpoint_id = self.audio.current_device_id.clone();
+        let device_name = self.audio.current_device.clone();
+        let performance = self.audio.performance_settings;
+        let registry = self.audio.device_registry.clone();
+        self.audio.shutdown_and_wait();
+        let mut replacement =
+            AudioEngine::new_with_backend_and_endpoint_using_registry_and_performance_and_playback_engine(
+                backend,
+                Some(&endpoint_id),
+                Some(&device_name),
+                registry,
+                performance,
+                playback_engine,
+            )
+            .map_err(|error| format!("{error:#}"))?;
+
+        replacement.set_output_channel_names(self.settings.output_channel_names.clone());
+        replacement.set_endpoint_preferences(
+            self.settings.audio_performance_settings_by_device.clone(),
+            self.settings.output_channel_settings_by_device.clone(),
+        );
+        let project_audio_routing = self.current_project_audio_routing();
+        replacement.set_default_output_pairs(project_audio_routing.default_output_pairs);
+        replacement.set_output_channel_orders(project_audio_routing.output_channel_orders);
+
+        for device in replacement.output_devices.clone() {
+            let settings_key = replacement.output_device_settings_key(&device);
+            if let Some(device_settings) = self
+                .settings
+                .output_channel_settings_by_device
+                .get(&settings_key)
+            {
+                replacement
+                    .set_output_channel_settings_for_device(&device, device_settings.clone());
+            }
+        }
+        let selected_device_settings_key =
+            replacement.output_device_settings_key(&replacement.current_device);
+        if let Some(device_settings) = self
+            .settings
+            .output_channel_settings_by_device
+            .get(&selected_device_settings_key)
+        {
+            replacement.set_output_channel_settings(device_settings.clone());
+        } else {
+            replacement.set_output_channel_settings(self.settings.output_channels.clone());
+        }
+        if let Some(input_device) = self.settings.audio_input_device.as_deref() {
+            if replacement
+                .input_devices
+                .iter()
+                .any(|name| name == input_device)
+            {
+                replacement.set_input_device(input_device);
+            }
+        }
+
+        self.audio = replacement;
+        self.audio.set_playback_blocked(false);
+        self.active_output_needs_reopen = false;
+        Ok(())
+    }
+
+    fn change_playback_engine(&mut self, playback_engine: PlaybackEngine) {
+        if playback_engine == self.playback_engine
+            && self.audio.playback_engine() == playback_engine
+            && self.playback_engine_error.is_none()
+        {
+            return;
+        }
+
+        if self.cue_list.cues.iter().any(Cue::is_active) {
+            self.status_msg =
+                "Stop all active Cue before changing the playback engine.".to_string();
+            return;
+        }
+
+        self.playback_engine = playback_engine;
+        self.project.settings.playback_engine = Some(playback_engine);
+        self.project.version = self.project.version.max(5);
+
+        match self.try_reinitialize_playback_engine(playback_engine) {
+            Ok(()) => {
+                self.playback_engine_error = None;
+                self.playback_engine_prompt_open = false;
+                self.status_msg = format!("Playback engine: {}", playback_engine.label());
+            }
+            Err(error) => {
+                self.audio.set_playback_blocked(true);
+                let message = format!(
+                    "Could not activate {}: {}. Playback is blocked until an engine is selected successfully.",
+                    playback_engine.label(),
+                    error
+                );
+                error!("{}", message);
+                self.playback_engine_error = Some(message.clone());
+                self.playback_engine_prompt_open = true;
+                self.status_msg = message;
+            }
+        }
+    }
+
+    fn show_playback_engine_error_dialog(&mut self, ctx: &Context) {
+        if !self.playback_engine_prompt_open {
+            return;
+        }
+
+        let message = self
+            .playback_engine_error
+            .clone()
+            .unwrap_or_else(|| "The selected playback engine is unavailable.".to_string());
+        let mut action = None;
+        egui::Window::new("Playback Engine Error")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.label(message);
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "TaSQ will not switch engines automatically. Audio playback remains blocked until you choose an available engine.",
+                    )
+                    .color(Theme::text_dim())
+                    .size(Theme::scaled_font_size(10.5)),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Switch this project to Legacy").clicked() {
+                        action = Some(PlaybackEngine::Legacy);
+                    }
+                    if ui.button("Retry selected engine").clicked() {
+                        action = Some(self.playback_engine);
+                    }
+                    if ui.button("Audio Settings").clicked() {
+                        self.settings_tab = SettingsTab::Audio;
+                        self.settings_window_center_on_open = true;
+                        self.settings_open = true;
+                    }
+                });
+            });
+
+        if let Some(engine) = action {
+            self.change_playback_engine(engine);
+        }
+    }
+
     fn switch_audio_endpoint(
         &mut self,
         backend: AudioBackend,
         device_name: &str,
         endpoint_id: &str,
     ) -> bool {
+        if !self.playback_engine.supports_backend(backend) {
+            let message = format!(
+                "{} requires ASIO; '{}' is a {} endpoint. No engine fallback was performed.",
+                self.playback_engine.label(),
+                device_name,
+                backend.short_label()
+            );
+            self.audio.set_playback_blocked(true);
+            self.playback_engine_error = Some(message.clone());
+            self.playback_engine_prompt_open = true;
+            self.status_msg = message;
+            return false;
+        }
+
         let same_endpoint =
             self.audio.backend == backend && self.audio.current_device_id == endpoint_id;
-        if same_endpoint && !self.active_output_needs_reopen {
+        let previous_backend = self.audio.backend;
+        let backend_changed = previous_backend != backend;
+        let engine_changed = self.audio.playback_engine() != self.playback_engine;
+        let rebuild_worker = backend_changed || engine_changed;
+        if same_endpoint && !self.active_output_needs_reopen && !engine_changed {
             return true;
         }
 
-        let previous_backend = self.audio.backend;
-        let backend_changed = previous_backend != backend;
         let reinitialize_current = same_endpoint && self.active_output_needs_reopen;
         let performance_key =
             AudioEngine::output_device_settings_key_for_backend(backend, device_name);
@@ -7969,20 +8233,25 @@ impl TheatreShowCueApp {
             device_name
         );
 
-        if backend_changed {
+        if rebuild_worker {
             self.stop_all();
             let previous_device_registry = self.audio.device_registry.clone();
+            if engine_changed {
+                self.audio.set_playback_blocked(true);
+                self.audio.shutdown_and_wait();
+            }
             let mut replacement: AudioEngine =
-                match AudioEngine::new_with_backend_and_endpoint_using_registry_and_performance(
+                match AudioEngine::new_with_backend_and_endpoint_using_registry_and_performance_and_playback_engine(
                     backend,
                     Some(endpoint_id),
                     Some(device_name),
                     previous_device_registry.clone(),
                     performance,
+                    self.playback_engine,
                 ) {
                     Ok(engine) => engine,
                     Err(error)
-                        if backend_changed
+                        if rebuild_worker
                             && performance != AudioPerformanceSettings::default() =>
                     {
                         warn!(
@@ -7990,12 +8259,13 @@ impl TheatreShowCueApp {
                             performance,
                             error
                         );
-                        match AudioEngine::new_with_backend_and_endpoint_using_registry_and_performance(
+                        match AudioEngine::new_with_backend_and_endpoint_using_registry_and_performance_and_playback_engine(
                             backend,
                             Some(endpoint_id),
                             Some(device_name),
                             previous_device_registry,
                             AudioPerformanceSettings::default(),
+                            self.playback_engine,
                         ) {
                             Ok(engine) => {
                                 performance = AudioPerformanceSettings::default();
@@ -8022,6 +8292,17 @@ impl TheatreShowCueApp {
                             error
                         );
                         warn!("{}", self.status_msg);
+                        if engine_changed {
+                            self.audio.set_playback_blocked(true);
+                            self.playback_engine_error = Some(format!(
+                                "Could not activate {} on {} — {}: {}",
+                                self.playback_engine.label(),
+                                backend.short_label(),
+                                device_name,
+                                error
+                            ));
+                            self.playback_engine_prompt_open = true;
+                        }
                         self.active_output_needs_reopen = false;
                         return false;
                     }
@@ -8066,6 +8347,9 @@ impl TheatreShowCueApp {
             }
 
             self.audio = replacement;
+            self.audio.set_playback_blocked(false);
+            self.playback_engine_error = None;
+            self.playback_engine_prompt_open = false;
 
             if backend_changed {
                 // Old project files stored only a device name. Pin those legacy
@@ -8087,6 +8371,16 @@ impl TheatreShowCueApp {
                     error
                 );
                 warn!("{}", self.status_msg);
+                if self.playback_engine == PlaybackEngine::Sparse {
+                    self.audio.set_playback_blocked(true);
+                    self.playback_engine_error = Some(format!(
+                        "Sparse Runtime could not reconfigure {} — {}: {}",
+                        backend.short_label(),
+                        device_name,
+                        error
+                    ));
+                    self.playback_engine_prompt_open = true;
+                }
                 self.active_output_needs_reopen = true;
                 return false;
             }
@@ -8114,6 +8408,16 @@ impl TheatreShowCueApp {
                         fallback_error
                     );
                     warn!("{}", self.status_msg);
+                    if self.playback_engine == PlaybackEngine::Sparse {
+                        self.audio.set_playback_blocked(true);
+                        self.playback_engine_error = Some(format!(
+                            "Sparse Runtime could not activate {} — {}: {}",
+                            backend.short_label(),
+                            device_name,
+                            fallback_error
+                        ));
+                        self.playback_engine_prompt_open = true;
+                    }
                     self.active_output_needs_reopen = false;
                     return false;
                 }
@@ -8126,12 +8430,25 @@ impl TheatreShowCueApp {
                     error
                 );
                 warn!("{}", self.status_msg);
+                if self.playback_engine == PlaybackEngine::Sparse {
+                    self.audio.set_playback_blocked(true);
+                    self.playback_engine_error = Some(format!(
+                        "Sparse Runtime could not activate {} — {}: {}",
+                        backend.short_label(),
+                        device_name,
+                        error
+                    ));
+                    self.playback_engine_prompt_open = true;
+                }
                 self.active_output_needs_reopen = false;
                 return false;
             }
         }
 
         self.active_output_needs_reopen = false;
+        self.audio.set_playback_blocked(false);
+        self.playback_engine_error = None;
+        self.playback_engine_prompt_open = false;
         self.runtime_endpoint_issues
             .remove(&audio_endpoint_runtime_key(backend, endpoint_id));
         let active_device_name = self.audio.current_device.clone();
@@ -8680,6 +8997,86 @@ impl TheatreShowCueApp {
                             .color(Theme::text_dim())
                             .size(Theme::scaled_font_size(11.0)),
                         );
+
+                        ui.separator();
+                        ui.heading("Playback engine");
+                        ui.label(
+                            RichText::new(
+                                "The application default is used for new projects and older projects without an engine field. Each project stores its own engine and can use a different one.",
+                            )
+                            .color(Theme::text_dim())
+                            .size(Theme::scaled_font_size(10.5)),
+                        );
+
+                        let mut application_default_engine = self.settings.playback_engine;
+                        ui.horizontal(|ui| {
+                            ui.label("Application default");
+                            Theme::input_scope(ui, |ui| {
+                                egui::ComboBox::from_id_salt("settings_default_playback_engine")
+                                    .width(220.0)
+                                    .selected_text(application_default_engine.label())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut application_default_engine,
+                                            PlaybackEngine::Legacy,
+                                            PlaybackEngine::Legacy.label(),
+                                        );
+                                        ui.selectable_value(
+                                            &mut application_default_engine,
+                                            PlaybackEngine::Sparse,
+                                            PlaybackEngine::Sparse.label(),
+                                        );
+                                    });
+                            });
+                        });
+                        if application_default_engine != self.settings.playback_engine {
+                            self.settings.playback_engine = application_default_engine;
+                            if let Err(error) = self.settings.save() {
+                                warn!("Could not save application playback-engine default: {error}");
+                            }
+                        }
+                        if self.settings.playback_engine == PlaybackEngine::Sparse
+                            && self.audio.backend != AudioBackend::Asio
+                        {
+                            ui.colored_label(
+                                egui::Color32::YELLOW,
+                                "The application default is Sparse, so new projects will require an ASIO endpoint or an explicit project-engine change to Legacy.",
+                            );
+                        }
+
+                        let mut selected_project_engine = self.playback_engine;
+                        ui.horizontal(|ui| {
+                            ui.label("Current project");
+                            Theme::input_scope(ui, |ui| {
+                                egui::ComboBox::from_id_salt("settings_project_playback_engine")
+                                    .width(220.0)
+                                    .selected_text(selected_project_engine.label())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut selected_project_engine,
+                                            PlaybackEngine::Legacy,
+                                            PlaybackEngine::Legacy.label(),
+                                        );
+                                        ui.selectable_value(
+                                            &mut selected_project_engine,
+                                            PlaybackEngine::Sparse,
+                                            PlaybackEngine::Sparse.label(),
+                                        );
+                                    });
+                            });
+                        });
+                        if selected_project_engine != self.playback_engine {
+                            self.change_playback_engine(selected_project_engine);
+                        }
+                        if self.playback_engine == PlaybackEngine::Sparse
+                            && self.audio.backend != AudioBackend::Asio
+                        {
+                            ui.colored_label(
+                                egui::Color32::YELLOW,
+                                "Sparse Runtime currently requires an ASIO output endpoint. Playback is blocked until ASIO is selected or Legacy is chosen.",
+                            );
+                        }
+                        ui.separator();
 
                         let selected_endpoint_label = self
                             .audio
@@ -9459,7 +9856,7 @@ impl TheatreShowCueApp {
                         } else {
                             1
                         };
-                        let chunk_size = (AppAction::ALL.len() + column_count - 1) / column_count;
+                        let chunk_size = AppAction::ALL.len().div_ceil(column_count);
                         ui.columns(column_count, |columns| {
                             for (column_index, column_ui) in columns.iter_mut().enumerate() {
                                 let start = column_index * chunk_size;
@@ -9527,7 +9924,7 @@ impl TheatreShowCueApp {
                             1
                         };
                         let midi_actions = AppAction::MIDI_CONTROL_ACTIONS;
-                        let chunk_size = (midi_actions.len() + column_count - 1) / column_count;
+                        let chunk_size = midi_actions.len().div_ceil(column_count);
                         ui.columns(column_count, |columns| {
                             for (column_index, column_ui) in columns.iter_mut().enumerate() {
                                 let start = column_index * chunk_size;
@@ -10844,9 +11241,7 @@ impl eframe::App for TheatreShowCueApp {
         // least roughly 38% of the window for the Cue List, even after resizing.
         let screen_height = ctx.input(|input| input.screen_rect().height());
         let max_bottom_panel_height = if screen_height > 0.0 {
-            ((screen_height - 130.0).max(80.0) * 0.55)
-                .min(700.0)
-                .max(80.0)
+            ((screen_height - 130.0).max(80.0) * 0.55).clamp(80.0, 700.0)
         } else {
             600.0
         };
@@ -11980,6 +12375,7 @@ impl eframe::App for TheatreShowCueApp {
                 );
             });
         self.show_settings_window(ctx);
+        self.show_playback_engine_error_dialog(ctx);
         self.show_drop_overlay(ctx);
         self.show_close_confirmation(ctx);
 

@@ -8,7 +8,7 @@
 use crate::audio::device_registry::AudioEndpoint;
 use crate::audio::engine::{AudioCommand, AudioEngine, AudioPlayRequest, PositionUpdate};
 use crate::audio::OutputChannelInfo;
-use crate::config::{AudioBackend, AudioPerformanceSettings};
+use crate::config::{AudioBackend, AudioPerformanceSettings, PlaybackEngine};
 use crate::cue::{ChannelRoute, CueState, FadeCurve, OutputChannelSetting, TimePitchSettings};
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-pub(crate) const WORKER_PROTOCOL_VERSION: u32 = 5;
+pub(crate) const WORKER_PROTOCOL_VERSION: u32 = 6;
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const WORKER_FORCE_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -134,9 +134,8 @@ mod windows_worker_job {
     }
 
     pub fn assign(job: usize, child: &Child) -> io::Result<()> {
-        let assigned = unsafe {
-            AssignProcessToJobObject(job as *mut c_void, child.as_raw_handle() as *mut c_void)
-        };
+        let assigned =
+            unsafe { AssignProcessToJobObject(job as *mut c_void, child.as_raw_handle()) };
         if assigned == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -268,6 +267,8 @@ fn default_full_device_metadata() -> bool {
 pub(crate) struct WorkerStartupConfig {
     pub protocol_version: u32,
     pub backend: AudioBackend,
+    #[serde(default)]
+    pub playback_engine: PlaybackEngine,
     pub selected_device_id: Option<String>,
     pub selected_device: Option<String>,
     pub performance: AudioPerformanceSettings,
@@ -283,6 +284,7 @@ pub(crate) struct WorkerStartupConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload")]
+#[allow(clippy::large_enum_variant)]
 enum WorkerRequest {
     Initialize(WorkerStartupConfig),
     Command {
@@ -294,6 +296,7 @@ enum WorkerRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", content = "payload")]
+#[allow(clippy::large_enum_variant)]
 enum WorkerCommand {
     Play {
         id: Uuid,
@@ -387,6 +390,7 @@ enum WorkerCommand {
     Shutdown,
 }
 
+#[allow(clippy::result_large_err)]
 fn audio_play_request_from_command(
     command: AudioCommand,
 ) -> Result<AudioPlayRequest, AudioCommand> {
@@ -597,6 +601,8 @@ fn write_play_batch_request(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorkerEngineMetadata {
     pub backend: AudioBackend,
+    #[serde(default)]
+    pub playback_engine: PlaybackEngine,
     pub output_devices: Vec<String>,
     pub registry_endpoints: Vec<AudioEndpoint>,
     pub input_devices: Vec<String>,
@@ -615,6 +621,7 @@ pub(crate) struct WorkerEngineMetadata {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum AudioWorkerManagerEvent {
     /// Aggregated peak level from all currently running output endpoint workers.
     OutputMeter { peak: f32 },
@@ -652,6 +659,7 @@ pub(crate) struct WorkerOutputState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", content = "payload")]
+#[allow(clippy::large_enum_variant)]
 enum WorkerEvent {
     Ready {
         protocol_version: u32,
@@ -1839,6 +1847,7 @@ fn worker_identity_matches_request(
 #[derive(Debug, Clone)]
 struct EndpointRecoveryProfile {
     backend: AudioBackend,
+    playback_engine: PlaybackEngine,
     endpoint_id: String,
     device_name: String,
     performance: AudioPerformanceSettings,
@@ -1906,6 +1915,7 @@ fn send_recovered_cue_states(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_endpoint_recovery(
     key: String,
     profile: EndpointRecoveryProfile,
@@ -1941,6 +1951,7 @@ fn spawn_endpoint_recovery(
             );
             let result = spawn_managed_endpoint_worker(
                 thread_profile.backend,
+                thread_profile.playback_engine,
                 &thread_profile.endpoint_id,
                 &thread_profile.device_name,
                 &registry_endpoints,
@@ -1984,6 +1995,7 @@ fn spawn_endpoint_recovery(
 /// where closing the old queue can block inside the driver).
 fn spawn_managed_endpoint_worker(
     backend: AudioBackend,
+    playback_engine: PlaybackEngine,
     endpoint_id: &str,
     device_name: &str,
     registry_endpoints: &[AudioEndpoint],
@@ -1994,13 +2006,21 @@ fn spawn_managed_endpoint_worker(
     let config = WorkerStartupConfig {
         protocol_version: WORKER_PROTOCOL_VERSION,
         backend,
+        playback_engine,
         selected_device_id: Some(endpoint_id.to_string()),
         selected_device: Some(device_name.to_string()),
         performance,
         include_full_device_metadata: true,
         registry_endpoints: Some(registry_endpoints.to_vec()),
     };
-    let (spawned, requested_performance) = spawn_cue_endpoint_worker(config, job_supervisor)?;
+    let (spawned, requested_performance) = spawn_cue_endpoint_worker(config, job_supervisor)
+        .map_err(|error| {
+            if playback_engine == PlaybackEngine::Sparse {
+                anyhow!("Sparse Runtime: {error:#}")
+            } else {
+                error
+            }
+        })?;
     if !worker_identity_matches_request(&spawned.metadata, backend, endpoint_id, device_name) {
         let actual_backend = spawned.metadata.backend;
         let actual_name = spawned.metadata.current_device.clone();
@@ -2087,6 +2107,7 @@ fn restart_managed_worker_with_performance(
         .remove(worker_key)
         .ok_or_else(|| anyhow!("Audio endpoint worker '{}' is not running", worker_key))?;
     let backend = old_worker.backend;
+    let playback_engine = old_worker.metadata.playback_engine;
     let requested_performance =
         AudioPerformanceSettings::for_backend(backend, requested_performance);
     let endpoint_id = old_worker.endpoint_id.clone();
@@ -2105,6 +2126,7 @@ fn restart_managed_worker_with_performance(
 
     let replacement = spawn_managed_endpoint_worker(
         backend,
+        playback_engine,
         &endpoint_id,
         &device_name,
         registry_endpoints,
@@ -2125,6 +2147,7 @@ fn restart_managed_worker_with_performance(
             );
             match spawn_managed_endpoint_worker(
                 backend,
+                playback_engine,
                 &endpoint_id,
                 &device_name,
                 registry_endpoints,
@@ -2209,6 +2232,7 @@ pub(crate) fn run_audio_worker_manager(
     event_tx: Sender<AudioWorkerManagerEvent>,
 ) {
     let initial_requested_performance = initial_worker.metadata.performance_settings;
+    let playback_engine = initial_worker.metadata.playback_engine;
     let initial =
         ManagedAudioWorker::from_spawned(initial_worker, None, initial_requested_performance);
     let global_key = endpoint_worker_key(initial.backend, &initial.endpoint_id);
@@ -2298,6 +2322,7 @@ pub(crate) fn run_audio_worker_manager(
                 let is_global = key == global_key;
                 let profile = EndpointRecoveryProfile {
                     backend: worker.backend,
+                    playback_engine: worker.metadata.playback_engine,
                     endpoint_id: worker.endpoint_id.clone(),
                     device_name: worker.device_name.clone(),
                     performance: worker.requested_performance_settings,
@@ -2979,6 +3004,7 @@ pub(crate) fn run_audio_worker_manager(
                     let config = WorkerStartupConfig {
                         protocol_version: WORKER_PROTOCOL_VERSION,
                         backend: target_backend,
+                        playback_engine,
                         selected_device_id: Some(target_id.clone()),
                         selected_device: Some(target_name.clone()),
                         performance: requested_performance,
@@ -3085,11 +3111,21 @@ pub(crate) fn run_audio_worker_manager(
                                 id,
                                 generation,
                                 position_secs: 0.0,
-                                state: CueState::Error(format!(
-                                    "Could not start {} output '{}': {error:#}",
-                                    target_backend.short_label(),
-                                    target_name
-                                )),
+                                state: CueState::Error(
+                                    if playback_engine == PlaybackEngine::Sparse {
+                                        format!(
+                                        "Sparse Runtime: could not start {} output '{}': {error:#}",
+                                        target_backend.short_label(),
+                                        target_name
+                                    )
+                                    } else {
+                                        format!(
+                                            "Could not start {} output '{}': {error:#}",
+                                            target_backend.short_label(),
+                                            target_name
+                                        )
+                                    },
+                                ),
                             });
                             continue;
                         }
@@ -3402,6 +3438,7 @@ pub(crate) fn run_audio_worker_manager(
                         requested_key.clone(),
                         EndpointRecoveryProfile {
                             backend: global_backend,
+                            playback_engine,
                             endpoint_id: endpoint_id.clone(),
                             device_name: device_name.clone(),
                             performance: requested_performance,
@@ -3447,14 +3484,12 @@ pub(crate) fn run_audio_worker_manager(
                                     Duration::from_secs(8),
                                 )
                             });
-                        if in_place.is_ok() {
-                            Ok(requested_key.clone())
-                        } else {
+                        if let Err(error) = &in_place {
                             warn!(
                                 "In-process performance reconfiguration failed for {} — '{}'; restarting its worker process: {:#}",
                                 global_backend.short_label(),
                                 device_name,
-                                in_place.as_ref().unwrap_err()
+                                error
                             );
                             stop_worker_cues_for_restart(
                                 &requested_key,
@@ -3473,12 +3508,15 @@ pub(crate) fn run_audio_worker_manager(
                                 job_supervisor.clone(),
                             )
                             .map(|_| requested_key.clone())
+                        } else {
+                            Ok(requested_key.clone())
                         }
                     }
                 } else {
                     let config = WorkerStartupConfig {
                         protocol_version: WORKER_PROTOCOL_VERSION,
                         backend: global_backend,
+                        playback_engine,
                         selected_device_id: Some(endpoint_id.clone()),
                         selected_device: Some(device_name.clone()),
                         performance: requested_performance,
@@ -3569,6 +3607,7 @@ pub(crate) fn run_audio_worker_manager(
                                 .entry(requested_key.clone())
                                 .or_insert_with(|| EndpointRecoveryProfile {
                                     backend: global_backend,
+                                    playback_engine,
                                     endpoint_id: endpoint_id.clone(),
                                     device_name: device_name.clone(),
                                     performance: requested_performance,
@@ -3710,6 +3749,7 @@ pub(crate) fn run_audio_worker_manager(
                             .entry(global_key.clone())
                             .or_insert_with(|| EndpointRecoveryProfile {
                                 backend: global_backend,
+                                playback_engine,
                                 endpoint_id: global_endpoint_id.clone(),
                                 device_name: global_device_name.clone(),
                                 performance: requested,
@@ -3728,6 +3768,7 @@ pub(crate) fn run_audio_worker_manager(
                         } else {
                             match spawn_managed_endpoint_worker(
                                 global_backend,
+                                playback_engine,
                                 &global_endpoint_id,
                                 &global_device_name,
                                 &registry_endpoints,
@@ -3782,6 +3823,7 @@ pub(crate) fn run_audio_worker_manager(
                             .entry(global_key.clone())
                             .or_insert_with(|| EndpointRecoveryProfile {
                                 backend: global_backend,
+                                playback_engine,
                                 endpoint_id: global_endpoint_id.clone(),
                                 device_name: global_device_name.clone(),
                                 performance: requested,
@@ -3914,6 +3956,7 @@ pub(crate) fn run_audio_worker_manager(
                     let is_global = key == global_key;
                     let profile = EndpointRecoveryProfile {
                         backend: worker.backend,
+                        playback_engine: worker.metadata.playback_engine,
                         endpoint_id: worker.endpoint_id.clone(),
                         device_name: worker.device_name.clone(),
                         performance: worker.requested_performance_settings,
@@ -4335,6 +4378,7 @@ pub(crate) fn run_worker_child_stdio() -> Result<()> {
             config.selected_device.as_deref(),
             registry,
             config.performance,
+            config.playback_engine,
             config.include_full_device_metadata,
         ) {
             Ok(engine) => engine,
@@ -4715,6 +4759,7 @@ mod protocol_tests {
         let request = WorkerRequest::Initialize(WorkerStartupConfig {
             protocol_version: WORKER_PROTOCOL_VERSION,
             backend: AudioBackend::Wasapi,
+            playback_engine: PlaybackEngine::Legacy,
             selected_device_id: Some("wasapi:creative-speakers".to_string()),
             selected_device: Some("Creative Speakers".to_string()),
             performance: AudioPerformanceSettings::default(),
@@ -4769,6 +4814,7 @@ mod protocol_tests {
         let request = WorkerRequest::Initialize(WorkerStartupConfig {
             protocol_version: WORKER_PROTOCOL_VERSION,
             backend: AudioBackend::Asio,
+            playback_engine: PlaybackEngine::Legacy,
             selected_device_id: Some("asio:{TEST}".to_string()),
             selected_device: Some("Test ASIO".to_string()),
             performance: AudioPerformanceSettings {
@@ -4925,7 +4971,7 @@ mod worker_manager_identity_tests {
     };
     use crate::audio::engine::PositionUpdate;
     use crate::audio::worker::WorkerEngineMetadata;
-    use crate::config::{AudioBackend, AudioPerformanceSettings};
+    use crate::config::{AudioBackend, AudioPerformanceSettings, PlaybackEngine};
     use crate::cue::CueState;
     use std::collections::HashMap;
     use uuid::Uuid;
@@ -4966,6 +5012,7 @@ mod worker_manager_identity_tests {
     fn worker_resolution_accepts_exact_stable_id_and_exact_name_fallback_only() {
         let mut metadata = WorkerEngineMetadata {
             backend: AudioBackend::Asio,
+            playback_engine: PlaybackEngine::Legacy,
             output_devices: Vec::new(),
             registry_endpoints: Vec::new(),
             input_devices: Vec::new(),

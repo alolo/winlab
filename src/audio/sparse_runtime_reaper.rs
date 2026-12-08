@@ -272,10 +272,9 @@ mod tests {
         }
     }
 
-    fn drop_event_receiver() -> (
-        Sender<(usize, ThreadId, String)>,
-        Receiver<(usize, ThreadId, String)>,
-    ) {
+    type DropEvent = (usize, ThreadId, String);
+
+    fn drop_event_receiver() -> (Sender<DropEvent>, Receiver<DropEvent>) {
         mpsc::channel()
     }
 

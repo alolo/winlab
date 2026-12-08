@@ -867,13 +867,13 @@ fn snap_time(
         }
         if view.snap_start {
             let distance = (other_start - raw_value).abs();
-            if distance <= tolerance && nearest.map_or(true, |(_, best)| distance < best) {
+            if distance <= tolerance && nearest.is_none_or(|(_, best)| distance < best) {
                 nearest = Some((other_start, distance));
             }
         }
         if view.snap_end {
             let distance = (other_end - raw_value).abs();
-            if distance <= tolerance && nearest.map_or(true, |(_, best)| distance < best) {
+            if distance <= tolerance && nearest.is_none_or(|(_, best)| distance < best) {
                 nearest = Some((other_end, distance));
             }
         }

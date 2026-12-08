@@ -190,6 +190,7 @@ fn paint_cpu_indicator(ui: &mut Ui, performance: &PerformanceSnapshot) {
 }
 
 impl TransportBar {
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         ui: &mut Ui,
         icons: &mut IconManager,

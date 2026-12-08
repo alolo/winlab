@@ -618,7 +618,7 @@ pub enum CueColor {
 }
 
 impl CueColor {
-    pub fn to_rgb(&self) -> [u8; 3] {
+    pub fn to_rgb(self) -> [u8; 3] {
         match self {
             CueColor::None => [60, 60, 75],
             CueColor::Red => [220, 60, 60],
@@ -633,7 +633,7 @@ impl CueColor {
         }
     }
 
-    pub fn to_egui(&self) -> Color32 {
+    pub fn to_egui(self) -> Color32 {
         let [r, g, b] = self.to_rgb();
         Color32::from_rgb(r, g, b)
     }

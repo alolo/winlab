@@ -1235,12 +1235,17 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                                 });
                                 ui.separator();
 
-                                for source_index in 0..input_channels {
+                                for (source_index, route) in cue
+                                    .io
+                                    .channel_routes
+                                    .iter_mut()
+                                    .enumerate()
+                                    .take(input_channels)
+                                {
                                     let label = Self::source_channel_short_name(
                                         input_channels,
                                         source_index,
                                     );
-                                    let route = &mut cue.io.channel_routes[source_index];
                                     let mut active = route.master_enabled;
                                     if ui.checkbox(&mut active, label).changed() {
                                         route.master_enabled = active;
@@ -1307,12 +1312,17 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                                     });
                                     ui.separator();
 
-                                    for source_index in 0..input_channels {
+                                    for (source_index, route) in cue
+                                        .io
+                                        .channel_routes
+                                        .iter_mut()
+                                        .enumerate()
+                                        .take(input_channels)
+                                    {
                                         let source_name = Self::source_channel_short_name(
                                             input_channels,
                                             source_index,
                                         );
-                                        let route = &mut cue.io.channel_routes[source_index];
                                         let mut active = route.active
                                             && route.output_channels.contains(&logical_index);
                                         if ui.checkbox(&mut active, source_name).changed() {
@@ -1575,12 +1585,17 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                                 });
                                 ui.separator();
 
-                                for source_index in 0..input_channels {
+                                for (source_index, route) in cue
+                                    .io
+                                    .channel_routes
+                                    .iter_mut()
+                                    .enumerate()
+                                    .take(input_channels)
+                                {
                                     let label = Self::source_channel_short_name(
                                         input_channels,
                                         source_index,
                                     );
-                                    let route = &mut cue.io.channel_routes[source_index];
                                     let mut master_enabled = route.master_enabled;
                                     if ui.checkbox(&mut master_enabled, label).changed() {
                                         route.master_enabled = master_enabled;
@@ -1593,10 +1608,15 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
 
                             // Each source gets the same vertical-strip treatment
                             // as an OUT strip in I/O Routing, arranged left-to-right.
-                            for source_index in 0..input_channels {
+                            for (source_index, route) in cue
+                                .io
+                                .channel_routes
+                                .iter_mut()
+                                .enumerate()
+                                .take(input_channels)
+                            {
                                 let source_label =
                                     Self::source_channel_short_name(input_channels, source_index);
-                                let route = &mut cue.io.channel_routes[source_index];
                                 Self::mixer_strip(ui, matrix_height, |ui| {
                                     ui.label(
                                         RichText::new(format!("SOURCE {}", source_index + 1))

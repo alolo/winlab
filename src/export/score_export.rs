@@ -20,7 +20,7 @@ pub fn export_score(cue_list: &CueList, template: &str, output_path: &Path) -> R
             .replace("{name}", &cue.name)
             .replace(
                 "{file}",
-                &cue.file_path
+                cue.file_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(""),
