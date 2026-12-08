@@ -1,181 +1,113 @@
-# TaSQ --- Theatre Show Cue
-
-**Язык / Language:** Русский ниже · English follows
+# TaSQ — Theatre Show Cue
 
 ## Русская версия
 
-**TaSQ** --- программа для управления Cue и последовательностями событий
-во время театральных, концертных и других live-мероприятий.
+**TaSQ** — программа для управления аудиособытиями (Cue), группами и последовательностями воспроизведения на театральных, концертных и других live-мероприятиях.
 
-**Версия:** `0.9.1 Preview`\
-**Платформа:** Windows\
-**Статус:** предварительная версия для тестирования и сбора обратной
-связи.
+- **Версия:** `0.9.1 Preview`
+- **Платформа:** Windows x64
+- **Статус:** предварительная версия; совместимость зависит от аудиооборудования и драйверов.
 
-TaSQ развивается как инструмент для управления аудиовоспроизведением,
-группами событий, MIDI- и OSC-командами. Программа находится в активной
-разработке. Перед использованием на ответственном мероприятии необходимо
-проверить её на собственном оборудовании и на копии рабочего проекта.
+### Основные возможности
 
-### Возможности
+- Создание и управление Audio Cue, группами и последовательностями.
+- Режимы Normal, Playlist, All Cues и Timeline; Auto-Continue и Auto-Follow.
+- Одновременное воспроизведение нескольких Audio Cue, Loop, Pause / Resume, Stop и StopFade.
+- Управление громкостью, Cue Trim, маршрутизацией, Speed / Pitch и Volume Automation.
+- Два аудиодвижка: Legacy (Rodio) и Sparse Runtime.
+- MIDI Output и OSC Output.
+- Сохранение выбора аудиодвижка отдельно для приложения и каждого проекта.
 
--   Управление аудиособытиями (Audio Cue).
--   Группы и последовательности событий.
--   Режимы Normal, Playlist, All Cues и Timeline.
--   Auto-Continue и Auto-Follow для автоматического перехода между
-    событиями и группами.
--   Одновременное воспроизведение нескольких Audio Cue.
--   Выбор Playback Engine: Legacy (Rodio) или Sparse Runtime; выбор
-    хранится в настройках приложения и отдельно в каждом проекте.
--   Infinite Loop, Pause / Resume, Stop и StopFade.
--   Громкость, маршрутизация и автоматизация параметров воспроизведения.
--   MIDI Output и OSC Output.
--   MIDI Time Code (MTC) Output Cue запланирован, но в версии 0.9.1
-    Preview ещё не реализован.
--   Экспорт текстовой партитуры в PDF/DOCX и редактирование шаблонов
-    экспорта запланированы, но пока не реализованы.
--   Собственные DSP-эффекты (Reverb, Delay, Compressor, Parametric
-    Equalizer, Gate, Limiter), FX Insert / Send / Return и универсальный
-    MIDI Map Mode находятся в дорожной карте и пока не реализованы.
+### Аудиодвижки
 
-Подробное состояние функций и границы проведённого тестирования см. в
-[FEATURES.md](FEATURES.md).
+**Legacy (Rodio)** поддерживает доступные в текущей сборке Windows-аудиоинтерфейсы через ASIO, WASAPI и DirectSound.
 
-### Состояние разработки
+**Sparse Runtime** предназначен для многоканального воспроизведения и в текущей Windows-версии работает только с ASIO. Автоматического переключения Sparse на Legacy при ошибке нет. Сменить движок можно после остановки всех Cue.
 
-Audio Recovery Event-Driven Monitor Fix1, Runtime Health Indicator Fix1 и
-ASIO Recovery One-Shot Probe применены и прошли пользовательскую
-Windows-проверку. TASCAM US-366 корректно показывает потерю устройства
-и восстанавливается после его возвращения. Для DVS красная индикация
-появляется при потере Worker; после исчерпания пяти попыток DVS
-восстанавливается через `Refresh Devices` или очередное 60-second
-fallback scan. Пользователь подтвердил, что ошибки снимаются после
-успешной инициализации. Global Output и другие работающие устройства не
-должны переинициализироваться ради восстановления отдельного endpoint;
-автоматического Resume Cue нет.
+Настройка приложения задаёт движок по умолчанию. Проект сохраняет собственный выбор и восстанавливает его при повторном открытии.
 
-Последняя пользовательская Windows-проверка после
-`TaSQ_Compile_Warnings_Cleanup.patch`: `git apply --check` и применение,
-`cargo fmt --all`, `cargo fmt --all -- --check`, полный `cargo test`
-(379 passed, 0 failed, 2 ignored), `cargo check --locked --all-targets`,
-`cargo clippy --locked --all-targets` и `cargo build` --- PASS.
-В приложенном логе Clippy и Cargo warnings не выведены. Два ignored-теста
-остаются намеренными ручными performance benchmarks.
+### Разработка
 
-Пользователь подтвердил нормальную работу TASCAM US-366 в Legacy и
-Sparse, Dante в Sparse, а также закрытие TaSQ во время активного
-воспроизведения. DVS Recovery проверялось отдельно до Lifecycle Fix1.
-Lifecycle Fix2 добавил и подтвердил Windows regression tests для
-Reaper queue saturation/disconnect и Windows Job Object Supervisor:
-`supervisor_terminates_registered_worker_job` и
-`closing_worker_job_terminates_remaining_child_processes` прошли.
-Это автоматическое подтверждение поведения Supervisor на тестовых
-дочерних процессах; штатное закрытие GUI во время playback остаётся
-отдельным подтверждённым ручным сценарием.
+В работе находятся редактирование активного Cue без прерывания воспроизведения, собственные DSP-эффекты и маршрутизация FX, универсальное назначение MIDI-контроллеров, а также дополнительные функции Playlist и экспорта партитуры. Полный список приведён в [FEATURES.md](FEATURES.md).
 
-Cue creation toolbar пользователь визуально принял: блок кнопок теперь
-расположен по вертикальному центру относительно Notes for selected
-event. Выравнивание Default Stereo Pair остаётся минорной UI-задачей и
-отложено до завершения критических Stage. Положение Settings по Y
-пользователь согласился оставить без дальнейших изменений.
+### Известные ограничения
 
-TaSQ 0.9.1 планируется как **Preview Release**, а не как универсально
-подтверждённая production-stable версия.
+- При высокой нагрузке Dante Virtual Soundcard Legacy может замедлять воспроизведение при пяти и более одновременно звучащих Cue.
+- Sparse прошёл проверку в отдельных сценариях с DVS ASIO, однако это не является гарантией для всех Dante / ASIO-конфигураций и не заменяет проверку с физическим Dante-оборудованием.
+- Совместимость со всеми аудиоинтерфейсами, драйверами и конфигурациями каналов не гарантируется.
+- Текущая Preview-версия предназначена для Windows; macOS-версия не входит в её состав.
 
-Известные ограничения и незавершённые функции перечислены отдельно:
+Актуальные ограничения и рекомендации собраны в [KNOWN_ISSUES.md](KNOWN_ISSUES.md). Состояние реализованных и планируемых функций — в [FEATURES.md](FEATURES.md). История изменений — в [CHANGELOG.md](CHANGELOG.md).
 
--   [KNOWN_ISSUES.md](KNOWN_ISSUES.md) --- известные проблемы и
-    ограничения.
--   [FEATURES.md](FEATURES.md) --- что уже работает и что находится в
-    разработке.
--   [CHANGELOG.md](CHANGELOG.md) --- история изменений по версиям.
+### Перед использованием
 
-Legacy Rodio ранее показывал callback overload при высокой нагрузке
-Dante Virtual Soundcard. Sparse Runtime подключён к production ASIO
-endpoint mixer; пользователь подтвердил DVS ASIO tests с 1 / 4 / 5 / 6 /
-7 Cue и сохранение синхронизации. Предыдущие измерения включали до 24
-активных Sparse Cue. Это не гарантия для любого Dante / ASIO оборудования.
+1. Начните с копии проекта или отдельного тестового проекта.
+2. Проверьте аудиоинтерфейс, тип драйвера, частоту дискретизации, размер буфера и маршрутизацию.
+3. Проверьте GO, Stop, Pause / Resume, Loop и автоматизацию на конфигурации, которая будет использоваться на площадке.
+4. Храните резервные копии проектов.
+5. Не используйте Preview-сборку как единственную систему воспроизведения ответственного мероприятия без предварительной проверки на целевом оборудовании.
 
-Stage 4.3b5 Playback Engine Selector реализован. Пользовательская
-Windows-проверка после Compile Fix2 и Warning Cleanup прошла:
-379 passed, 0 failed, 2 ignored; fmt / check / clippy / build --- PASS.
-В `logs(2).zip` зафиксирован запуск Sparse на DVS ASIO (128 каналов) и
-TASCAM US-366 ASIO (6 каналов). Попытка запуска Sparse через DirectSound
-была намеренным тестом; отказ с сообщением о необходимости ASIO является
-ожидаемым. Sparse на текущей Windows-версии поддерживает только ASIO,
-Legacy остаётся доступным для текущих Windows backends, скрытого
-переключения Sparse → Legacy нет.
+### Сообщить о проблеме
 
-Отдельная физическая Dante receiver регрессия не подтверждена DVS
-software endpoint логами. Не заявлять универсальную производительность
-на любых конфигурациях; аппаратные тесты Legacy ограничивать известной
-границей до 4 Cue, нагрузку выше 4 проверять на Sparse.
+При описании проблемы укажите версию TaSQ и Windows, модель и драйвер аудиоинтерфейса, частоту дискретизации, размер буфера, число выходных каналов, количество одновременно звучащих Cue и шаги для повторения. Диагностические материалы прикладывайте только после удаления личных данных, локальных путей и конфиденциального содержимого проектов.
 
-Stage 4.3b3 Atomic PlayBatch принят. Stage 4.3b4 Lifecycle Fix1 / Fix2
-функционально принят после Windows validation: 376 passed, 0 failed,
-2 ignored; Reaper / Sparse Bridge / Worker Supervisor focused tests ---
-4/4, 7/7 и 4/4; `cargo check` и `cargo build` --- PASS. Более поздний
-общий Warning Cleanup прогон на актуальной рабочей копии завершился
-без Clippy warnings. ASIO Recovery One-Shot Probe прошёл пользовательскую
-проверку на DVS и TASCAM. Stage 4.3b5 selector прошёл Windows validation;
-отдельно остаётся физическая Dante receiver регрессия. Stage 4.2b1,
-4.2b2 и 4.2b3 ранее прошли пользовательские Windows-проверки.
-Stage 4.2b4 --- test-only Lifecycle & Stress Testing --- также принят
-после Windows-проверки: Renderer --- 9/9; Ownership --- 15/15; Reaper
---- 7/7; Runtime Pump --- 13/13; Runtime Contract --- 19/19; Sparse
-Mixer --- 11 passed, 1 intentionally ignored. Эти этапы остаются
-архитектурными / regression этапами и не добавляют отдельные пользовательские
-controls.
+### Лицензия и распространение
 
-Stage 4.3a --- test-only Sparse Cue Control Bridge --- принят после
-пользовательской Windows-проверки Fix1: Reaper acknowledgement test
-прошёл 20/20 последовательных запусков; Ownership --- 15/15; полная
-suite --- 342 passed, 0 failed, 2 intentionally ignored. `cargo check` и
-`cargo build` завершились успешно. Этап проверяет control contract для
-будущего Sparse Renderer, но остаётся test-only: production Audio Engine
-и обычное воспроизведение не менялись.
+Использование и распространение регулируются лицензией, размещённой в репозитории. Если файл лицензии отсутствует, не следует считать исходный код свободным для использования, изменения или распространения.
 
-### Future Roadmap
+---
 
-Planned work includes native cross-platform DSP effects (Reverb, Delay,
-Compressor, Parametric Equalizer, Gate, and Limiter); Cue and Master Bus Insert / Send /
-Return routing; Reverb/Delay tails that continue after a source Cue
-reaches natural EOF; and a controller-independent MIDI Map Mode for
-faders, knobs, buttons, commands, and effect parameters. The design is
-not tied to a specific controller brand. Gated Reverb and MIDI panning
-are outside the current scope. These features are not available in
-Preview 0.9.1.
+## English version
 
-### Before Using TaSQ
+**TaSQ** is an application for controlling audio cues, groups, and playback sequences in theatre, concerts, and other live events.
 
-1.  Start with a test project.
-2.  Verify your audio interface, driver, sample rate, buffer size, and
-    routing.
-3.  Test GO, Stop, Pause / Resume, Loop, and automation.
-4.  Keep backup copies of your projects.
-5.  Do not use a Preview build as the sole playback system for a
-    critical show without testing it on the exact target configuration.
+- **Version:** `0.9.1 Preview`
+- **Platform:** Windows x64
+- **Status:** Preview release; compatibility depends on the audio hardware and drivers.
 
-Testing selected audio interfaces does not guarantee compatibility with
-every device or driver version.
+### Main features
 
-### Reporting an Issue
+- Create and manage Audio Cues, groups, and playback sequences.
+- Normal, Playlist, All Cues, and Timeline modes; Auto-Continue and Auto-Follow.
+- Simultaneous playback of multiple Audio Cues, Loop, Pause / Resume, Stop, and StopFade.
+- Volume, Cue Trim, routing, Speed / Pitch, and Volume Automation controls.
+- Two playback engines: Legacy (Rodio) and Sparse Runtime.
+- MIDI Output and OSC Output.
+- Separate playback-engine preferences for the application and each project.
 
-When reporting a problem, please include:
+### Playback engines
 
--   TaSQ and Windows versions;
--   audio interface model and driver version;
--   driver type: ASIO, WASAPI, or DirectSound;
--   sample rate, buffer size, and output channel count;
--   number of simultaneously playing Audio Cues;
--   steps required to reproduce the issue;
--   TaSQ diagnostic logs, if available.
+**Legacy (Rodio)** supports the Windows audio backends available in the current build: ASIO, WASAPI, and DirectSound.
 
-Do not publish confidential show files, personal information, or audio
-materials that you do not have permission to distribute.
+**Sparse Runtime** is designed for multichannel playback and currently supports ASIO only on Windows. It does not silently fall back to Legacy if initialization fails. The playback engine can be changed only after all Cues have stopped.
 
-### License and Distribution
+The application setting defines the default engine. Each project stores its own selection and restores it when reopened.
 
-Use and distribution are governed by the license published in the
-repository. If no license file is present, do not assume that the source
-code may be freely used, modified, or redistributed.
+### Development
+
+Work in progress includes live editing of a playing Cue, native DSP effects and FX routing, generic MIDI controller mapping, and additional Playlist and score-export features. See [FEATURES.md](FEATURES.md) for the current list.
+
+### Known limitations
+
+- Under high Dante Virtual Soundcard load, Legacy may slow down when five or more Cues are sounding simultaneously.
+- Sparse has passed selected DVS ASIO scenarios, but this does not guarantee operation with every Dante / ASIO configuration or replace testing with physical Dante hardware.
+- Compatibility with every audio interface, driver, and channel configuration is not guaranteed.
+- This Preview version targets Windows; a macOS version is not included.
+
+Current limitations and recommendations are listed in [KNOWN_ISSUES.md](KNOWN_ISSUES.md). The status of implemented and planned features is in [FEATURES.md](FEATURES.md). Version history is in [CHANGELOG.md](CHANGELOG.md).
+
+### Before using TaSQ
+
+1. Start with a copy of your project or a separate test project.
+2. Check the audio interface, driver type, sample rate, buffer size, and routing.
+3. Test GO, Stop, Pause / Resume, Loop, and automation with the configuration intended for the venue.
+4. Keep backup copies of your projects.
+5. Do not rely on a Preview build as the only playback system for a critical show until it has been tested on the target hardware.
+
+### Reporting an issue
+
+Include the TaSQ and Windows versions, audio-interface model and driver, sample rate, buffer size, output-channel count, number of simultaneously sounding Cues, and reproduction steps. Attach diagnostic material only after removing personal data, local paths, and confidential project content.
+
+### License and distribution
+
+Use and distribution are governed by the license published in the repository. If no license file is present, do not assume that the source code may be freely used, modified, or redistributed.

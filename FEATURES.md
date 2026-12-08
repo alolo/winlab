@@ -1,394 +1,123 @@
-# TaSQ --- возможности и состояние функций
-
-**Язык / Language:** Русский ниже · English follows
+# TaSQ — возможности и состояние функций
 
 ## Русская версия
 
-Этот документ описывает состояние функций TaSQ для пользователей.
-Отметка о проверке означает, что функция проходила испытания в
-конкретных сценариях. Она не является гарантией работы на любом
-компьютере, аудиоинтерфейсе или драйвере.
-
-### 1. Реализовано и проверено в отдельных сценариях
-
-#### Управление Cue и группами
-
--   [x] Создание и воспроизведение Audio Cue.
--   [x] Работа с группами событий.
--   [x] Режимы Normal, Playlist, All Cues и Timeline.
--   [x] Auto-Continue и Auto-Follow на событиях Group в проверенных
-    режимах.
--   [x] Выделение следующего события, которое оператор должен запустить
-    вручную, после автоматической цепочки группы.
--   [x] Сохранение и повторное открытие тестовых проектов.
--   [x] Stop отдельной Cue и Stop All.
-
-#### Аудиовоспроизведение
-
--   [x] Одновременное воспроизведение нескольких Audio Cue.
--   [x] Infinite Loop для аудиособытий.
--   [x] Pause / Resume для отдельных событий и нескольких событий.
--   [x] StopFade для плавной остановки; отсутствие слышимых щелчков
-    подтверждено пользователем в проверенных тестах.
--   [x] Volume Automation во время воспроизведения.
--   [x] Time/Pitch и автоматизация в проверенных сценариях.
--   [x] Изменение маршрутизации и уровней во время воспроизведения в
-    проверенных сценариях.
--   [x] Глобальная громкость Master Volume с целочисленной шкалой
-    0--100%.
--   [x] Индивидуальный уровень Cue Trim в dB.
-
-#### MIDI и OSC
-
--   [x] MIDI Output проверен на Allen & Heath dLive S5000 + DM32.
--   [x] OSC Output проверен с Resolume Arena.
-
-#### Аудиодрайверы и оборудование
-
-В пользовательских тестах использовались ASIO, WASAPI и DirectSound, а
-также несколько аудиоинтерфейсов, включая Focusrite Scarlett 2i2, TASCAM
-US-4x4, TASCAM US-366, Sound Blaster Omni, Gigaport EX и Dante Virtual
-Soundcard.
-
-Наличие устройства в списке тестирования не означает, что все его
-режимы, драйверы и конфигурации полностью проверены.
-
-#### Длительный тест Loop
-
-В одном из длительных тестов одновременно воспроизводились 12 Audio Cue
-на TASCAM US-366 ASIO при 48 kHz и буфере 256 frames. Продолжительность
-составила около 4 часов 23 минут. В логах зафиксированы 764 общие
-границы Loop на каждую Cue; application-level PCM prefetch underruns и
-callback over-budget события в этом тесте не зарегистрированы.
-
-Это результат конкретного теста, а не гарантия аналогичной
-производительности на любой системе.
-
-### 2. В разработке
-
-Следующие возможности не следует считать доступными в текущей
-Preview-сборке:
-
--   \[\~\] **Windows Audio Device Recovery monitor** --- событийное
-    обновление реестра через `IMMNotificationClient`; двухсекундный
-    reconnect polling удалён, 60-секундный fallback сохранён. Runtime
-    Worker health отображается красной рамкой для Audio Cue проблемного
-    endpoint, даже если виртуальный ASIO endpoint остаётся `Available`.
-    Пользователь подтвердил ручное восстановление TASCAM US-366 и
-    появление DVS error outline. Полная Windows suite после Runtime
-    Health Indicator Fix1: 369 passed, 0 failed, 2 ignored;
-    `cargo check` и `cargo build` прошли. ASIO Recovery One-Shot Probe
-    прошёл пользовательскую проверку на DVS и TASCAM: probe использует
-    точный stable endpoint ID, не сбрасывает исходный пяти-попыточный
-    budget и не переинициализирует ASIO host глобально.
-
--   [x] **Sparse Runtime / Production ASIO Bridge** --- production
-    playback интегрирован в Stage 4.3b2 и прошёл пользовательскую DVS ASIO
-    регрессию. Пользователь подтвердил Legacy / Sparse playback в
-    проверенных сценариях. Текущая Windows-сборка Sparse поддерживает
-    только ASIO; Legacy остаётся default. Скрытого fallback на Legacy нет.
--   [x] **Playback Engine Selector (Stage 4.3b5)** --- отдельные app
-    default и project engine preferences, ASIO capability gate и запрет
-    скрытого fallback реализованы. Пользовательский PowerShell log:
-    379 passed, 0 failed, 2 ignored; fmt / check / clippy / build PASS.
-    `logs(2).zip` подтверждает Sparse Runtime на DVS ASIO и TASCAM US-366
-    ASIO; DirectSound rejection был намеренным capability test.
--   [~] Физическая Dante receiver regression остаётся отдельной
-    аппаратной проверкой; DVS software endpoint не заменяет её.
-
--   [x] Stage 4.3b3 Atomic PlayBatch принят. Более поздняя текущая
-    Windows suite содержит regression tests для preflight и Sparse
-    generation replacement; отдельный аппаратный повтор этих сценариев
-    отмечать только при фактическом выполнении. **Масштабирование Routing:** 16
-    output destinations --- обязательный тестовый сценарий, а не
-    программный лимит. В Stage 4.2b3 синтетические тесты 16 / 32 / 64 /
-    128 destinations прошли; это не подтверждение аппаратной поддержки.
-    Искусственный предел в 16 выходов не планируется; фактическое число
-    определяется endpoint/backend.
-
--   [ ] **До 256 одновременно звучащих Audio Cue на одном endpoint** ---
-    целевой показатель будущего движка. Это не реализованный лимит
-    текущей версии и не ограничение общего количества Cue в проекте.
-    Одна Cue считается одним audio slot независимо от числа выходов, на
-    которые она маршрутизируется; число Cue slots не ограничивает
-    количество output destinations.
+Этот документ описывает доступные функции и возможности, которые ещё находятся в разработке. Проверка в отдельных конфигурациях не означает гарантированной совместимости со всеми компьютерами и аудиодрайверами.
 
--   [ ] **Межустройственная синхронизация** --- согласование
-    воспроизведения между независимыми аудиоустройствами.
+### Реализовано
 
--   [ ] **Playlist Random** --- случайный порядок воспроизведения Audio
-    Cue в Playlist Group.
+**Cue и группы**
 
--   [ ] **Playlist Group Infinite Loop** --- бесконечное повторение
-    содержимого Playlist Group.
-
--   [ ] **Crossfade в Playlist Group** --- плавный переход между
-    аудиособытиями.
-
--   [ ] **Undo / Redo** --- отмена и повтор изменений проекта.
-
--   [ ] **Live Cue Editing** --- runtime изменение Fade / Loop / Start / End;
-    Waveform Seek во время Playing должен продолжать воспроизведение.
-
--   [ ] **Automatic Silence Trim** --- автоматическое пропускание тишины
-    в начале и конце аудиофайла с возможностью включения и отключения.
-
--   [ ] **Windows file association** --- открытие проекта `.tsq` двойным
-    щелчком.
-
--   [ ] **Single Instance** --- передача открываемого проекта уже
-    запущенному экземпляру TaSQ.
-
--   [ ] **Улучшение Save as Bundle** --- единое имя папки проекта и
-    файла проекта.
-
--   [ ] **MIDI Time Code (MTC) Output Cue** --- отдельный тип события
-    для передачи MIDI Time Code внешним устройствам и программам.
-    Планируется поддержка Quarter Frame, Full Frame/Locate, выбора frame
-    rate и Timecode Offset. Точное поведение транспорта и границы первой
-    версии будут определены на этапе проектирования.
-
--   [ ] **Text Score / Cue Sheet Export** --- экспорт текстовой
-    партитуры проекта в PDF и DOCX.
-
--   [ ] **Custom Export Templates** --- редактирование пользовательских
-    шаблонов текстовой партитуры, включая выбор выводимых полей и
-    настройки оформления. Точный состав настроек будет определён при
-    проектировании.
-
--   [ ] **Native DSP Effects & Routing** --- собственные Reverb, Delay,
-    Compressor, Parametric Equalizer, Gate и Limiter; Cue Insert / Send / FX Return и Master
-    Insert / Send / Return. Reverb/Delay tails должны продолжать звучать
-    после естественного окончания исходной Cue. Gated Reverb не входит в
-    согласованный scope; обязательная зависимость от VST не планируется.
-
--   [ ] **Generic MIDI Learn / MIDI Map Mode** --- отдельный режим
-    назначения MIDI-сообщений на фейдеры, потенциометры, кнопки, команды
-    и параметры эффектов. Поддержка любого MIDI-контроллера, доступного
-    системе как MIDI input; конкретные типы сообщений и расширенная
-    обработка NRPN/RPN/SysEx будут определены при проектировании.
-    MIDI-панорамирование не планируется: физические выходы назначаются
-    через I/O Routing.
-
-### 3. Что пока не заявляется как доступная возможность
+- Создание, редактирование и воспроизведение Audio Cue.
+- Группы и режимы Normal, Playlist, All Cues и Timeline.
+- Auto-Continue и Auto-Follow, включая автоматические цепочки вложенных групп.
+- Сохранение проектов и повторное открытие с восстановлением настроек проекта.
+- Stop для отдельной Cue и Stop All.
 
--   Полноценная межустройственная синхронизация независимых
-    аудиоустройств.
--   Гарантированная работа любого количества Cue через Dante Virtual
-    Soundcard.
--   Универсальная гарантия производительности Sparse на любых Dante /
-    ASIO конфигурациях до завершения Stage 4.3b5 hardware regression.
--   MIDI Time Code (MTC) Output.
--   Экспорт Text Score / Cue Sheet в PDF и DOCX.
--   Редактирование пользовательских шаблонов Text Score.
--   Native DSP Effects и Cue/Master FX routing.
--   Generic MIDI Map Mode для параметров и элементов интерфейса.
--   macOS-версия.
-
-### 4. Как читать статусы
-
-  ---------------------------------------------------------------------
-  Статус                             Значение
-  ---------------------------------- ----------------------------------
-  Реализовано и проверено            Функция прошла указанные тестовые
-                                     сценарии
-
-  В разработке                       Функция запланирована или
-                                     находится в процессе реализации
-
-  Не заявляется                      Функция пока отсутствует либо её
-                                     работа не подтверждена
-  ---------------------------------------------------------------------
-
-Для известных ограничений и рекомендаций по тестированию см.
-[KNOWN_ISSUES.md](KNOWN_ISSUES.md).
-
-------------------------------------------------------------------------
-
-## English Version
-
-This document describes the user-facing status of TaSQ features. A
-checked item means that the feature has been tested in specific
-scenarios. It does not guarantee operation on every computer, audio
-interface, or driver.
-
-### 1. Implemented and Tested in Specific Scenarios
-
-#### Cue and Group Management
-
--   [x] Create and play Audio Cues.
--   [x] Work with cue groups.
--   [x] Normal, Playlist, All Cues, and Timeline modes.
--   [x] Group Auto-Continue and Auto-Follow in the tested modes.
--   [x] Select the next cue that requires manual operator action after a
-    group's automatic sequence.
--   [x] Save and reopen test projects.
--   [x] Stop an individual Cue and Stop All.
-
-#### Audio Playback
-
--   [x] Simultaneous playback of multiple Audio Cues.
--   [x] Infinite Loop for audio events.
--   [x] Pause / Resume for individual cues and multiple cues.
--   [x] StopFade for smooth stopping; the user reported no audible
-    clicks in the tested scenarios.
--   [x] Volume Automation during playback.
--   [x] Time/Pitch and automation in the tested scenarios.
--   [x] Routing and level changes during playback in the tested
-    scenarios.
--   [x] Global Master Volume with an integer 0--100% scale.
--   [x] Individual Cue Trim level in dB.
-
-#### MIDI and OSC
-
--   [x] MIDI Output tested with an Allen & Heath dLive S5000 + DM32.
--   [x] OSC Output tested with Resolume Arena.
-
-#### Audio Drivers and Hardware
-
-User testing included ASIO, WASAPI, and DirectSound, as well as several
-audio interfaces, including Focusrite Scarlett 2i2, TASCAM US-4x4,
-TASCAM US-366, Sound Blaster Omni, Gigaport EX, and Dante Virtual
-Soundcard.
-
-The presence of a device in this test list does not mean that every
-operating mode, driver, or configuration has been fully tested.
-
-#### Long-Duration Loop Test
-
-In one long-duration test, 12 Audio Cues played simultaneously on a
-TASCAM US-366 ASIO interface at 48 kHz with a 256-frame buffer. The test
-lasted approximately 4 hours and 23 minutes. Logs recorded 764 shared
-loop boundaries per Cue; no application-level PCM prefetch underruns or
-callback over-budget events were recorded during that test.
-
-This is a result from one specific test, not a guarantee of equivalent
-performance on every system.
-
-### 2. In Development
-
-The following features should not be considered available in the current
-Preview build:
-
--   \[\~\] **Windows Audio Device Recovery monitor** --- event-driven
-    registry refresh through `IMMNotificationClient`; the two-second
-    reconnect polling loop has been removed and the 60-second fallback
-    remains. Runtime Worker health is shown as a red Cue List outline
-    for Audio Cues routed to a failed endpoint, even when a virtual ASIO
-    endpoint remains enumerated as Available. The user manually
-    confirmed TASCAM US-366 recovery and DVS error indication. Full
-    Windows suite after Runtime Health Indicator Fix1: 369 passed, 0
-    failed, 2 ignored; `cargo check` and `cargo build` passed. Automatic
-    DVS recovery after the five attempts are exhausted remains open. A
-    one-shot Worker-open probe after every completed registry scan is
-    prepared, including unchanged snapshots, manual Refresh Devices, and
-    the 60-second fallback. It uses the exact stable endpoint ID, does
-    not reset the original five-attempt budget, and does not globally
-    reinitialize the ASIO host. Windows tests and manual verification of
-    this new patch are pending.
-
--   [x] **Sparse Runtime / Production ASIO Bridge** --- production
-    playback and Legacy / Sparse selection are implemented. The current
-    Windows build supports Sparse only on ASIO; hidden fallback is
-    prohibited. The user's latest Windows validation passed 379 tests
-    (0 failed, 2 ignored), fmt / check / clippy / build. Logs confirm
-    Sparse Runtime on DVS ASIO and TASCAM US-366 ASIO; the DirectSound
-    rejection was an intentional capability test.
--   [~] Physical Dante receiver regression remains a separate hardware
-    check; DVS software endpoint testing does not replace it.
-
--   [ ] **Up to 256 simultaneously active Audio Cues on one endpoint**
-    --- a target for the future engine. This is not an implemented limit
-    in the current version and does not limit the total number of Cues
-    in a project. One Cue occupies one audio slot regardless of how many
-    output destinations it uses; Cue-slot capacity does not cap routing
-    fan-out.
-
--   [ ] **Inter-device synchronization** --- synchronization of playback
-    across independent audio devices.
-
--   [ ] **Playlist Random** --- randomized Audio Cue order in a Playlist
-    Group.
-
--   [ ] **Playlist Group Infinite Loop** --- repeat the contents of a
-    Playlist Group indefinitely.
-
--   [ ] **Playlist Crossfade** --- smooth transitions between audio
-    events.
-
--   [ ] **Undo / Redo** --- undo and restore project edits.
-
--   [ ] **Live Cue Editing** --- runtime Fade / Loop / Start / End changes;
-    Waveform Seek while Playing must continue playback from the selected position.
-
--   [ ] **Automatic Silence Trim** --- automatically skip silence at the
-    beginning and end of an audio file, with an enable/disable setting.
-
--   [ ] **Windows file association** --- open a `.tsq` project by
-    double-clicking it.
-
--   [ ] **Single Instance** --- pass an opened project to an already
-    running TaSQ instance.
-
--   [ ] **Improved Save as Bundle** --- use the same name for the
-    project folder and project file.
-
--   [ ] **MIDI Time Code (MTC) Output Cue** --- a dedicated cue type for
-    sending MIDI Time Code to external devices and applications. Planned
-    scope includes Quarter Frame, Full Frame/Locate, frame-rate
-    selection, and Timecode Offset. Transport behavior and the exact
-    scope of the first implementation will be defined during design.
-
--   [ ] **Text Score / Cue Sheet Export** --- export the project's text
-    score to PDF and DOCX.
-
--   [ ] **Custom Export Templates** --- edit user-defined text-score
-    templates, including selected output fields and formatting options.
-    The exact settings will be defined during design.
-
--   [ ] **Native DSP Effects & Routing** --- built-in Reverb, Delay,
-    Compressor, Parametric Equalizer, Gate, and Limiter; Cue Insert / Send / FX Return and
-    Master Insert / Send / Return. Reverb/Delay tails should continue
-    after the source Cue reaches natural EOF. Gated Reverb is outside
-    the agreed scope; a VST dependency is not planned for the initial
-    native-effects implementation.
-
--   [ ] **Generic MIDI Learn / MIDI Map Mode** --- a dedicated mapping
-    mode for assigning MIDI messages to faders, knobs, buttons,
-    commands, and effect parameters. It should work with any controller
-    exposed by the system as a MIDI input device. The exact message
-    matrix and advanced NRPN/RPN/SysEx handling will be defined during
-    design. MIDI panning is not planned: physical output assignment
-    remains in I/O Routing.
-
-### 3. Features Not Currently Available
-
--   Full synchronization between independent audio devices.
--   Guaranteed operation with any number of Cues through Dante Virtual
-    Soundcard.
--   A universal Sparse performance guarantee across all Dante / ASIO
-    configurations before Stage 4.3b5 hardware regression is complete.
--   MIDI Time Code (MTC) Output.
--   Text Score / Cue Sheet export to PDF and DOCX.
--   Editing custom Text Score templates.
--   Native DSP Effects and Cue/Master FX routing.
--   Generic MIDI Map Mode for parameters and UI controls.
--   macOS version.
-
-### 4. Status Definitions
-
-  ---------------------------------------------------------------------
-  Status                             Meaning
-  ---------------------------------- ----------------------------------
-  Implemented and tested             The feature passed the listed test
-                                     scenarios
-
-  In development                     The feature is planned or
-                                     currently being implemented
-
-  Not available                      The feature is not present or its
-                                     operation has not been verified
-  ---------------------------------------------------------------------
-
-For known limitations and testing recommendations, see
-[KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+**Аудиовоспроизведение**
+
+- Одновременное воспроизведение нескольких Audio Cue.
+- Loop для аудиособытий, Pause / Resume и StopFade.
+- Master Volume, Cue Trim, Volume Automation, Speed / Pitch.
+- Изменение маршрутизации и выходных уровней во время воспроизведения.
+- Выбор Legacy (Rodio) или Sparse Runtime. Настройка движка сохраняется отдельно для приложения и каждого проекта.
+- Восстановление аудиоустройств и индикация проблем endpoint в проверенных конфигурациях.
+
+**MIDI и OSC**
+
+- MIDI Output проверен с Allen & Heath dLive S5000 + DM32.
+- OSC Output проверен с Resolume Arena.
+- MIDI Learn для основных транспортных и навигационных команд.
+
+**Проверенные конфигурации**
+
+В отдельных испытаниях использовались ASIO, WASAPI и DirectSound, а также Focusrite Scarlett 2i2, TASCAM US-4x4, TASCAM US-366, Sound Blaster Omni, Gigaport EX и Dante Virtual Soundcard. Sparse Runtime проверялся через DVS ASIO и TASCAM US-366 ASIO. Это перечень проверенных конфигураций, а не гарантия совместимости со всеми режимами этих устройств.
+
+Длительный тест Loop проведён на TASCAM US-366 ASIO: 12 одновременно звучащих Cue, 48 kHz, буфер 256 frames, около 4 часов 23 минут.
+
+### В разработке и планах
+
+- **Live Cue Editing:** изменение Fade In / Fade Out, Loop, Loop Region, Loop Count и границ Start / End во время воспроизведения; Seek в Waveform без остановки активной Cue.
+- **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Parametric Equalizer, Gate и Limiter; Cue и Master Insert / Send / Return; сохранение хвостов Reverb / Delay после завершения исходной Cue.
+- **Generic MIDI Learn / MIDI Map Mode:** назначение MIDI-сообщений на фейдеры, потенциометры, кнопки, команды и параметры эффектов независимо от производителя контроллера.
+- **Playlist:** случайный порядок, бесконечный цикл группы и Crossfade между аудиособытиями.
+- Undo / Redo.
+- Синхронизация между независимыми аудиоустройствами.
+- Automatic Silence Trim.
+- MIDI Time Code (MTC) Output Cue.
+- Экспорт Text Score / Cue Sheet в PDF и DOCX, настройка шаблонов экспорта.
+- Интеграция с Windows: открытие `.tsq` двойным щелчком и передача проекта уже запущенному экземпляру.
+- Дополнительные улучшения Save as Bundle.
+
+Цель дальнейшего развития движка — поддержка до 256 одновременно звучащих Audio Cue на одном endpoint. Это целевой показатель, а не заявленная возможность текущей Preview-версии.
+
+### Не входит в текущую Preview-версию
+
+- macOS-версия.
+- Полная синхронизация независимых аудиоустройств.
+- Универсальная гарантия производительности для любого количества Cue и любой Dante / ASIO-конфигурации.
+- Перечисленные выше DSP-эффекты, универсальный MIDI Map Mode и функции, отмеченные как находящиеся в разработке.
+
+Подробные ограничения приведены в [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+
+---
+
+## English version
+
+This document describes available features and capabilities that are still in development. Testing with selected configurations does not guarantee compatibility with every computer or audio driver.
+
+### Implemented
+
+**Cues and groups**
+
+- Create, edit, and play Audio Cues.
+- Cue groups and Normal, Playlist, All Cues, and Timeline modes.
+- Auto-Continue and Auto-Follow, including automatic sequences in nested groups.
+- Save projects and reopen them with project settings restored.
+- Stop an individual Cue and Stop All.
+
+**Audio playback**
+
+- Simultaneous playback of multiple Audio Cues.
+- Loop for audio events, Pause / Resume, and StopFade.
+- Master Volume, Cue Trim, Volume Automation, and Speed / Pitch.
+- Live routing and output-level changes during playback.
+- Legacy (Rodio) and Sparse Runtime selection. The engine preference is stored separately for the application and each project.
+- Audio-device recovery and endpoint issue indication in selected configurations.
+
+**MIDI and OSC**
+
+- MIDI Output tested with Allen & Heath dLive S5000 + DM32.
+- OSC Output tested with Resolume Arena.
+- MIDI Learn for core transport and navigation commands.
+
+**Tested configurations**
+
+Selected tests used ASIO, WASAPI, and DirectSound, as well as Focusrite Scarlett 2i2, TASCAM US-4x4, TASCAM US-366, Sound Blaster Omni, Gigaport EX, and Dante Virtual Soundcard. Sparse Runtime was tested through DVS ASIO and TASCAM US-366 ASIO. This is a list of tested configurations, not a compatibility guarantee for every mode of these devices.
+
+A long-duration Loop test used TASCAM US-366 ASIO: 12 simultaneously sounding Cues, 48 kHz, a 256-frame buffer, and approximately 4 hours 23 minutes.
+
+### In development and planned
+
+- **Live Cue Editing:** change Fade In / Fade Out, Loop, Loop Region, Loop Count, and Start / End boundaries during playback; seek in Waveform without stopping the active Cue.
+- **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Parametric Equalizer, Gate, and Limiter; Cue and Master Insert / Send / Return; Reverb / Delay tails that continue after the source Cue ends.
+- **Generic MIDI Learn / MIDI Map Mode:** map MIDI messages to faders, knobs, buttons, commands, and effect parameters, independently of controller brand.
+- **Playlist:** random playback order, infinite group loop, and crossfade between audio events.
+- Undo / Redo.
+- Synchronization between independent audio devices.
+- Automatic Silence Trim.
+- MIDI Time Code (MTC) Output Cue.
+- Text Score / Cue Sheet export to PDF and DOCX, with editable export templates.
+- Windows integration: open `.tsq` files by double-clicking and pass projects to an already running instance.
+- Further Save as Bundle improvements.
+
+A long-term engine target is support for up to 256 simultaneously sounding Audio Cues on one endpoint. This is a development target, not a capability claimed for the current Preview version.
+
+### Not included in the current Preview version
+
+- macOS version.
+- Full synchronization between independent audio devices.
+- A universal performance guarantee for any number of Cues or any Dante / ASIO configuration.
+- The DSP effects, generic MIDI Map Mode, and other features listed above as in development.
+
+See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for detailed limitations.
