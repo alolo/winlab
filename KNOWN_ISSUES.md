@@ -2,7 +2,7 @@
 
 ## Русская версия
 
-Этот документ содержит актуальные ограничения Preview 0.9.1. Список обновляется по мере развития программы.
+Этот документ содержит актуальные ограничения Preview 0.9.2. Список обновляется по мере развития программы.
 
 ### 1. Высокая нагрузка Dante Virtual Soundcard
 
@@ -47,7 +47,7 @@ Volume, Volume Automation, Speed / Pitch и routing / output gain можно и�
 
 ## English version
 
-This document lists the current limitations of Preview 0.9.1. It is updated as the application evolves.
+This document lists the current limitations of Preview 0.9.2. It is updated as the application evolves.
 
 ### 1. High Dante Virtual Soundcard load
 

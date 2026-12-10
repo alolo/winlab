@@ -4,7 +4,7 @@
 
 **TaSQ** — программа для управления аудиособытиями (Cue), группами и последовательностями воспроизведения на театральных, концертных и других live-мероприятиях.
 
-- **Версия:** `0.9.1 Preview`
+- **Версия:** `0.9.2 Preview`
 - **Платформа:** Windows x64
 - **Статус:** предварительная версия; совместимость зависит от аудиооборудования и драйверов.
 
@@ -17,6 +17,9 @@
 - Два аудиодвижка: Legacy (Rodio) и Sparse Runtime.
 - MIDI Output и OSC Output.
 - Сохранение выбора аудиодвижка отдельно для приложения и каждого проекта.
+- Индивидуальный выбор выходного устройства для Audio Cue.
+- Событийное обнаружение аудиоустройств, индикация проблем endpoint и восстановление в проверенных конфигурациях.
+- MIDI Learn для основных транспортных и навигационных команд.
 
 ### Аудиодвижки
 
@@ -61,7 +64,7 @@
 
 **TaSQ** is an application for controlling audio cues, groups, and playback sequences in theatre, concerts, and other live events.
 
-- **Version:** `0.9.1 Preview`
+- **Version:** `0.9.2 Preview`
 - **Platform:** Windows x64
 - **Status:** Preview release; compatibility depends on the audio hardware and drivers.
 
@@ -74,6 +77,9 @@
 - Two playback engines: Legacy (Rodio) and Sparse Runtime.
 - MIDI Output and OSC Output.
 - Separate playback-engine preferences for the application and each project.
+- Per-Cue output-device selection.
+- Event-driven audio-device detection, endpoint issue indicators, and recovery in selected configurations.
+- MIDI Learn for core transport and navigation commands.
 
 ### Playback engines
 

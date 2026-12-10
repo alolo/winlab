@@ -454,7 +454,7 @@ fn write_persistent_cache(
     }
 
     let write_count = DISK_CACHE_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-    if write_count % 32 == 0 {
+    if write_count.is_multiple_of(32) {
         prune_persistent_cache(parent);
     }
     Ok(true)

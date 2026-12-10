@@ -10960,8 +10960,9 @@ impl TheatreShowCueApp {
                             let master = master_volume_linear_gain(self.master_vol);
                             let mut volume_update = None;
                             let mut time_pitch_update = None;
+                            let mut playback_fade_update = None;
                             if let Some(cue) = self.cue_list.find_mut(id) {
-                                let (volume_changed, time_pitch_changed) =
+                                let (volume_changed, time_pitch_changed, fade_settings_changed) =
                                     Inspector::show_playback(ui, cue);
                                 if volume_changed {
                                     volume_update = Some(cue.volume * master);
@@ -10969,12 +10970,35 @@ impl TheatreShowCueApp {
                                 if time_pitch_changed {
                                     time_pitch_update = Some(cue.time_pitch.clone());
                                 }
+                                if fade_settings_changed && cue.is_active() {
+                                    playback_fade_update = Some((
+                                        cue.fade_in_secs,
+                                        cue.fade_out_secs,
+                                        cue.fade_curve,
+                                        cue.custom_fade_points.clone(),
+                                    ));
+                                }
                             }
                             if let Some(volume) = volume_update {
                                 self.audio.send(AudioCommand::SetVolume(id, volume));
                             }
                             if let Some(settings) = time_pitch_update {
                                 self.audio.send(AudioCommand::SetTimePitch { id, settings });
+                            }
+                            if let Some((
+                                fade_in_secs,
+                                fade_out_secs,
+                                fade_curve,
+                                custom_fade_points,
+                            )) = playback_fade_update
+                            {
+                                self.audio.send(AudioCommand::SetPlaybackFade {
+                                    id,
+                                    fade_in_secs,
+                                    fade_out_secs,
+                                    fade_curve,
+                                    custom_fade_points,
+                                });
                             }
                         } else {
                             ui.label(
@@ -12393,7 +12417,9 @@ impl eframe::App for TheatreShowCueApp {
         self.performance_monitor
             .record_gui_update(gui_update_elapsed);
         if gui_update_elapsed >= Duration::from_millis(33)
-            && SLOW_GUI_UPDATE_LOG_COUNTER.fetch_add(1, Ordering::Relaxed) % 30 == 0
+            && SLOW_GUI_UPDATE_LOG_COUNTER
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(30)
         {
             warn!(
                 "GUI update exceeded 30 FPS frame budget: {:.2} ms; cues={}, active_cues={}, pending_triggers={}",

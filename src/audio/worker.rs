@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-pub(crate) const WORKER_PROTOCOL_VERSION: u32 = 6;
+pub(crate) const WORKER_PROTOCOL_VERSION: u32 = 7;
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const WORKER_FORCE_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -353,6 +353,13 @@ enum WorkerCommand {
     SetTimePitch {
         id: Uuid,
         settings: TimePitchSettings,
+    },
+    SetPlaybackFade {
+        id: Uuid,
+        fade_in_secs: f64,
+        fade_out_secs: f64,
+        fade_curve: FadeCurve,
+        custom_fade_points: Vec<[f32; 2]>,
     },
     Fade {
         id: Uuid,
@@ -1319,7 +1326,7 @@ pub(crate) fn spawn_audio_worker(
                     other => other,
                 };
 
-                // Preserve ordering around Stop/Fade/volume/configuration commands.
+                // Preserve ordering around Stop, dynamic Fade, Playback Fade, volume and configuration commands.
                 // Consecutive Play commands inside the explicit transaction remain
                 // one batch; a non-Play command forms a deliberate boundary.
                 if let Some((transaction_id, cues)) = launch_batch.take_pending() {
@@ -1421,6 +1428,19 @@ pub(crate) fn spawn_audio_worker(
                     AudioCommand::SetTimePitch { id, settings } => {
                         WorkerCommand::SetTimePitch { id, settings }
                     }
+                    AudioCommand::SetPlaybackFade {
+                        id,
+                        fade_in_secs,
+                        fade_out_secs,
+                        fade_curve,
+                        custom_fade_points,
+                    } => WorkerCommand::SetPlaybackFade {
+                        id,
+                        fade_in_secs,
+                        fade_out_secs,
+                        fade_curve,
+                        custom_fade_points,
+                    },
                     AudioCommand::Fade {
                         id,
                         target_volume,
@@ -3373,6 +3393,29 @@ pub(crate) fn run_audio_worker_manager(
                     .unwrap_or_else(|| global_key.clone());
                 send_to_worker(&workers, &key, AudioCommand::SetTimePitch { id, settings });
             }
+            Ok(AudioCommand::SetPlaybackFade {
+                id,
+                fade_in_secs,
+                fade_out_secs,
+                fade_curve,
+                custom_fade_points,
+            }) => {
+                let key = cue_owners
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| global_key.clone());
+                send_to_worker(
+                    &workers,
+                    &key,
+                    AudioCommand::SetPlaybackFade {
+                        id,
+                        fade_in_secs,
+                        fade_out_secs,
+                        fade_curve,
+                        custom_fade_points,
+                    },
+                );
+            }
             Ok(AudioCommand::Fade {
                 id,
                 target_volume,
@@ -4657,6 +4700,22 @@ fn handle_worker_command(
             engine.send(AudioCommand::SetTimePitch { id, settings });
             None
         }
+        WorkerCommand::SetPlaybackFade {
+            id,
+            fade_in_secs,
+            fade_out_secs,
+            fade_curve,
+            custom_fade_points,
+        } => {
+            engine.send(AudioCommand::SetPlaybackFade {
+                id,
+                fade_in_secs,
+                fade_out_secs,
+                fade_curve,
+                custom_fade_points,
+            });
+            None
+        }
         WorkerCommand::Fade {
             id,
             target_volume,
@@ -4865,6 +4924,41 @@ mod protocol_tests {
         let encoded = serde_json::to_string(&command).expect("command serializes");
         let decoded: WorkerCommand = serde_json::from_str(&encoded).expect("command deserializes");
         assert!(matches!(decoded, WorkerCommand::Play { generation: 7, .. }));
+    }
+
+    #[test]
+    fn worker_playback_fade_command_round_trips() {
+        let id = Uuid::new_v4();
+        let command = WorkerCommand::SetPlaybackFade {
+            id,
+            fade_in_secs: 1.25,
+            fade_out_secs: 2.5,
+            fade_curve: FadeCurve::Custom,
+            custom_fade_points: vec![[0.0, 0.0], [0.35, 0.2], [1.0, 1.0]],
+        };
+
+        let encoded = serde_json::to_string(&command).expect("command serializes");
+        let decoded: WorkerCommand = serde_json::from_str(&encoded).expect("command deserializes");
+
+        match decoded {
+            WorkerCommand::SetPlaybackFade {
+                id: decoded_id,
+                fade_in_secs,
+                fade_out_secs,
+                fade_curve,
+                custom_fade_points,
+            } => {
+                assert_eq!(decoded_id, id);
+                assert_eq!(fade_in_secs, 1.25);
+                assert_eq!(fade_out_secs, 2.5);
+                assert_eq!(fade_curve, FadeCurve::Custom);
+                assert_eq!(
+                    custom_fade_points,
+                    vec![[0.0, 0.0], [0.35, 0.2], [1.0, 1.0]]
+                );
+            }
+            _ => panic!("expected SetPlaybackFade command"),
+        }
     }
 
     #[test]

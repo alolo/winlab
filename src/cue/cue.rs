@@ -600,6 +600,43 @@ impl FadeCurve {
         let local_t = ((t - previous[0]) / span).clamp(0.0, 1.0);
         (previous[1] + (1.0 - previous[1]) * local_t).clamp(0.0, 1.0)
     }
+
+    /// Evaluate the playback Fade In envelope from elapsed time within the current pass.
+    pub fn playback_fade_in_gain(
+        &self,
+        elapsed_secs: f64,
+        duration_secs: f64,
+        points: &[[f32; 2]],
+    ) -> f32 {
+        if !duration_secs.is_finite() || duration_secs <= 0.0 {
+            return 1.0;
+        }
+        let progress = if elapsed_secs.is_finite() {
+            (elapsed_secs / duration_secs).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        self.apply_with_points(progress, points)
+    }
+
+    /// Evaluate the playback Fade Out envelope from the remaining time to the current pass boundary.
+    /// This intentionally evaluates curve(remaining / duration), matching AudioEngine.
+    pub fn playback_fade_out_gain(
+        &self,
+        remaining_secs: f64,
+        duration_secs: f64,
+        points: &[[f32; 2]],
+    ) -> f32 {
+        if !duration_secs.is_finite() || duration_secs <= 0.0 {
+            return 1.0;
+        }
+        let progress = if remaining_secs.is_finite() {
+            (remaining_secs / duration_secs).clamp(0.0, 1.0) as f32
+        } else {
+            1.0
+        };
+        self.apply_with_points(progress, points)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
@@ -920,6 +957,68 @@ impl Cue {
         }
     }
 
+    /// Maximum Playback Fade duration for this Cue. For an active Loop, the
+    /// shortest traversed pass is used so each pass can complete its envelope.
+    /// A 60-second fallback is retained only while media duration is unknown.
+    pub fn playback_fade_duration_limit_secs(&self) -> f64 {
+        let duration = if self.duration_secs.is_finite() && self.duration_secs > 0.0 {
+            self.duration_secs
+        } else {
+            0.0
+        };
+        let explicit_end = self.end_secs.filter(|end| end.is_finite() && *end > 0.0);
+        let loop_is_active = self.loop_region.enabled
+            && (self.loop_region.count == -1 || self.loop_region.count > 1);
+        let configured_loop_end = self.loop_region.end_secs;
+        let fallback_end = if loop_is_active
+            && configured_loop_end.is_finite()
+            && configured_loop_end > self.loop_region.start_secs
+        {
+            configured_loop_end
+        } else {
+            60.0
+        };
+        let media_end = if duration > 0.0 {
+            duration
+        } else {
+            explicit_end.unwrap_or(fallback_end)
+        };
+        let effective_end = explicit_end.unwrap_or(media_end).min(media_end).max(0.0);
+        let start = if self.start_secs.is_finite() {
+            self.start_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let cue_span = (effective_end - start).max(0.0);
+
+        if !loop_is_active || cue_span <= 0.0 {
+            return if duration > 0.0 || explicit_end.is_some() {
+                cue_span
+            } else {
+                60.0
+            };
+        }
+
+        let loop_start = if self.loop_region.start_secs.is_finite() {
+            self.loop_region.start_secs.max(0.0).min(effective_end)
+        } else {
+            0.0
+        };
+        let loop_end = if configured_loop_end.is_finite() && configured_loop_end > loop_start {
+            configured_loop_end.min(effective_end)
+        } else {
+            effective_end
+        };
+        let repeat_pass = (loop_end - loop_start).max(0.0);
+        let first_pass = (loop_end - start).max(0.0);
+
+        if repeat_pass > 0.0 && first_pass > 0.0 {
+            cue_span.min(repeat_pass).min(first_pass)
+        } else {
+            cue_span
+        }
+    }
+
     pub fn progress(&self) -> f32 {
         let eff_end = self.effective_end_secs();
         let span = (eff_end - self.start_secs).max(0.001);
@@ -967,6 +1066,65 @@ mod fade_status_tests {
         assert_eq!(cue.cue_type.icon(), "comment");
         assert_eq!(cue.effective_duration(), 0.0);
         assert_eq!(cue.continue_mode, ContinueMode::Nothing);
+    }
+
+    #[test]
+    fn playback_fade_duration_limit_uses_media_duration_without_loop() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.duration_secs = 20.0;
+        cue.start_secs = 3.0;
+
+        assert!((cue.playback_fade_duration_limit_secs() - 17.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn playback_fade_duration_limit_uses_shortest_loop_pass() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.duration_secs = 20.0;
+        cue.loop_region = LoopRegion {
+            enabled: true,
+            start_secs: 5.0,
+            end_secs: 20.0,
+            count: -1,
+        };
+
+        assert!((cue.playback_fade_duration_limit_secs() - 15.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn playback_fade_duration_limit_respects_short_first_pass() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.duration_secs = 20.0;
+        cue.start_secs = 12.0;
+        cue.loop_region = LoopRegion {
+            enabled: true,
+            start_secs: 5.0,
+            end_secs: 20.0,
+            count: 3,
+        };
+
+        assert!((cue.playback_fade_duration_limit_secs() - 8.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn playback_fade_duration_limit_respects_explicit_cue_end() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.duration_secs = 20.0;
+        cue.end_secs = Some(12.0);
+        cue.loop_region = LoopRegion {
+            enabled: true,
+            start_secs: 0.0,
+            end_secs: 20.0,
+            count: -1,
+        };
+
+        assert!((cue.playback_fade_duration_limit_secs() - 12.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn playback_fade_duration_limit_falls_back_while_media_duration_is_unknown() {
+        let cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        assert!((cue.playback_fade_duration_limit_secs() - 60.0).abs() < 0.0001);
     }
 
     #[test]
@@ -1283,6 +1441,57 @@ mod fade_status_tests {
         assert!((FadeCurve::Custom.apply_with_points(0.0, &points) - 0.0).abs() < 0.0001);
         assert!((FadeCurve::Custom.apply_with_points(0.1, &points) - 0.1).abs() < 0.0001);
         assert!((FadeCurve::Custom.apply_with_points(1.0, &points) - 1.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn playback_fade_in_uses_the_selected_curve_for_all_curve_types() {
+        let points = vec![[0.0, 0.0], [0.3, 0.12], [0.7, 0.88], [1.0, 1.0]];
+        let curves = [
+            FadeCurve::Linear,
+            FadeCurve::SCurve,
+            FadeCurve::Logarithmic,
+            FadeCurve::Exponential,
+            FadeCurve::Custom,
+        ];
+
+        for curve in curves {
+            assert_eq!(curve.playback_fade_in_gain(0.0, 1.0, &points), 0.0);
+            assert_eq!(curve.playback_fade_in_gain(1.0, 1.0, &points), 1.0);
+        }
+    }
+
+    #[test]
+    fn playback_fade_out_uses_remaining_time_to_match_audio_engine() {
+        let points = vec![[0.0, 0.0], [0.3, 0.12], [0.7, 0.88], [1.0, 1.0]];
+        let curve = FadeCurve::Logarithmic;
+        let remaining_secs = 0.75;
+        let actual = curve.playback_fade_out_gain(remaining_secs, 1.0, &points);
+        let expected = curve.apply_with_points(0.75, &points);
+        let vertically_inverted = 1.0 - curve.apply_with_points(0.25, &points);
+
+        assert!((actual - expected).abs() < 0.0001);
+        assert!((actual - vertically_inverted).abs() > 0.01);
+        assert_eq!(curve.playback_fade_out_gain(1.0, 1.0, &points), 1.0);
+        assert_eq!(curve.playback_fade_out_gain(0.0, 1.0, &points), 0.0);
+    }
+
+    #[test]
+    fn playback_fade_in_samples_match_each_builtin_and_custom_curve() {
+        let custom_points = vec![[0.0, 0.0], [0.5, 0.2], [1.0, 1.0]];
+
+        assert!((FadeCurve::Linear.playback_fade_in_gain(0.25, 1.0, &[]) - 0.25).abs() < 0.0001);
+        assert!((FadeCurve::SCurve.playback_fade_in_gain(0.25, 1.0, &[]) - 0.15625).abs() < 0.0001);
+        assert!(
+            (FadeCurve::Exponential.playback_fade_in_gain(0.25, 1.0, &[]) - 0.0625).abs() < 0.0001
+        );
+        assert!(
+            (FadeCurve::Logarithmic.playback_fade_in_gain(0.25, 1.0, &[]) - 3.25_f32.log10()).abs()
+                < 0.0001
+        );
+        assert!(
+            (FadeCurve::Custom.playback_fade_in_gain(0.25, 1.0, &custom_points) - 0.1).abs()
+                < 0.0001
+        );
     }
 
     #[test]

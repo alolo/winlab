@@ -169,6 +169,14 @@ pub enum AudioCommand {
         id: Uuid,
         settings: TimePitchSettings,
     },
+    /// Update the configured playback envelope of an active Audio Cue.
+    SetPlaybackFade {
+        id: Uuid,
+        fade_in_secs: f64,
+        fade_out_secs: f64,
+        fade_curve: FadeCurve,
+        custom_fade_points: Vec<[f32; 2]>,
+    },
     Fade {
         id: Uuid,
         target_volume: f32,
@@ -805,8 +813,9 @@ impl AudioEngine {
                 // registry refresh instead of blocking the launch transaction.
                 let default_device = host.default_output_device();
                 match (default_device, selected_device) {
-                    (Some(device), Some(selected_name))
-                        if device.to_string() == selected_name => device,
+                    (Some(device), Some(selected_name)) if device.to_string() == selected_name => {
+                        device
+                    }
                     _ => anyhow::bail!(
                         "Selected {} endpoint ID '{}' could not be resolved from the cached device ID without scanning devices. Refresh the device registry or reselect the output.",
                         backend.label(),
@@ -2449,19 +2458,18 @@ impl AudioEngine {
                 });
 
             match joiner {
-                Ok(_joiner) => {
-                    match joined_rx.recv_timeout(AUDIO_MANAGER_SHUTDOWN_TIMEOUT) {
-                        Ok(true) => info!("Audio worker manager joined cleanly"),
-                        Ok(false) => error!("Audio worker manager panicked during shutdown"),
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                            error!(
+                Ok(_joiner) => match joined_rx.recv_timeout(AUDIO_MANAGER_SHUTDOWN_TIMEOUT) {
+                    Ok(true) => info!("Audio worker manager joined cleanly"),
+                    Ok(false) => error!("Audio worker manager panicked during shutdown"),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        error!(
                             "Audio worker manager did not stop within {:?}; force-terminating its isolated worker processes",
                             AUDIO_MANAGER_SHUTDOWN_TIMEOUT
                         );
-                            if let Some(supervisor) = self.worker_job_supervisor.as_ref() {
-                                supervisor.terminate_all();
-                            }
-                            match joined_rx.recv_timeout(AUDIO_MANAGER_FORCE_SHUTDOWN_GRACE) {
+                        if let Some(supervisor) = self.worker_job_supervisor.as_ref() {
+                            supervisor.terminate_all();
+                        }
+                        match joined_rx.recv_timeout(AUDIO_MANAGER_FORCE_SHUTDOWN_GRACE) {
                             Ok(true) => info!(
                                 "Audio worker manager stopped after forced worker-process termination"
                             ),
@@ -2472,15 +2480,16 @@ impl AudioEngine {
                                 "Audio worker manager is still blocked after forced worker-process termination; detaching its joiner so application shutdown can continue"
                             ),
                         }
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                            error!("Audio worker manager join notification channel closed unexpectedly");
-                            if let Some(supervisor) = self.worker_job_supervisor.as_ref() {
-                                supervisor.terminate_all();
-                            }
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                        error!(
+                            "Audio worker manager join notification channel closed unexpectedly"
+                        );
+                        if let Some(supervisor) = self.worker_job_supervisor.as_ref() {
+                            supervisor.terminate_all();
                         }
                     }
-                }
+                },
                 Err(error) => {
                     error!(
                         "Could not start bounded audio-manager joiner: {}; force-terminating isolated worker processes",
@@ -2542,7 +2551,221 @@ struct DynamicFade {
     custom_fade_points: Vec<[f32; 2]>,
 }
 
+/// Re-bases the active playback envelope after its settings are edited.
+/// The current audible level is preserved; subsequent gain follows the new
+/// envelope from the edit position instead of returning to the Cue's base level.
+#[derive(Debug, Clone, Copy)]
+enum PlaybackFadeAdjustment {
+    /// The next control tick captures the current audible level and rebases the
+    /// edited Playback Fade from that point.
+    Pending { start_volume: f32 },
+    /// Continue an edited Fade In from the current gain ratio. The duration is
+    /// measured from the edit position, not from the original Cue start.
+    FadeIn {
+        start_gain_ratio: f32,
+        start_elapsed_secs: f64,
+        duration_secs: f64,
+    },
+    /// Preserve the current gain ratio outside Fade In while the new envelope
+    /// continues to evolve (notably during Fade Out).
+    Scale { gain_scale: f32 },
+}
+
+const PLAYBACK_FADE_GAIN_EPSILON: f32 = 1.0e-6;
 const STOP_DECLICK_FADE_MS: f64 = 5.0;
+
+fn update_pending_playback_fade_anchor(
+    adjustment: &mut Option<PlaybackFadeAdjustment>,
+    current_volume: f32,
+) {
+    if let Some(PlaybackFadeAdjustment::Pending { start_volume }) = adjustment.as_mut() {
+        *start_volume = current_volume;
+    }
+}
+
+fn safe_playback_fade_ratio(numerator: f32, denominator: f32) -> f32 {
+    if numerator.is_finite()
+        && denominator.is_finite()
+        && denominator.abs() > PLAYBACK_FADE_GAIN_EPSILON
+    {
+        numerator / denominator
+    } else {
+        1.0
+    }
+}
+
+fn apply_playback_fade_adjustment(
+    adjustment: &mut Option<PlaybackFadeAdjustment>,
+    unfaded_volume: f32,
+    fade_in_gain: f32,
+    fade_out_gain: f32,
+    fade_in_elapsed_secs: f64,
+    fade_in_secs: f64,
+    fade_curve: FadeCurve,
+    custom_fade_points: &[[f32; 2]],
+) -> f32 {
+    let envelope = fade_in_gain * fade_out_gain;
+
+    if let Some(PlaybackFadeAdjustment::Pending { start_volume }) = *adjustment {
+        let start_gain_ratio =
+            safe_playback_fade_ratio(start_volume, unfaded_volume * fade_out_gain);
+        if fade_in_secs.is_finite()
+            && fade_in_secs > 0.0
+            && start_gain_ratio < 1.0 - PLAYBACK_FADE_GAIN_EPSILON
+        {
+            let remaining_duration = (fade_in_secs - fade_in_elapsed_secs.max(0.0)).max(0.0);
+            let rebased_duration = if remaining_duration > 0.0 {
+                remaining_duration
+            } else {
+                // The edited Fade In duration is already behind the playhead.
+                // Preserve the audible level, then complete a fresh transition
+                // over the selected duration instead of freezing below unity.
+                fade_in_secs
+            };
+            *adjustment = Some(PlaybackFadeAdjustment::FadeIn {
+                start_gain_ratio,
+                start_elapsed_secs: fade_in_elapsed_secs,
+                duration_secs: rebased_duration,
+            });
+        } else {
+            let gain_scale = safe_playback_fade_ratio(start_volume, unfaded_volume * envelope);
+            *adjustment = Some(PlaybackFadeAdjustment::Scale { gain_scale });
+        }
+    }
+
+    match *adjustment {
+        None => unfaded_volume * envelope,
+        Some(PlaybackFadeAdjustment::Pending { start_volume }) => start_volume,
+        Some(PlaybackFadeAdjustment::FadeIn {
+            start_gain_ratio,
+            start_elapsed_secs,
+            duration_secs,
+        }) => {
+            let progress = if duration_secs.is_finite() && duration_secs > 0.0 {
+                ((fade_in_elapsed_secs - start_elapsed_secs) / duration_secs).clamp(0.0, 1.0) as f32
+            } else {
+                1.0
+            };
+            let shaped = fade_curve.apply_with_points(progress, custom_fade_points);
+            let adjusted_fade_in_gain = start_gain_ratio + (1.0 - start_gain_ratio) * shaped;
+            let volume = unfaded_volume * adjusted_fade_in_gain * fade_out_gain;
+            if progress >= 1.0 {
+                *adjustment = None;
+            }
+            volume
+        }
+        Some(PlaybackFadeAdjustment::Scale { gain_scale }) => {
+            unfaded_volume * envelope * gain_scale
+        }
+    }
+}
+
+fn sanitize_playback_fade_duration(duration_secs: f64) -> f64 {
+    if duration_secs.is_finite() {
+        duration_secs.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Returns the maximum Fade duration that can complete on every playback pass.
+/// A repeating Cue is limited by the shorter of its initial and repeated passes.
+fn playback_fade_duration_limit_secs(
+    start_secs: f64,
+    end_secs: f64,
+    loop_runtime_active: bool,
+    loop_start_secs: f64,
+    loop_end_secs: f64,
+) -> f64 {
+    let start = if start_secs.is_finite() {
+        start_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let known_end = end_secs.is_finite() && end_secs > 0.0 && end_secs < f64::MAX;
+    let cue_span = if known_end {
+        (end_secs - start).max(0.0)
+    } else {
+        60.0
+    };
+
+    if !loop_runtime_active {
+        return cue_span;
+    }
+
+    let loop_start = if loop_start_secs.is_finite() {
+        loop_start_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let loop_end = if loop_end_secs.is_finite() && loop_end_secs > loop_start {
+        loop_end_secs
+    } else if known_end {
+        end_secs
+    } else {
+        return cue_span;
+    };
+    let repeat_pass = (loop_end - loop_start).max(0.0);
+    let first_pass = (loop_end - start).max(0.0);
+    if repeat_pass > 0.0 && first_pass > 0.0 {
+        cue_span.min(repeat_pass).min(first_pass)
+    } else {
+        cue_span
+    }
+}
+
+fn reset_playback_fade_adjustment_for_loop_pass(
+    adjustment: &mut Option<PlaybackFadeAdjustment>,
+    last_loop_iteration: &mut u64,
+    rendered_loop_iteration: u64,
+) -> bool {
+    if rendered_loop_iteration == *last_loop_iteration {
+        return false;
+    }
+
+    *last_loop_iteration = rendered_loop_iteration;
+    *adjustment = None;
+    true
+}
+
+fn playback_fade_elapsed_secs(
+    loop_runtime_active: bool,
+    playback_elapsed_frames: u64,
+    rendered_loop_iterations: u64,
+    loop_boundary_frame: u64,
+    source_sample_rate: u32,
+) -> f64 {
+    let elapsed_frames = if loop_runtime_active && rendered_loop_iterations > 0 {
+        playback_elapsed_frames.saturating_sub(loop_boundary_frame)
+    } else {
+        playback_elapsed_frames
+    };
+    elapsed_frames as f64 / f64::from(source_sample_rate.max(1))
+}
+
+/// Selects the end boundary for the current Fade Out. Every repeated pass fades
+/// toward its loop boundary. If the final finite pass has a tail after the loop,
+/// that tail remains part of the final pass and fades at the Cue end instead.
+fn playback_fade_out_boundary_secs(
+    loop_runtime_active: bool,
+    rendered_loops_remaining: i32,
+    end_secs: f64,
+    loop_end_secs: f64,
+) -> Option<f64> {
+    if !loop_runtime_active {
+        return (end_secs.is_finite() && end_secs > 0.0).then_some(end_secs);
+    }
+
+    if end_secs.is_finite() && end_secs > 0.0 && end_secs < loop_end_secs {
+        return Some(end_secs);
+    }
+
+    if rendered_loops_remaining == 1 && end_secs.is_finite() && end_secs > loop_end_secs {
+        return Some(end_secs);
+    }
+
+    (loop_end_secs.is_finite() && loop_end_secs > 0.0).then_some(loop_end_secs)
+}
 
 /// Shared control between the audio worker and one Cue's render source.
 /// The stop ramp is applied sample-by-sample after channel mapping/resampling.
@@ -2661,8 +2884,11 @@ struct ActivePlayer {
     automation_update_rx: Receiver<VolumeAutomationUpdate>,
     fade_in_secs: f64,
     fade_out_secs: f64,
+    fade_duration_limit_secs: f64,
     fade_curve: FadeCurve,
     custom_fade_points: Vec<[f32; 2]>,
+    playback_fade_adjustment: Option<PlaybackFadeAdjustment>,
+    last_playback_fade_loop_iteration: u64,
     channel_routes: Arc<RwLock<Vec<ChannelRoute>>>,
     output_gains: Arc<RwLock<Vec<f32>>>,
     output_channels: usize,
@@ -3281,17 +3507,6 @@ impl LoopTimeline {
     }
 }
 
-fn should_apply_loop_fade_out(
-    loop_runtime_active: bool,
-    rendered_loops_remaining: i32,
-    end_secs: f64,
-    loop_end_secs: f64,
-) -> bool {
-    !loop_runtime_active
-        || rendered_loops_remaining == 1
-        || (end_secs > 0.0 && end_secs < loop_end_secs)
-}
-
 fn seconds_to_source_frame(seconds: f64, sample_rate: u32) -> u64 {
     if !seconds.is_finite() || seconds <= 0.0 {
         return 0;
@@ -3479,10 +3694,7 @@ where
                 self.loop_active = false;
                 warn!(
                     "AUDIO_LOOP_SEEK_UNSUPPORTED: file='{}', loop_start_frame={}, loop_end_frame={}, reason='{}'; playback will continue without further repeats",
-                    self.file_label,
-                    self.loop_start_frame,
-                    self.loop_end_frame,
-                    error
+                    self.file_label, self.loop_start_frame, self.loop_end_frame, error
                 );
             }
             Err(error) => {
@@ -3501,10 +3713,7 @@ where
                 self.source_failed = true;
                 error!(
                     "AUDIO_LOOP_SEEK_FAILED: file='{}', loop_start_frame={}, loop_end_frame={}, reason='{}'; decoder can no longer continue safely",
-                    self.file_label,
-                    self.loop_start_frame,
-                    self.loop_end_frame,
-                    error
+                    self.file_label, self.loop_start_frame, self.loop_end_frame, error
                 );
             }
         }
@@ -4019,8 +4228,9 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.passthrough {
-            let at_block_boundary =
-                self.passthrough_sample_index % (TIME_PITCH_HOP * self.channels) as u64 == 0;
+            let at_block_boundary = self
+                .passthrough_sample_index
+                .is_multiple_of((TIME_PITCH_HOP * self.channels) as u64);
             if at_block_boundary {
                 let refreshed_neutral = self.settings.try_read().map(|settings| {
                     !settings.speed_automation_enabled
@@ -4051,7 +4261,10 @@ where
             if self.passthrough {
                 let sample = self.source.next();
                 if sample.is_some() {
-                    if self.passthrough_sample_index % self.channels as u64 == 0 {
+                    if self
+                        .passthrough_sample_index
+                        .is_multiple_of(self.channels as u64)
+                    {
                         let frame = self.passthrough_sample_index / self.channels as u64;
                         let input_frame = (frame + 1) as f64;
                         let media_position = self.media_position_at_input_frame(input_frame);
@@ -4080,7 +4293,10 @@ where
         }
         let sample = self.output_samples.pop_front();
         if sample.is_some() {
-            if self.output_hop_sample_index % self.channels as u64 == 0 {
+            if self
+                .output_hop_sample_index
+                .is_multiple_of(self.channels as u64)
+            {
                 let frame_index = self.output_hop_sample_index / self.channels as u64;
                 let input_frame = self.output_hop_start_input_cursor
                     + (frame_index + 1) as f64 * self.output_hop_speed as f64;
@@ -4749,7 +4965,10 @@ impl Iterator for PcmPrefetchSource {
             }
         }
 
-        if self.current_index % self.channels.get() as usize == 0 {
+        if self
+            .current_index
+            .is_multiple_of(self.channels.get() as usize)
+        {
             let frame_index = self.current_index / self.channels.get() as usize;
             let (position, loop_remaining) = match self.current_chunk.as_ref() {
                 Some(chunk) => (
@@ -4832,7 +5051,10 @@ impl Iterator for PcmPrefetchSource {
         }
         self.record_loop_pcm_capture_sample(sample);
         self.current_index += 1;
-        if self.current_index % self.channels.get() as usize == 0 {
+        if self
+            .current_index
+            .is_multiple_of(self.channels.get() as usize)
+        {
             self.playback_elapsed_frames.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -5268,7 +5490,9 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         if self.output_index >= self.output_channels {
             let profile_sample = if self.profile.is_some() {
-                let sample = self.profile_frame_counter % CHANNEL_ROUTER_PROFILE_STRIDE == 0;
+                let sample = self
+                    .profile_frame_counter
+                    .is_multiple_of(CHANNEL_ROUTER_PROFILE_STRIDE);
                 self.profile_frame_counter = self.profile_frame_counter.wrapping_add(1);
                 sample
             } else {
@@ -6435,7 +6659,9 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.channel_index == 0 {
-            self.frame_is_sampled = self.frame_counter % MIXER_OUTPUT_PROFILE_STRIDE == 0;
+            self.frame_is_sampled = self
+                .frame_counter
+                .is_multiple_of(MIXER_OUTPUT_PROFILE_STRIDE);
             self.frame_started_at = self.frame_is_sampled.then(Instant::now);
         }
 
@@ -7731,12 +7957,7 @@ fn register_stop_callback_ack(
                 let queued_ms = queued_frames as f64 * 1_000.0 / queue.sample_rate.max(1) as f64;
                 info!(
                     "STOP_LATENCY: request_id={}, cue_id={:?}, endpoint='{}', stage=directsound_queue_observed, queued_bytes={}, queued_frames={}, queued_ms={:.2}",
-                    request_id,
-                    cue_id,
-                    device_name,
-                    queued_bytes,
-                    queued_frames,
-                    queued_ms
+                    request_id, cue_id, device_name, queued_bytes, queued_frames, queued_ms
                 );
             }
             info!(
@@ -7996,10 +8217,7 @@ fn audio_worker_loop(
                         performance = requested_performance;
                         info!(
                             "Reconfigured active output '{}': {} channels @ {} Hz, performance={:?}",
-                            default_device_name,
-                            channels,
-                            sample_rate,
-                            performance
+                            default_device_name, channels, sample_rate, performance
                         );
                         let _ = reply.send(Ok((channels, sample_rate)));
                     } else {
@@ -8017,16 +8235,12 @@ fn audio_worker_loop(
                         if restored.is_some() {
                             warn!(
                                 "Could not apply performance settings {:?} to '{}'; previous settings {:?} were restored",
-                                requested_performance,
-                                default_device_name,
-                                previous_performance
+                                requested_performance, default_device_name, previous_performance
                             );
                         } else {
                             error!(
                                 "Could not apply performance settings {:?} to '{}' and could not restore previous settings {:?}",
-                                requested_performance,
-                                default_device_name,
-                                previous_performance
+                                requested_performance, default_device_name, previous_performance
                             );
                         }
                         let _ = reply.send(Err(format!(
@@ -8546,35 +8760,57 @@ fn audio_worker_loop(
                 continue;
             }
 
-            let mut state = CueState::Playing;
-            let mut env = 1.0_f32;
-            let elapsed_from_start = if player.loop_runtime_active {
-                player.playback_elapsed_frames.load(Ordering::Relaxed) as f64
-                    / player.source_sample_rate.max(1) as f64
+            if player.loop_runtime_active {
+                // Every rendered Loop wrap starts a new independent Playback
+                // Fade pass. Do not carry a live-edit rebase across the boundary.
+                reset_playback_fade_adjustment_for_loop_pass(
+                    &mut player.playback_fade_adjustment,
+                    &mut player.last_playback_fade_loop_iteration,
+                    rendered_loops,
+                );
+            }
+
+            let fade_in_elapsed_secs = if player.loop_runtime_active {
+                playback_fade_elapsed_secs(
+                    true,
+                    player.playback_elapsed_frames.load(Ordering::Relaxed),
+                    rendered_loops,
+                    player.render_loop_boundary_frame.load(Ordering::Acquire),
+                    player.source_sample_rate,
+                )
             } else {
                 (pos - player.start_secs).max(0.0)
             };
-            if player.fade_in_secs > 0.0 && elapsed_from_start < player.fade_in_secs {
-                let t = (elapsed_from_start / player.fade_in_secs) as f32;
-                env *= player
-                    .fade_curve
-                    .apply_with_points(t, &player.custom_fade_points);
+            let mut state = CueState::Playing;
+            let mut fade_in_gain = 1.0_f32;
+            let mut fade_out_gain = 1.0_f32;
+            if player.fade_in_secs > 0.0 && fade_in_elapsed_secs < player.fade_in_secs {
+                fade_in_gain = player.fade_curve.playback_fade_in_gain(
+                    fade_in_elapsed_secs,
+                    player.fade_in_secs,
+                    &player.custom_fade_points,
+                );
                 state = CueState::FadingIn;
             }
-            let is_final_loop_pass = should_apply_loop_fade_out(
+
+            let loops_remaining = player.render_loop_remaining_state.load(Ordering::Acquire);
+            let fade_out_boundary = playback_fade_out_boundary_secs(
                 player.loop_runtime_active,
-                player.render_loop_remaining_state.load(Ordering::Acquire),
+                loops_remaining,
                 player.end_secs,
                 player.loop_end,
             );
-            if is_final_loop_pass && player.end_secs > 0.0 && player.fade_out_secs > 0.0 {
-                let remaining = (player.end_secs - pos).max(0.0);
-                if remaining < player.fade_out_secs {
-                    let t = (remaining / player.fade_out_secs) as f32;
-                    env *= player
-                        .fade_curve
-                        .apply_with_points(t, &player.custom_fade_points);
-                    state = CueState::FadingOut;
+            if player.fade_out_secs > 0.0 {
+                if let Some(boundary_secs) = fade_out_boundary {
+                    let remaining = (boundary_secs - pos).max(0.0);
+                    if remaining < player.fade_out_secs {
+                        fade_out_gain = player.fade_curve.playback_fade_out_gain(
+                            remaining,
+                            player.fade_out_secs,
+                            &player.custom_fade_points,
+                        );
+                        state = CueState::FadingOut;
+                    }
                 }
             }
 
@@ -8601,7 +8837,16 @@ fn audio_worker_loop(
                     let t = (elapsed / fade.duration_secs.max(0.001)) as f32;
                     let shaped = fade.curve.apply_with_points(t, &fade.custom_fade_points);
                     let interpolated = fade.start_vol + (fade.target_vol - fade.start_vol) * shaped;
-                    player.current_volume = interpolated * env;
+                    player.current_volume = apply_playback_fade_adjustment(
+                        &mut player.playback_fade_adjustment,
+                        interpolated,
+                        fade_in_gain,
+                        fade_out_gain,
+                        fade_in_elapsed_secs,
+                        player.fade_in_secs,
+                        player.fade_curve,
+                        &player.custom_fade_points,
+                    );
                     player.sink.set_volume(player.current_volume);
                     state = if fade.target_vol >= fade.start_vol {
                         CueState::FadingIn
@@ -8618,7 +8863,16 @@ fn audio_worker_loop(
                 }
             }
 
-            player.current_volume = player.base_volume * env;
+            player.current_volume = apply_playback_fade_adjustment(
+                &mut player.playback_fade_adjustment,
+                player.base_volume,
+                fade_in_gain,
+                fade_out_gain,
+                fade_in_elapsed_secs,
+                player.fade_in_secs,
+                player.fade_curve,
+                &player.custom_fade_points,
+            );
             player.sink.set_volume(player.current_volume);
             let _ = pos_tx.try_send(PositionUpdate {
                 id: player.id,
@@ -8898,8 +9152,7 @@ fn handle_play_batch(
         current_frame,
         target_frame,
         preroll_frames,
-        preroll_frames as f64
-            * 1_000.0
+        preroll_frames as f64 * 1_000.0
             / streams
                 .get(default_device_name)
                 .map(|output| output.sample_rate.max(1))
@@ -9125,11 +9378,37 @@ fn handle_command(
                 }
             });
 
-            let effective_fade_in_secs = if replacing_existing {
-                fade_in_secs.max(0.02)
+            let effective_end = end_secs
+                .unwrap_or(duration_secs)
+                .min(if duration_secs > 0.0 {
+                    duration_secs
+                } else {
+                    f64::MAX
+                });
+            let effective_loop_end = if loop_end > loop_start {
+                loop_end.min(effective_end)
             } else {
-                fade_in_secs
+                effective_end
             };
+            let loop_runtime_active = loop_enabled
+                && effective_loop_end > loop_start
+                && (loop_count == -1 || loop_count > 1);
+            let fade_duration_limit_secs = playback_fade_duration_limit_secs(
+                start_secs,
+                effective_end,
+                loop_runtime_active,
+                loop_start,
+                effective_loop_end,
+            );
+            let mut effective_fade_in_secs =
+                sanitize_playback_fade_duration(fade_in_secs).min(fade_duration_limit_secs);
+            if replacing_existing && effective_fade_in_secs > 0.0 {
+                effective_fade_in_secs = effective_fade_in_secs
+                    .max(0.02)
+                    .min(fade_duration_limit_secs);
+            }
+            let fade_out_secs =
+                sanitize_playback_fade_duration(fade_out_secs).min(fade_duration_limit_secs);
 
             let uses_global_default = output_device.is_none();
             let device_name = output_device.unwrap_or_else(|| default_device_name.to_string());
@@ -9161,7 +9440,12 @@ fn handle_command(
 
             info!(
                 "CUE OUTPUT ROUTING: cue={}, backend={}, device='{}', stream_channels={}, sample_rate={} Hz, routes={:?}",
-                id, backend.short_label(), device_name, output_channels, sample_rate, channel_routes
+                id,
+                backend.short_label(),
+                device_name,
+                output_channels,
+                sample_rate,
+                channel_routes
             );
             let initial_volume = if effective_fade_in_secs > 0.0 {
                 0.0
@@ -9197,21 +9481,6 @@ fn handle_command(
             let render_loop_fingerprint = Arc::new(AtomicU64::new(0));
             let render_loop_fingerprint_iteration = Arc::new(AtomicU64::new(0));
             let playback_elapsed_frames = Arc::new(AtomicU64::new(0));
-            let effective_end = end_secs
-                .unwrap_or(duration_secs)
-                .min(if duration_secs > 0.0 {
-                    duration_secs
-                } else {
-                    f64::MAX
-                });
-            let effective_loop_end = if loop_end > loop_start {
-                loop_end
-            } else {
-                effective_end
-            };
-            let loop_runtime_active = loop_enabled
-                && effective_loop_end > loop_start
-                && (loop_count == -1 || loop_count > 1);
             let render_loop_remaining_state = Arc::new(AtomicI32::new(if loop_runtime_active {
                 loop_count
             } else {
@@ -9392,8 +9661,11 @@ fn handle_command(
                 automation_update_rx,
                 fade_in_secs: effective_fade_in_secs,
                 fade_out_secs,
+                fade_duration_limit_secs,
                 fade_curve,
                 custom_fade_points,
+                playback_fade_adjustment: None,
+                last_playback_fade_loop_iteration: 0,
                 channel_routes: route_state,
                 output_gains: output_gains_state,
                 output_channels,
@@ -9752,7 +10024,13 @@ fn handle_command(
                         "AUDIO_TRANSPORT_PAUSE_ALL: endpoint='{}', endpoint_frame={}, active_cues={}",
                         device_name,
                         frame,
-                        players.iter().filter(|player| player.output_device.as_str() == device_name.as_str() && !player.stopping).count()
+                        players
+                            .iter()
+                            .filter(
+                                |player| player.output_device.as_str() == device_name.as_str()
+                                    && !player.stopping
+                            )
+                            .count()
                     );
                 }
             }
@@ -9838,7 +10116,13 @@ fn handle_command(
                         "AUDIO_TRANSPORT_RESUME_ALL: endpoint='{}', endpoint_frame={}, active_cues={}",
                         device_name,
                         frame,
-                        players.iter().filter(|player| player.output_device.as_str() == device_name.as_str() && !player.stopping).count()
+                        players
+                            .iter()
+                            .filter(
+                                |player| player.output_device.as_str() == device_name.as_str()
+                                    && !player.stopping
+                            )
+                            .count()
                     );
                 }
             }
@@ -9851,6 +10135,10 @@ fn handle_command(
                 .find(|player| player.id == id && !player.stopping)
             {
                 player.base_volume = volume;
+                // Keep any active fade rebase: it is a relative envelope adjustment
+                // and should scale with the newly selected Cue / Master volume.
+                update_pending_playback_fade_anchor(&mut player.playback_fade_adjustment, volume);
+                player.current_volume = volume;
                 player.sink.set_volume(volume);
             }
         }
@@ -9881,6 +10169,30 @@ fn handle_command(
                 .find(|player| player.id == id && !player.stopping)
             {
                 *player.time_pitch.write() = settings;
+            }
+        }
+
+        AudioCommand::SetPlaybackFade {
+            id,
+            fade_in_secs,
+            fade_out_secs,
+            fade_curve,
+            custom_fade_points,
+        } => {
+            if let Some(player) = players
+                .iter_mut()
+                .rev()
+                .find(|player| player.id == id && !player.stopping)
+            {
+                player.fade_in_secs = sanitize_playback_fade_duration(fade_in_secs)
+                    .min(player.fade_duration_limit_secs);
+                player.fade_out_secs = sanitize_playback_fade_duration(fade_out_secs)
+                    .min(player.fade_duration_limit_secs);
+                player.fade_curve = fade_curve;
+                player.custom_fade_points = custom_fade_points;
+                player.playback_fade_adjustment = Some(PlaybackFadeAdjustment::Pending {
+                    start_volume: player.current_volume,
+                });
             }
         }
 
@@ -10019,7 +10331,9 @@ fn handle_command(
             current.truncate(channels.max(1));
         }
         AudioCommand::PlayBatch { .. } => {
-            warn!("PlayBatch reached the single-command handler; refusing to bypass sample scheduling");
+            warn!(
+                "PlayBatch reached the single-command handler; refusing to bypass sample scheduling"
+            );
         }
         AudioCommand::BeginLaunchTransaction { .. }
         | AudioCommand::EndLaunchTransaction { .. }
@@ -10030,6 +10344,269 @@ fn handle_command(
         | AudioCommand::ProbeExhaustedRecoveries
         | AudioCommand::SetInputDevice(_)
         | AudioCommand::Shutdown => {}
+    }
+}
+
+#[cfg(test)]
+mod playback_fade_adjustment_tests {
+    use super::*;
+
+    fn apply(
+        adjustment: &mut Option<PlaybackFadeAdjustment>,
+        volume: f32,
+        fade_in_elapsed_secs: f64,
+        fade_in_secs: f64,
+        fade_out_gain: f32,
+    ) -> f32 {
+        let fade_in_gain = FadeCurve::Linear.playback_fade_in_gain(
+            fade_in_elapsed_secs,
+            fade_in_secs,
+            &[[0.0, 0.0], [1.0, 1.0]],
+        );
+        apply_playback_fade_adjustment(
+            adjustment,
+            volume,
+            fade_in_gain,
+            fade_out_gain,
+            fade_in_elapsed_secs,
+            fade_in_secs,
+            FadeCurve::Linear,
+            &[[0.0, 0.0], [1.0, 1.0]],
+        )
+    }
+
+    #[test]
+    fn edit_after_fade_in_preserves_current_level_and_tracks_fade_out() {
+        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.35 });
+
+        let edited = apply(&mut adjustment, 0.7, 10.0, 0.0, 1.0);
+        assert!((edited - 0.35).abs() < 0.0001);
+        assert!(matches!(
+            adjustment.as_ref(),
+            Some(PlaybackFadeAdjustment::Scale { .. })
+        ));
+
+        let during_fade_out = apply(&mut adjustment, 0.7, 10.0, 0.0, 0.5);
+        assert!((during_fade_out - 0.175).abs() < 0.0001);
+
+        let at_cue_end = apply(&mut adjustment, 0.7, 10.0, 0.0, 0.0);
+        assert!(at_cue_end.abs() < 0.0001);
+    }
+
+    #[test]
+    fn edit_during_fade_in_rebases_from_current_level_and_reaches_base_volume() {
+        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.2 });
+
+        let at_edit = apply(&mut adjustment, 0.8, 2.0, 4.0, 1.0);
+        assert!((at_edit - 0.2).abs() < 0.0001);
+
+        let halfway = apply(&mut adjustment, 0.8, 3.0, 4.0, 1.0);
+        assert!((halfway - 0.5).abs() < 0.0001);
+
+        let completed = apply(&mut adjustment, 0.8, 4.0, 4.0, 1.0);
+        assert!((completed - 0.8).abs() < 0.0001);
+        assert!(adjustment.is_none());
+    }
+
+    #[test]
+    fn shortening_fade_in_below_elapsed_time_still_completes_smoothly() {
+        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.2 });
+
+        let at_edit = apply(&mut adjustment, 0.8, 10.0, 2.0, 1.0);
+        assert!((at_edit - 0.2).abs() < 0.0001);
+
+        let halfway = apply(&mut adjustment, 0.8, 11.0, 2.0, 1.0);
+        assert!((halfway - 0.5).abs() < 0.0001);
+
+        let completed = apply(&mut adjustment, 0.8, 12.0, 2.0, 1.0);
+        assert!((completed - 0.8).abs() < 0.0001);
+        assert!(adjustment.is_none());
+    }
+
+    #[test]
+    fn editing_fade_in_after_its_original_duration_can_extend_from_current_level() {
+        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.4 });
+
+        let at_edit = apply(&mut adjustment, 0.8, 15.0, 8.0, 1.0);
+        assert!((at_edit - 0.4).abs() < 0.0001);
+
+        let halfway = apply(&mut adjustment, 0.8, 19.0, 8.0, 1.0);
+        assert!((halfway - 0.6).abs() < 0.0001);
+
+        let completed = apply(&mut adjustment, 0.8, 23.0, 8.0, 1.0);
+        assert!((completed - 0.8).abs() < 0.0001);
+    }
+
+    #[test]
+    fn edit_during_dynamic_fade_preserves_the_combined_gain_envelope() {
+        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.2 });
+
+        let at_edit = apply(&mut adjustment, 0.4, 1.0, 4.0, 1.0);
+        assert!((at_edit - 0.2).abs() < 0.0001);
+
+        let later = apply(&mut adjustment, 0.6, 2.5, 4.0, 1.0);
+        assert!((later - 0.45).abs() < 0.0001);
+    }
+
+    #[test]
+    fn edit_during_fade_out_preserves_level_and_still_reaches_silence() {
+        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.3 });
+
+        let at_edit = apply(&mut adjustment, 0.8, 10.0, 0.0, 0.5);
+        assert!((at_edit - 0.3).abs() < 0.0001);
+
+        let halfway_to_end = apply(&mut adjustment, 0.8, 10.0, 0.0, 0.25);
+        assert!((halfway_to_end - 0.15).abs() < 0.0001);
+
+        let at_end = apply(&mut adjustment, 0.8, 10.0, 0.0, 0.0);
+        assert!(at_end.abs() < 0.0001);
+    }
+
+    #[test]
+    fn volume_changes_preserve_the_rebased_envelope_ratio() {
+        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.35 });
+
+        let initial = apply(&mut adjustment, 0.7, 10.0, 0.0, 1.0);
+        assert!((initial - 0.35).abs() < 0.0001);
+
+        let after_volume_change = apply(&mut adjustment, 0.8, 10.0, 0.0, 1.0);
+        assert!((after_volume_change - 0.4).abs() < 0.0001);
+    }
+
+    #[test]
+    fn volume_change_updates_a_pending_anchor_before_resume() {
+        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.4 });
+        update_pending_playback_fade_anchor(&mut adjustment, 0.6);
+
+        let resumed = apply(&mut adjustment, 0.8, 1.0, 4.0, 1.0);
+        assert!((resumed - 0.6).abs() < 0.0001);
+    }
+
+    #[test]
+    fn edit_while_paused_is_rebased_on_the_first_resumed_control_tick() {
+        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.4 });
+
+        // The worker does not call the adjustment helper while the Cue is paused.
+        assert!(matches!(
+            adjustment.as_ref(),
+            Some(PlaybackFadeAdjustment::Pending { start_volume }) if (*start_volume - 0.4).abs() < 0.0001
+        ));
+
+        let resumed = apply(&mut adjustment, 0.8, 1.0, 4.0, 1.0);
+        assert!((resumed - 0.4).abs() < 0.0001);
+    }
+
+    #[test]
+    fn edit_while_fade_in_and_fade_out_overlap_remains_continuous() {
+        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.12 });
+
+        let at_edit = apply(&mut adjustment, 0.8, 1.0, 4.0, 0.6);
+        assert!((at_edit - 0.12).abs() < 0.0001);
+
+        let later = apply(&mut adjustment, 0.8, 3.0, 4.0, 0.3);
+        assert!(later.is_finite());
+        assert!(later >= 0.0);
+    }
+
+    #[test]
+    fn repeated_fade_edits_reanchor_to_the_latest_audible_level() {
+        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.4 });
+        let first = apply(&mut adjustment, 0.8, 10.0, 0.0, 1.0);
+        assert!((first - 0.4).abs() < 0.0001);
+
+        adjustment = Some(PlaybackFadeAdjustment::Pending {
+            start_volume: first,
+        });
+        let second = apply(&mut adjustment, 0.8, 10.0, 0.0, 1.0);
+        assert!((second - first).abs() < 0.0001);
+    }
+
+    #[test]
+    fn loop_boundary_discards_the_previous_pass_live_edit_rebase() {
+        let mut adjustment = Some(PlaybackFadeAdjustment::Scale { gain_scale: 0.5 });
+        let mut last_iteration = 0;
+
+        assert!(reset_playback_fade_adjustment_for_loop_pass(
+            &mut adjustment,
+            &mut last_iteration,
+            1,
+        ));
+        assert!(adjustment.is_none());
+        assert_eq!(last_iteration, 1);
+        assert!(!reset_playback_fade_adjustment_for_loop_pass(
+            &mut adjustment,
+            &mut last_iteration,
+            1,
+        ));
+    }
+
+    #[test]
+    fn loop_fade_in_elapsed_restarts_at_each_rendered_boundary() {
+        let before_wrap = playback_fade_elapsed_secs(true, 480_000, 0, 0, 48_000);
+        let after_wrap = playback_fade_elapsed_secs(true, 490_000, 1, 480_000, 48_000);
+        assert!((before_wrap - 10.0).abs() < 0.0001);
+        assert!((after_wrap - (10_000.0 / 48_000.0)).abs() < 0.0001);
+    }
+
+    #[test]
+    fn playback_fade_out_runs_at_every_infinite_loop_boundary() {
+        assert_eq!(
+            playback_fade_out_boundary_secs(true, -1, 20.0, 20.0),
+            Some(20.0)
+        );
+        assert_eq!(
+            playback_fade_out_boundary_secs(true, 3, 20.0, 20.0),
+            Some(20.0)
+        );
+        assert_eq!(
+            playback_fade_out_boundary_secs(true, 2, 20.0, 20.0),
+            Some(20.0)
+        );
+    }
+
+    #[test]
+    fn final_finite_loop_pass_includes_a_tail_after_the_loop_region() {
+        assert_eq!(
+            playback_fade_out_boundary_secs(true, 2, 30.0, 20.0),
+            Some(20.0)
+        );
+        assert_eq!(
+            playback_fade_out_boundary_secs(true, 1, 30.0, 20.0),
+            Some(30.0)
+        );
+    }
+
+    #[test]
+    fn playback_fade_out_uses_earlier_explicit_end_before_loop_end() {
+        assert_eq!(
+            playback_fade_out_boundary_secs(true, -1, 10.0, 20.0),
+            Some(10.0)
+        );
+    }
+
+    #[test]
+    fn playback_fade_out_without_loop_uses_cue_end() {
+        assert_eq!(
+            playback_fade_out_boundary_secs(false, 0, 20.0, 20.0),
+            Some(20.0)
+        );
+        assert_eq!(playback_fade_out_boundary_secs(false, 0, 0.0, 20.0), None);
+    }
+
+    #[test]
+    fn playback_fade_duration_is_limited_to_the_shortest_loop_pass() {
+        assert!(
+            (playback_fade_duration_limit_secs(0.0, 20.0, false, 0.0, 20.0) - 20.0).abs() < 0.0001
+        );
+        assert!(
+            (playback_fade_duration_limit_secs(0.0, 20.0, true, 0.0, 20.0) - 20.0).abs() < 0.0001
+        );
+        assert!(
+            (playback_fade_duration_limit_secs(0.0, 20.0, true, 5.0, 20.0) - 15.0).abs() < 0.0001
+        );
+        assert!(
+            (playback_fade_duration_limit_secs(10.0, 20.0, true, 5.0, 20.0) - 10.0).abs() < 0.0001
+        );
     }
 }
 
@@ -12056,15 +12633,6 @@ mod time_pitch_tests {
             .map(|frame| timeline.loops_remaining_at_input_frame(frame as f64))
             .collect::<Vec<_>>();
         assert_eq!(remaining, vec![3, 3, 3, 3, 3, 2, 2, 2, 1, 1, 1, 1]);
-    }
-
-    #[test]
-    fn loop_fade_out_is_suppressed_until_the_final_pass() {
-        assert!(!should_apply_loop_fade_out(true, 3, 12.0, 12.0));
-        assert!(!should_apply_loop_fade_out(true, -1, 12.0, 12.0));
-        assert!(should_apply_loop_fade_out(true, 1, 12.0, 12.0));
-        assert!(should_apply_loop_fade_out(true, -1, 8.0, 12.0));
-        assert!(should_apply_loop_fade_out(false, 0, 12.0, 12.0));
     }
 
     #[test]

@@ -246,7 +246,7 @@ fn render_svg_texture(
     // resvg/tiny-skia output is premultiplied RGBA. Use its alpha coverage
     // and apply the requested UI color as unpremultiplied RGB for egui.
     let mut rgba = Vec::with_capacity((target_side * target_side * 4) as usize);
-    for pixel in pixmap.data().chunks_exact(4) {
+    for pixel in pixmap.data().as_chunks::<4>().0 {
         let alpha = pixel[3];
         rgba.extend_from_slice(&[color.r(), color.g(), color.b(), alpha]);
     }

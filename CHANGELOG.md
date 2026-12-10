@@ -2,25 +2,36 @@
 
 ## Русская версия
 
-### 0.9.1 Preview — текущая ветка разработки
+### 0.9.2 Preview
 
-**Аудиодвижки и воспроизведение**
+**Аудиодвижки и многоканальное воспроизведение**
 
-- Добавлен выбор между Legacy (Rodio) и Sparse Runtime.
-- Настройка движка хранится отдельно для приложения и каждого проекта; при повторном открытии проект восстанавливает собственный выбор.
-- Sparse Runtime подключён к Windows ASIO и использует отдельный многоканальный путь воспроизведения.
-- Добавлены согласованный запуск групп Cue, управление жизненным циклом аудиоресурсов и более безопасное завершение Audio Worker.
+- Добавлен Sparse Runtime — второй рабочий аудиодвижок для Windows ASIO с отдельным путём многоканального PCM-воспроизведения.
+- Добавлен выбор Legacy (Rodio) или Sparse Runtime. Настройка движка хранится отдельно для приложения и каждого проекта; при повторном открытии проект восстанавливает собственный выбор.
+- Добавлен индивидуальный выбор выходного устройства для Audio Cue в I/O Routing. Cue с Global default следуют настройке приложения, а Cue с закреплённым endpoint продолжают работать через собственный поток при смене глобального устройства.
+- Улучшены согласованный запуск нескольких Cue, управление аудиоресурсами при повторном запуске и завершение Audio Worker.
 
 **Устойчивость и работа с устройствами**
 
-- Обновление списка аудиоустройств переведено на событийную модель с резервным периодическим обновлением.
-- Добавлена индикация проблем работающего аудиоустройства и адресное восстановление ASIO endpoint.
-- Улучшена обработка потери устройства, повторного подключения и завершения приложения во время воспроизведения.
+- Обновление списка аудиоустройств переведено на событийную модель с резервным периодическим сканированием.
+- Добавлены индикация проблем активного endpoint и адресное восстановление ASIO-устройств в проверенных конфигурациях.
+- Улучшена обработка потери и повторного подключения устройств, а также завершения приложения во время воспроизведения.
 
-**Интерфейс и обслуживание кода**
+**Управление и интерфейс**
 
-- Улучшено выравнивание панели создания Cue.
-- Устранены предупреждения компилятора и статического анализа, удалены неиспользуемые прямые зависимости.
+- Улучшены навигация по Cue List и перетаскивание Cue и групп.
+- Добавлены изменение ширины столбцов и размера панели Inspector с сохранением выбранных размеров.
+- Улучшена работа окна Settings: адаптивная прокрутка и блокировка взаимодействия с основным окном, пока настройки открыты.
+- Уменьшена задержка обработки входящих MIDI-команд за счёт своевременного обновления интерфейса.
+
+**Обслуживание кода**
+
+- Устранены предупреждения компилятора и статического анализа.
+- Удалены неиспользуемые прямые зависимости.
+
+### 0.9.1 Preview
+
+Предварительная версия с основными функциями управления Audio Cue и группами, режимами Normal / Playlist / All Cues / Timeline, одновременным воспроизведением, Loop, Pause / Resume, StopFade, Volume и Time/Pitch Automation, маршрутизацией аудиовыходов, Master Volume, Cue Trim, а также MIDI Output и OSC Output.
 
 ### 0.9.0
 
@@ -30,25 +41,36 @@
 
 ## English version
 
-### 0.9.1 Preview — current development branch
+### 0.9.2 Preview
 
-**Playback engines and audio playback**
+**Playback engines and multichannel audio**
 
-- Added a choice between Legacy (Rodio) and Sparse Runtime.
-- The engine preference is stored separately for the application and each project; a project restores its own selection when reopened.
-- Integrated Sparse Runtime with Windows ASIO using a dedicated multichannel playback path.
-- Added coordinated Cue-group launching, audio-resource lifecycle management, and safer Audio Worker shutdown.
+- Added Sparse Runtime as a second production playback engine for Windows ASIO, with a dedicated multichannel PCM playback path.
+- Added the Legacy (Rodio) / Sparse Runtime selector. The engine preference is stored separately for the application and each project; a project restores its own selection when reopened.
+- Added per-Cue output-device selection in I/O Routing. Cues using Global default follow the application setting, while Cues pinned to an endpoint keep using their own stream when the global device changes.
+- Improved coordinated Cue launching, audio-resource handling during repeated starts, and Audio Worker shutdown.
 
 **Reliability and device handling**
 
-- Audio-device list updates now use an event-driven model with a periodic fallback refresh.
-- Added runtime audio-device issue indicators and targeted ASIO endpoint recovery.
+- Audio-device list updates now use an event-driven model with a periodic fallback scan.
+- Added active-endpoint issue indicators and targeted ASIO-device recovery in selected configurations.
 - Improved handling of device loss, reconnection, and application shutdown during playback.
 
-**Interface and code maintenance**
+**Controls and interface**
 
-- Improved alignment of the Cue creation toolbar.
-- Addressed compiler and static-analysis warnings and removed unused direct dependencies.
+- Improved Cue List navigation and drag-and-drop operations for Cues and groups.
+- Added resizable Cue List columns and Inspector panel sizing, with the selected sizes saved between launches.
+- Improved the Settings window with adaptive scrolling and blocking of interaction with the main window while Settings is open.
+- Reduced incoming MIDI command handling latency by requesting timely interface updates.
+
+**Code maintenance**
+
+- Addressed compiler and static-analysis warnings.
+- Removed unused direct dependencies.
+
+### 0.9.1 Preview
+
+The Preview release introduced the core Audio Cue and group workflow, Normal / Playlist / All Cues / Timeline modes, simultaneous playback, Loop, Pause / Resume, StopFade, Volume and Time/Pitch Automation, audio routing, Master Volume, Cue Trim, MIDI Output, and OSC Output.
 
 ### 0.9.0
 

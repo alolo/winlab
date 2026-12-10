@@ -20,6 +20,7 @@
 - Loop для аудиособытий, Pause / Resume и StopFade.
 - Master Volume, Cue Trim, Volume Automation, Speed / Pitch.
 - Изменение маршрутизации и выходных уровней во время воспроизведения.
+- Индивидуальный выбор выходного устройства для Audio Cue; Cue с Global default используют устройство приложения, а явно закреплённые Cue работают через выбранный endpoint.
 - Выбор Legacy (Rodio) или Sparse Runtime. Настройка движка сохраняется отдельно для приложения и каждого проекта.
 - Восстановление аудиоустройств и индикация проблем endpoint в проверенных конфигурациях.
 
@@ -82,6 +83,7 @@ This document describes available features and capabilities that are still in de
 - Loop for audio events, Pause / Resume, and StopFade.
 - Master Volume, Cue Trim, Volume Automation, and Speed / Pitch.
 - Live routing and output-level changes during playback.
+- Per-Cue output-device selection; Cues using Global default follow the application device, while explicitly routed Cues use their selected endpoint.
 - Legacy (Rodio) and Sparse Runtime selection. The engine preference is stored separately for the application and each project.
 - Audio-device recovery and endpoint issue indication in selected configurations.
 

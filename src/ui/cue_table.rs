@@ -1542,7 +1542,9 @@ impl CueTable {
 
         let cue_table_elapsed = cue_table_started.elapsed();
         if cue_table_elapsed >= Duration::from_millis(8)
-            && SLOW_CUE_TABLE_LOG_COUNTER.fetch_add(1, Ordering::Relaxed) % 30 == 0
+            && SLOW_CUE_TABLE_LOG_COUNTER
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(30)
         {
             tracing::debug!(
                 "Cue List UI build took {:.2} ms for {} Cue(s)",
@@ -1759,7 +1761,7 @@ impl CueTable {
         match cue.state {
             CueState::Paused | CueState::Waiting => Theme::bg_paused(),
             _ => {
-                if idx % 2 == 0 {
+                if idx.is_multiple_of(2) {
                     Theme::bg_row()
                 } else {
                     Theme::bg_row_alt()

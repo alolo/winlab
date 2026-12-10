@@ -556,22 +556,63 @@ impl WaveformEditor {
             }
         }
 
-        // Линии Fade In и Fade Out
+        // Draw the same playback envelope used by AudioEngine, sampled into
+        // short segments so the selected curve is visible instead of a linear chord.
+        const FADE_CURVE_SEGMENTS: usize = 48;
+        let fade_top = rect.top() + 8.0;
+        let fade_bottom = rect.bottom() - 14.0;
+        let fade_height = (fade_bottom - fade_top).max(0.0);
+
         if cue.fade_in_secs > 0.0 {
-            let x0 = secs_to_x(cue.start_secs);
-            let x1 = secs_to_x((cue.start_secs + cue.fade_in_secs).min(eff_end));
-            painter.line_segment(
-                [pos2(x0, rect.bottom() - 14.0), pos2(x1, rect.top() + 8.0)],
-                Stroke::new(2.0_f32, Theme::accent2()),
-            );
+            let visible_duration = (eff_end - cue.start_secs).min(cue.fade_in_secs).max(0.0);
+            if visible_duration > 0.0 {
+                let curve_points: Vec<Pos2> = (0..=FADE_CURVE_SEGMENTS)
+                    .map(|index| {
+                        let portion = index as f32 / FADE_CURVE_SEGMENTS as f32;
+                        let elapsed_secs = visible_duration * f64::from(portion);
+                        let level = cue.fade_curve.playback_fade_in_gain(
+                            elapsed_secs,
+                            cue.fade_in_secs,
+                            &cue.custom_fade_points,
+                        );
+                        pos2(
+                            secs_to_x(cue.start_secs + elapsed_secs),
+                            fade_bottom - level * fade_height,
+                        )
+                    })
+                    .collect();
+                painter.add(Shape::line(
+                    curve_points,
+                    Stroke::new(2.0_f32, Theme::accent2()),
+                ));
+            }
         }
+
         if cue.fade_out_secs > 0.0 {
-            let x0 = secs_to_x((eff_end - cue.fade_out_secs).max(cue.start_secs));
-            let x1 = secs_to_x(eff_end);
-            painter.line_segment(
-                [pos2(x0, rect.top() + 8.0), pos2(x1, rect.bottom() - 14.0)],
-                Stroke::new(2.0_f32, Theme::accent()),
-            );
+            let visible_duration = (eff_end - cue.start_secs).min(cue.fade_out_secs).max(0.0);
+            if visible_duration > 0.0 {
+                let fade_start = eff_end - visible_duration;
+                let curve_points: Vec<Pos2> = (0..=FADE_CURVE_SEGMENTS)
+                    .map(|index| {
+                        let portion = index as f32 / FADE_CURVE_SEGMENTS as f32;
+                        let elapsed_secs = visible_duration * f64::from(portion);
+                        let position_secs = fade_start + elapsed_secs;
+                        // The engine evaluates Fade Out from remaining time to End:
+                        // curve(remaining / fade_out_duration), not 1 - curve(progress).
+                        let remaining_secs = (eff_end - position_secs).max(0.0);
+                        let level = cue.fade_curve.playback_fade_out_gain(
+                            remaining_secs,
+                            cue.fade_out_secs,
+                            &cue.custom_fade_points,
+                        );
+                        pos2(secs_to_x(position_secs), fade_bottom - level * fade_height)
+                    })
+                    .collect();
+                painter.add(Shape::line(
+                    curve_points,
+                    Stroke::new(2.0_f32, Theme::accent()),
+                ));
+            }
         }
 
         // Центральная ось

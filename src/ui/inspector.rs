@@ -728,9 +728,25 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
     }
 
     /// Вкладка 2: Playback
-    pub fn show_playback(ui: &mut Ui, cue: &mut Cue) -> (bool, bool) {
+    pub fn show_playback(ui: &mut Ui, cue: &mut Cue) -> (bool, bool, bool) {
         let mut volume_changed = false;
         let mut time_pitch_changed = false;
+        let mut fade_settings_changed = false;
+        let fade_duration_limit = cue.playback_fade_duration_limit_secs();
+        if !cue.fade_in_secs.is_finite() || cue.fade_in_secs < 0.0 {
+            cue.fade_in_secs = 0.0;
+            fade_settings_changed = true;
+        } else if cue.fade_in_secs > fade_duration_limit {
+            cue.fade_in_secs = fade_duration_limit;
+            fade_settings_changed = true;
+        }
+        if !cue.fade_out_secs.is_finite() || cue.fade_out_secs < 0.0 {
+            cue.fade_out_secs = 0.0;
+            fade_settings_changed = true;
+        } else if cue.fade_out_secs > fade_duration_limit {
+            cue.fade_out_secs = fade_duration_limit;
+            fade_settings_changed = true;
+        }
 
         // Keep the two related control groups side by side, matching the
         // multi-column layout used by the main Inspector.
@@ -753,26 +769,36 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                 });
 
                 Self::field(ui, "Fade In", |ui| {
-                    ui.add(
-                        DragValue::new(&mut cue.fade_in_secs)
-                            .range(0.0..=60.0)
-                            .speed(0.05)
-                            .suffix(" s"),
-                    );
+                    if ui
+                        .add(
+                            DragValue::new(&mut cue.fade_in_secs)
+                                .range(0.0..=fade_duration_limit)
+                                .speed(0.05)
+                                .suffix(" s"),
+                        )
+                        .changed()
+                    {
+                        fade_settings_changed = true;
+                    }
                 });
 
                 Self::field(ui, "Fade Out", |ui| {
-                    ui.add(
-                        DragValue::new(&mut cue.fade_out_secs)
-                            .range(0.0..=60.0)
-                            .speed(0.05)
-                            .suffix(" s"),
-                    );
+                    if ui
+                        .add(
+                            DragValue::new(&mut cue.fade_out_secs)
+                                .range(0.0..=fade_duration_limit)
+                                .speed(0.05)
+                                .suffix(" s"),
+                        )
+                        .changed()
+                    {
+                        fade_settings_changed = true;
+                    }
                 });
 
                 Self::field(ui, "Fade Curve", |ui| {
-
-                        egui::ComboBox::from_id_salt("playback_fade_curve")
+                    let previous_curve = cue.fade_curve;
+                    egui::ComboBox::from_id_salt("playback_fade_curve")
                         .selected_text(format!("{:?}", cue.fade_curve))
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut cue.fade_curve, FadeCurve::Linear, "Linear");
@@ -789,11 +815,16 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                             );
                             ui.selectable_value(&mut cue.fade_curve, FadeCurve::Custom, "Custom");
                         });
-
+                    fade_settings_changed |= cue.fade_curve != previous_curve;
                 });
 
                 if cue.fade_curve == FadeCurve::Custom {
-                    Self::custom_fade_editor(ui, &mut cue.custom_fade_points, true);
+                    if cue.custom_fade_points.len() < 2 {
+                        cue.custom_fade_points = vec![[0.0, 0.0], [1.0, 1.0]];
+                        fade_settings_changed = true;
+                    }
+                    fade_settings_changed |=
+                        Self::custom_fade_editor(ui, &mut cue.custom_fade_points, true);
                 }
             });
 
@@ -879,7 +910,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
             });
         });
 
-        (volume_changed, time_pitch_changed)
+        (volume_changed, time_pitch_changed, fade_settings_changed)
     }
 
     fn source_channel_short_name(input_channels: usize, source_index: usize) -> String {
@@ -1900,7 +1931,8 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
         painter.add(Shape::line(points, Stroke::new(2.0_f32, Theme::accent())));
     }
 
-    fn custom_fade_editor(ui: &mut Ui, points: &mut Vec<[f32; 2]>, fade_in: bool) {
+    fn custom_fade_editor(ui: &mut Ui, points: &mut Vec<[f32; 2]>, fade_in: bool) -> bool {
+        let mut changed = false;
         ui.add_space(4.0);
         ui.label(
             RichText::new("Draw the fade curve by dragging inside the graph")
@@ -1942,19 +1974,31 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                 } else {
                     1.0 - displayed_level
                 };
-                if points.len() < 2 {
-                    *points = vec![[0.0, 0.0], [1.0, 1.0]];
+                let existing_point = points
+                    .iter()
+                    .find(|point| point[0] > 0.0 && point[0] < 1.0 && (point[0] - x).abs() <= 0.012)
+                    .copied();
+                let point_changed = points.len() < 2
+                    || existing_point
+                        .map(|point| (point[0] - x).abs() > 0.0005 || (point[1] - y).abs() > 0.0005)
+                        .unwrap_or(true);
+
+                if point_changed {
+                    if points.len() < 2 {
+                        *points = vec![[0.0, 0.0], [1.0, 1.0]];
+                    }
+                    points.retain(|point| {
+                        point[0] <= 0.0 || point[0] >= 1.0 || (point[0] - x).abs() > 0.012
+                    });
+                    points.push([x, y]);
+                    points.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                    points[0] = [0.0, 0.0];
+                    if let Some(last) = points.last_mut() {
+                        *last = [1.0, 1.0];
+                    }
+                    ui.ctx().request_repaint();
+                    changed = true;
                 }
-                points.retain(|point| {
-                    point[0] <= 0.0 || point[0] >= 1.0 || (point[0] - x).abs() > 0.012
-                });
-                points.push([x, y]);
-                points.sort_by(|a, b| a[0].total_cmp(&b[0]));
-                points[0] = [0.0, 0.0];
-                if let Some(last) = points.last_mut() {
-                    *last = [1.0, 1.0];
-                }
-                ui.ctx().request_repaint();
             }
         }
 
@@ -1982,12 +2026,15 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                     .color(Theme::text_dim())
                     .size(Theme::scaled_font_size(10.0)),
             );
-            if ui.small_button("Reset linear").clicked() {
+            if ui.small_button("Reset linear").clicked()
+                && !(points.len() == 2 && points[0] == [0.0, 0.0] && points[1] == [1.0, 1.0])
+            {
                 *points = vec![[0.0, 0.0], [1.0, 1.0]];
+                changed = true;
             }
         });
+        changed
     }
-
     fn section(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
         ui.label(
             RichText::new(title)
