@@ -2551,113 +2551,151 @@ struct DynamicFade {
     custom_fade_points: Vec<[f32; 2]>,
 }
 
-/// Re-bases the active playback envelope after its settings are edited.
-/// The current audible level is preserved; subsequent gain follows the new
-/// envelope from the edit position instead of returning to the Cue's base level.
+/// Independent live-edit rebases for the two Playback Fade envelopes.
+/// Keeping them separate prevents an edit to one edge from scaling the other
+/// edge or multiplying the Cue above its unfaded level.
+#[derive(Debug, Clone, Copy, Default)]
+struct PlaybackFadeAdjustment {
+    fade_in: Option<PlaybackFadeInAdjustment>,
+    fade_out: Option<PlaybackFadeOutAdjustment>,
+}
+
 #[derive(Debug, Clone, Copy)]
-enum PlaybackFadeAdjustment {
-    /// The next control tick captures the current audible level and rebases the
-    /// edited Playback Fade from that point.
-    Pending { start_volume: f32 },
-    /// Continue an edited Fade In from the current gain ratio. The duration is
-    /// measured from the edit position, not from the original Cue start.
-    FadeIn {
-        start_gain_ratio: f32,
-        start_elapsed_secs: f64,
-        duration_secs: f64,
-    },
-    /// Preserve the current gain ratio outside Fade In while the new envelope
-    /// continues to evolve (notably during Fade Out).
-    Scale { gain_scale: f32 },
+struct PlaybackFadeInAdjustment {
+    start_gain: f32,
+    start_elapsed_secs: f64,
+    duration_secs: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlaybackFadeOutAdjustment {
+    start_gain: f32,
+    start_remaining_secs: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlaybackFadeEdit {
+    fade_in_changed: bool,
+    fade_out_changed: bool,
+    fade_in_secs: f64,
+    fade_out_secs: f64,
+    fade_in_elapsed_secs: f64,
+    fade_out_remaining_secs: Option<f64>,
+    current_fade_in_gain: f32,
+    current_fade_out_gain: f32,
 }
 
 const PLAYBACK_FADE_GAIN_EPSILON: f32 = 1.0e-6;
 const STOP_DECLICK_FADE_MS: f64 = 5.0;
 
-fn update_pending_playback_fade_anchor(
-    adjustment: &mut Option<PlaybackFadeAdjustment>,
-    current_volume: f32,
-) {
-    if let Some(PlaybackFadeAdjustment::Pending { start_volume }) = adjustment.as_mut() {
-        *start_volume = current_volume;
-    }
-}
-
-fn safe_playback_fade_ratio(numerator: f32, denominator: f32) -> f32 {
-    if numerator.is_finite()
-        && denominator.is_finite()
-        && denominator.abs() > PLAYBACK_FADE_GAIN_EPSILON
-    {
-        numerator / denominator
+fn clamp_playback_fade_gain(gain: f32) -> f32 {
+    if gain.is_finite() {
+        gain.clamp(0.0, 1.0)
     } else {
         1.0
     }
 }
 
+/// Rebase only the envelope whose settings changed. A shortened Fade In that
+/// has already elapsed is complete immediately; a shortened Fade Out that has
+/// not entered its new region is inactive until that region is reached.
+fn rebase_playback_fade_adjustment(
+    adjustment: &mut PlaybackFadeAdjustment,
+    edit: PlaybackFadeEdit,
+) {
+    let fade_in_elapsed_secs = if edit.fade_in_elapsed_secs.is_finite() {
+        edit.fade_in_elapsed_secs.max(0.0)
+    } else {
+        0.0
+    };
+
+    if edit.fade_in_changed {
+        adjustment.fade_in = if edit.fade_in_secs > fade_in_elapsed_secs {
+            Some(PlaybackFadeInAdjustment {
+                start_gain: clamp_playback_fade_gain(edit.current_fade_in_gain),
+                start_elapsed_secs: fade_in_elapsed_secs,
+                duration_secs: edit.fade_in_secs - fade_in_elapsed_secs,
+            })
+        } else {
+            None
+        };
+    }
+
+    if edit.fade_out_changed {
+        adjustment.fade_out = edit.fade_out_remaining_secs.and_then(|remaining_secs| {
+            let remaining_secs = if remaining_secs.is_finite() {
+                remaining_secs.max(0.0)
+            } else {
+                return None;
+            };
+            (edit.fade_out_secs > 0.0
+                && remaining_secs > 0.0
+                && remaining_secs <= edit.fade_out_secs)
+                .then_some(PlaybackFadeOutAdjustment {
+                    start_gain: clamp_playback_fade_gain(edit.current_fade_out_gain),
+                    start_remaining_secs: remaining_secs,
+                })
+        });
+    }
+}
+
+/// Apply the independent live-edit ramps and return the effective Fade In and
+/// Fade Out gains. Both gains are bounded to [0, 1], so Playback Fades cannot
+/// amplify a Cue beyond its unfaded volume.
 fn apply_playback_fade_adjustment(
-    adjustment: &mut Option<PlaybackFadeAdjustment>,
-    unfaded_volume: f32,
+    adjustment: &mut PlaybackFadeAdjustment,
     fade_in_gain: f32,
     fade_out_gain: f32,
     fade_in_elapsed_secs: f64,
-    fade_in_secs: f64,
+    fade_out_remaining_secs: Option<f64>,
     fade_curve: FadeCurve,
     custom_fade_points: &[[f32; 2]],
-) -> f32 {
-    let envelope = fade_in_gain * fade_out_gain;
-
-    if let Some(PlaybackFadeAdjustment::Pending { start_volume }) = *adjustment {
-        let start_gain_ratio =
-            safe_playback_fade_ratio(start_volume, unfaded_volume * fade_out_gain);
-        if fade_in_secs.is_finite()
-            && fade_in_secs > 0.0
-            && start_gain_ratio < 1.0 - PLAYBACK_FADE_GAIN_EPSILON
-        {
-            let remaining_duration = (fade_in_secs - fade_in_elapsed_secs.max(0.0)).max(0.0);
-            let rebased_duration = if remaining_duration > 0.0 {
-                remaining_duration
-            } else {
-                // The edited Fade In duration is already behind the playhead.
-                // Preserve the audible level, then complete a fresh transition
-                // over the selected duration instead of freezing below unity.
-                fade_in_secs
-            };
-            *adjustment = Some(PlaybackFadeAdjustment::FadeIn {
-                start_gain_ratio,
-                start_elapsed_secs: fade_in_elapsed_secs,
-                duration_secs: rebased_duration,
-            });
+) -> (f32, f32) {
+    let adjusted_fade_in_gain = if let Some(rebase) = adjustment.fade_in {
+        let progress = if rebase.duration_secs.is_finite() && rebase.duration_secs > 0.0 {
+            ((fade_in_elapsed_secs - rebase.start_elapsed_secs) / rebase.duration_secs)
+                .clamp(0.0, 1.0) as f32
         } else {
-            let gain_scale = safe_playback_fade_ratio(start_volume, unfaded_volume * envelope);
-            *adjustment = Some(PlaybackFadeAdjustment::Scale { gain_scale });
+            1.0
+        };
+        let shaped = fade_curve.apply_with_points(progress, custom_fade_points);
+        let gain = rebase.start_gain + (1.0 - rebase.start_gain) * shaped;
+        if progress >= 1.0 {
+            adjustment.fade_in = None;
         }
-    }
+        clamp_playback_fade_gain(gain)
+    } else {
+        clamp_playback_fade_gain(fade_in_gain)
+    };
 
-    match *adjustment {
-        None => unfaded_volume * envelope,
-        Some(PlaybackFadeAdjustment::Pending { start_volume }) => start_volume,
-        Some(PlaybackFadeAdjustment::FadeIn {
-            start_gain_ratio,
-            start_elapsed_secs,
-            duration_secs,
-        }) => {
-            let progress = if duration_secs.is_finite() && duration_secs > 0.0 {
-                ((fade_in_elapsed_secs - start_elapsed_secs) / duration_secs).clamp(0.0, 1.0) as f32
-            } else {
-                1.0
-            };
-            let shaped = fade_curve.apply_with_points(progress, custom_fade_points);
-            let adjusted_fade_in_gain = start_gain_ratio + (1.0 - start_gain_ratio) * shaped;
-            let volume = unfaded_volume * adjusted_fade_in_gain * fade_out_gain;
-            if progress >= 1.0 {
-                *adjustment = None;
-            }
-            volume
+    let adjusted_fade_out_gain = if let Some(rebase) = adjustment.fade_out {
+        let Some(remaining_secs) = fade_out_remaining_secs else {
+            adjustment.fade_out = None;
+            return (
+                adjusted_fade_in_gain,
+                clamp_playback_fade_gain(fade_out_gain),
+            );
+        };
+        let progress = if rebase.start_remaining_secs.is_finite()
+            && rebase.start_remaining_secs > 0.0
+            && remaining_secs.is_finite()
+        {
+            ((rebase.start_remaining_secs - remaining_secs) / rebase.start_remaining_secs)
+                .clamp(0.0, 1.0) as f32
+        } else {
+            1.0
+        };
+        let shaped = fade_curve.apply_with_points(progress, custom_fade_points);
+        let gain = rebase.start_gain * (1.0 - shaped);
+        if progress >= 1.0 {
+            adjustment.fade_out = None;
         }
-        Some(PlaybackFadeAdjustment::Scale { gain_scale }) => {
-            unfaded_volume * envelope * gain_scale
-        }
-    }
+        clamp_playback_fade_gain(gain)
+    } else {
+        clamp_playback_fade_gain(fade_out_gain)
+    };
+
+    (adjusted_fade_in_gain, adjusted_fade_out_gain)
 }
 
 fn sanitize_playback_fade_duration(duration_secs: f64) -> f64 {
@@ -2715,7 +2753,7 @@ fn playback_fade_duration_limit_secs(
 }
 
 fn reset_playback_fade_adjustment_for_loop_pass(
-    adjustment: &mut Option<PlaybackFadeAdjustment>,
+    adjustment: &mut PlaybackFadeAdjustment,
     last_loop_iteration: &mut u64,
     rendered_loop_iteration: u64,
 ) -> bool {
@@ -2724,7 +2762,7 @@ fn reset_playback_fade_adjustment_for_loop_pass(
     }
 
     *last_loop_iteration = rendered_loop_iteration;
-    *adjustment = None;
+    *adjustment = PlaybackFadeAdjustment::default();
     true
 }
 
@@ -2887,7 +2925,7 @@ struct ActivePlayer {
     fade_duration_limit_secs: f64,
     fade_curve: FadeCurve,
     custom_fade_points: Vec<[f32; 2]>,
-    playback_fade_adjustment: Option<PlaybackFadeAdjustment>,
+    playback_fade_adjustment: PlaybackFadeAdjustment,
     last_playback_fade_loop_iteration: u64,
     channel_routes: Arc<RwLock<Vec<ChannelRoute>>>,
     output_gains: Arc<RwLock<Vec<f32>>>,
@@ -8781,7 +8819,6 @@ fn audio_worker_loop(
             } else {
                 (pos - player.start_secs).max(0.0)
             };
-            let mut state = CueState::Playing;
             let mut fade_in_gain = 1.0_f32;
             let mut fade_out_gain = 1.0_f32;
             if player.fade_in_secs > 0.0 && fade_in_elapsed_secs < player.fade_in_secs {
@@ -8790,7 +8827,6 @@ fn audio_worker_loop(
                     player.fade_in_secs,
                     &player.custom_fade_points,
                 );
-                state = CueState::FadingIn;
             }
 
             let loops_remaining = player.render_loop_remaining_state.load(Ordering::Acquire);
@@ -8800,18 +8836,35 @@ fn audio_worker_loop(
                 player.end_secs,
                 player.loop_end,
             );
+            let fade_out_remaining_secs =
+                fade_out_boundary.map(|boundary_secs| (boundary_secs - pos).max(0.0));
             if player.fade_out_secs > 0.0 {
-                if let Some(boundary_secs) = fade_out_boundary {
-                    let remaining = (boundary_secs - pos).max(0.0);
+                if let Some(remaining) = fade_out_remaining_secs {
                     if remaining < player.fade_out_secs {
                         fade_out_gain = player.fade_curve.playback_fade_out_gain(
                             remaining,
                             player.fade_out_secs,
                             &player.custom_fade_points,
                         );
-                        state = CueState::FadingOut;
                     }
                 }
+            }
+
+            let (fade_in_gain, fade_out_gain) = apply_playback_fade_adjustment(
+                &mut player.playback_fade_adjustment,
+                fade_in_gain,
+                fade_out_gain,
+                fade_in_elapsed_secs,
+                fade_out_remaining_secs,
+                player.fade_curve,
+                &player.custom_fade_points,
+            );
+            let mut state = CueState::Playing;
+            if fade_in_gain < 1.0 - PLAYBACK_FADE_GAIN_EPSILON {
+                state = CueState::FadingIn;
+            }
+            if fade_out_gain < 1.0 - PLAYBACK_FADE_GAIN_EPSILON {
+                state = CueState::FadingOut;
             }
 
             if let Some(ref fade) = player.dynamic_fade {
@@ -8837,16 +8890,7 @@ fn audio_worker_loop(
                     let t = (elapsed / fade.duration_secs.max(0.001)) as f32;
                     let shaped = fade.curve.apply_with_points(t, &fade.custom_fade_points);
                     let interpolated = fade.start_vol + (fade.target_vol - fade.start_vol) * shaped;
-                    player.current_volume = apply_playback_fade_adjustment(
-                        &mut player.playback_fade_adjustment,
-                        interpolated,
-                        fade_in_gain,
-                        fade_out_gain,
-                        fade_in_elapsed_secs,
-                        player.fade_in_secs,
-                        player.fade_curve,
-                        &player.custom_fade_points,
-                    );
+                    player.current_volume = interpolated * fade_in_gain * fade_out_gain;
                     player.sink.set_volume(player.current_volume);
                     state = if fade.target_vol >= fade.start_vol {
                         CueState::FadingIn
@@ -8863,16 +8907,7 @@ fn audio_worker_loop(
                 }
             }
 
-            player.current_volume = apply_playback_fade_adjustment(
-                &mut player.playback_fade_adjustment,
-                player.base_volume,
-                fade_in_gain,
-                fade_out_gain,
-                fade_in_elapsed_secs,
-                player.fade_in_secs,
-                player.fade_curve,
-                &player.custom_fade_points,
-            );
+            player.current_volume = player.base_volume * fade_in_gain * fade_out_gain;
             player.sink.set_volume(player.current_volume);
             let _ = pos_tx.try_send(PositionUpdate {
                 id: player.id,
@@ -9664,7 +9699,7 @@ fn handle_command(
                 fade_duration_limit_secs,
                 fade_curve,
                 custom_fade_points,
-                playback_fade_adjustment: None,
+                playback_fade_adjustment: PlaybackFadeAdjustment::default(),
                 last_playback_fade_loop_iteration: 0,
                 channel_routes: route_state,
                 output_gains: output_gains_state,
@@ -10135,9 +10170,6 @@ fn handle_command(
                 .find(|player| player.id == id && !player.stopping)
             {
                 player.base_volume = volume;
-                // Keep any active fade rebase: it is a relative envelope adjustment
-                // and should scale with the newly selected Cue / Master volume.
-                update_pending_playback_fade_anchor(&mut player.playback_fade_adjustment, volume);
                 player.current_volume = volume;
                 player.sink.set_volume(volume);
             }
@@ -10184,15 +10216,98 @@ fn handle_command(
                 .rev()
                 .find(|player| player.id == id && !player.stopping)
             {
-                player.fade_in_secs = sanitize_playback_fade_duration(fade_in_secs)
+                // Resolve the old envelope at the current playhead before changing
+                // either duration. This also handles a command arriving just after
+                // a Loop wrap, before the regular render tick observes that wrap.
+                let rendered_loops = player.render_loop_iterations.load(Ordering::Acquire);
+                if player.loop_runtime_active {
+                    reset_playback_fade_adjustment_for_loop_pass(
+                        &mut player.playback_fade_adjustment,
+                        &mut player.last_playback_fade_loop_iteration,
+                        rendered_loops,
+                    );
+                }
+                let position_secs = player.current_pos();
+                let fade_in_elapsed_secs = if player.loop_runtime_active {
+                    playback_fade_elapsed_secs(
+                        true,
+                        player.playback_elapsed_frames.load(Ordering::Relaxed),
+                        rendered_loops,
+                        player.render_loop_boundary_frame.load(Ordering::Acquire),
+                        player.source_sample_rate,
+                    )
+                } else {
+                    (position_secs - player.start_secs).max(0.0)
+                };
+                let fade_out_boundary = playback_fade_out_boundary_secs(
+                    player.loop_runtime_active,
+                    player.render_loop_remaining_state.load(Ordering::Acquire),
+                    player.end_secs,
+                    player.loop_end,
+                );
+                let fade_out_remaining_secs =
+                    fade_out_boundary.map(|boundary| (boundary - position_secs).max(0.0));
+
+                let old_fade_in_gain = if player.fade_in_secs > 0.0 {
+                    player.fade_curve.playback_fade_in_gain(
+                        fade_in_elapsed_secs,
+                        player.fade_in_secs,
+                        &player.custom_fade_points,
+                    )
+                } else {
+                    1.0
+                };
+                let old_fade_out_gain = if player.fade_out_secs > 0.0 {
+                    fade_out_remaining_secs
+                        .map(|remaining| {
+                            if remaining < player.fade_out_secs {
+                                player.fade_curve.playback_fade_out_gain(
+                                    remaining,
+                                    player.fade_out_secs,
+                                    &player.custom_fade_points,
+                                )
+                            } else {
+                                1.0
+                            }
+                        })
+                        .unwrap_or(1.0)
+                } else {
+                    1.0
+                };
+                let (current_fade_in_gain, current_fade_out_gain) = apply_playback_fade_adjustment(
+                    &mut player.playback_fade_adjustment,
+                    old_fade_in_gain,
+                    old_fade_out_gain,
+                    fade_in_elapsed_secs,
+                    fade_out_remaining_secs,
+                    player.fade_curve,
+                    &player.custom_fade_points,
+                );
+
+                let new_fade_in_secs = sanitize_playback_fade_duration(fade_in_secs)
                     .min(player.fade_duration_limit_secs);
-                player.fade_out_secs = sanitize_playback_fade_duration(fade_out_secs)
+                let new_fade_out_secs = sanitize_playback_fade_duration(fade_out_secs)
                     .min(player.fade_duration_limit_secs);
+                let curve_changed = player.fade_curve != fade_curve
+                    || player.custom_fade_points != custom_fade_points;
+                rebase_playback_fade_adjustment(
+                    &mut player.playback_fade_adjustment,
+                    PlaybackFadeEdit {
+                        fade_in_changed: curve_changed || player.fade_in_secs != new_fade_in_secs,
+                        fade_out_changed: curve_changed
+                            || player.fade_out_secs != new_fade_out_secs,
+                        fade_in_secs: new_fade_in_secs,
+                        fade_out_secs: new_fade_out_secs,
+                        fade_in_elapsed_secs,
+                        fade_out_remaining_secs,
+                        current_fade_in_gain,
+                        current_fade_out_gain,
+                    },
+                );
+                player.fade_in_secs = new_fade_in_secs;
+                player.fade_out_secs = new_fade_out_secs;
                 player.fade_curve = fade_curve;
                 player.custom_fade_points = custom_fade_points;
-                player.playback_fade_adjustment = Some(PlaybackFadeAdjustment::Pending {
-                    start_volume: player.current_volume,
-                });
             }
         }
 
@@ -10351,179 +10466,428 @@ fn handle_command(
 mod playback_fade_adjustment_tests {
     use super::*;
 
-    fn apply(
-        adjustment: &mut Option<PlaybackFadeAdjustment>,
-        volume: f32,
+    const LINEAR_POINTS: [[f32; 2]; 2] = [[0.0, 0.0], [1.0, 1.0]];
+
+    fn raw_fade_in_gain(elapsed_secs: f64, duration_secs: f64) -> f32 {
+        if duration_secs > 0.0 {
+            FadeCurve::Linear.playback_fade_in_gain(elapsed_secs, duration_secs, &LINEAR_POINTS)
+        } else {
+            1.0
+        }
+    }
+
+    fn raw_fade_out_gain(remaining_secs: Option<f64>, duration_secs: f64) -> f32 {
+        match (remaining_secs, duration_secs > 0.0) {
+            (Some(remaining), true) if remaining < duration_secs => {
+                FadeCurve::Linear.playback_fade_out_gain(remaining, duration_secs, &LINEAR_POINTS)
+            }
+            _ => 1.0,
+        }
+    }
+
+    fn apply_gains(
+        adjustment: &mut PlaybackFadeAdjustment,
         fade_in_elapsed_secs: f64,
         fade_in_secs: f64,
-        fade_out_gain: f32,
-    ) -> f32 {
-        let fade_in_gain = FadeCurve::Linear.playback_fade_in_gain(
-            fade_in_elapsed_secs,
-            fade_in_secs,
-            &[[0.0, 0.0], [1.0, 1.0]],
-        );
+        fade_out_remaining_secs: Option<f64>,
+        fade_out_secs: f64,
+    ) -> (f32, f32) {
         apply_playback_fade_adjustment(
             adjustment,
-            volume,
-            fade_in_gain,
-            fade_out_gain,
+            raw_fade_in_gain(fade_in_elapsed_secs, fade_in_secs),
+            raw_fade_out_gain(fade_out_remaining_secs, fade_out_secs),
             fade_in_elapsed_secs,
-            fade_in_secs,
+            fade_out_remaining_secs,
             FadeCurve::Linear,
-            &[[0.0, 0.0], [1.0, 1.0]],
+            &LINEAR_POINTS,
         )
     }
 
-    #[test]
-    fn edit_after_fade_in_preserves_current_level_and_tracks_fade_out() {
-        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.35 });
-
-        let edited = apply(&mut adjustment, 0.7, 10.0, 0.0, 1.0);
-        assert!((edited - 0.35).abs() < 0.0001);
-        assert!(matches!(
-            adjustment.as_ref(),
-            Some(PlaybackFadeAdjustment::Scale { .. })
-        ));
-
-        let during_fade_out = apply(&mut adjustment, 0.7, 10.0, 0.0, 0.5);
-        assert!((during_fade_out - 0.175).abs() < 0.0001);
-
-        let at_cue_end = apply(&mut adjustment, 0.7, 10.0, 0.0, 0.0);
-        assert!(at_cue_end.abs() < 0.0001);
+    fn rebase(adjustment: &mut PlaybackFadeAdjustment, edit: PlaybackFadeEdit) {
+        rebase_playback_fade_adjustment(adjustment, edit);
     }
 
     #[test]
-    fn edit_during_fade_in_rebases_from_current_level_and_reaches_base_volume() {
-        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.2 });
+    fn shortening_fade_in_past_the_playhead_completes_immediately() {
+        let mut adjustment = PlaybackFadeAdjustment::default();
+        let old_gain = raw_fade_in_gain(4.0, 8.0);
+        assert!((old_gain - 0.5).abs() < 0.0001);
 
-        let at_edit = apply(&mut adjustment, 0.8, 2.0, 4.0, 1.0);
-        assert!((at_edit - 0.2).abs() < 0.0001);
+        rebase(
+            &mut adjustment,
+            PlaybackFadeEdit {
+                fade_in_changed: true,
+                fade_out_changed: false,
+                fade_in_secs: 3.0,
+                fade_out_secs: 0.0,
+                fade_in_elapsed_secs: 4.0,
+                fade_out_remaining_secs: None,
+                current_fade_in_gain: old_gain,
+                current_fade_out_gain: 1.0,
+            },
+        );
+        let (at_edit, _) = apply_gains(&mut adjustment, 4.0, 3.0, None, 0.0);
+        assert!((at_edit - 1.0).abs() < 0.0001);
+        assert!(adjustment.fade_in.is_none());
+    }
 
-        let halfway = apply(&mut adjustment, 0.8, 3.0, 4.0, 1.0);
+    #[test]
+    fn shortening_fade_in_inside_the_new_region_preserves_level_and_finishes_on_time() {
+        let mut adjustment = PlaybackFadeAdjustment::default();
+        let old_gain = raw_fade_in_gain(1.0, 8.0);
+        assert!((old_gain - 0.125).abs() < 0.0001);
+
+        rebase(
+            &mut adjustment,
+            PlaybackFadeEdit {
+                fade_in_changed: true,
+                fade_out_changed: false,
+                fade_in_secs: 3.0,
+                fade_out_secs: 0.0,
+                fade_in_elapsed_secs: 1.0,
+                fade_out_remaining_secs: None,
+                current_fade_in_gain: old_gain,
+                current_fade_out_gain: 1.0,
+            },
+        );
+        let (at_edit, _) = apply_gains(&mut adjustment, 1.0, 3.0, None, 0.0);
+        let (halfway, _) = apply_gains(&mut adjustment, 2.0, 3.0, None, 0.0);
+        let (completed, _) = apply_gains(&mut adjustment, 3.0, 3.0, None, 0.0);
+        assert!((at_edit - 0.125).abs() < 0.0001);
+        assert!((halfway - 0.5625).abs() < 0.0001);
+        assert!((completed - 1.0).abs() < 0.0001);
+        assert!(adjustment.fade_in.is_none());
+    }
+
+    #[test]
+    fn lengthening_fade_in_rebases_from_the_current_gain_to_unity() {
+        let mut adjustment = PlaybackFadeAdjustment::default();
+        let old_gain = raw_fade_in_gain(4.0, 8.0);
+
+        rebase(
+            &mut adjustment,
+            PlaybackFadeEdit {
+                fade_in_changed: true,
+                fade_out_changed: false,
+                fade_in_secs: 12.0,
+                fade_out_secs: 0.0,
+                fade_in_elapsed_secs: 4.0,
+                fade_out_remaining_secs: None,
+                current_fade_in_gain: old_gain,
+                current_fade_out_gain: 1.0,
+            },
+        );
+        let (at_edit, _) = apply_gains(&mut adjustment, 4.0, 12.0, None, 0.0);
+        let (halfway, _) = apply_gains(&mut adjustment, 8.0, 12.0, None, 0.0);
+        let (completed, _) = apply_gains(&mut adjustment, 12.0, 12.0, None, 0.0);
+        assert!((at_edit - 0.5).abs() < 0.0001);
+        assert!((halfway - 0.75).abs() < 0.0001);
+        assert!((completed - 1.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn adding_fade_in_to_an_already_full_level_never_exceeds_unity() {
+        let mut adjustment = PlaybackFadeAdjustment::default();
+        rebase(
+            &mut adjustment,
+            PlaybackFadeEdit {
+                fade_in_changed: true,
+                fade_out_changed: false,
+                fade_in_secs: 5.0,
+                fade_out_secs: 0.0,
+                fade_in_elapsed_secs: 1.0,
+                fade_out_remaining_secs: None,
+                current_fade_in_gain: 1.0,
+                current_fade_out_gain: 1.0,
+            },
+        );
+
+        for elapsed in [1.0, 2.0, 3.5, 5.0, 6.0] {
+            let (fade_in_gain, _) = apply_gains(&mut adjustment, elapsed, 5.0, None, 0.0);
+            assert!((fade_in_gain - 1.0).abs() < 0.0001);
+            assert!(fade_in_gain <= 1.0);
+        }
+    }
+
+    #[test]
+    fn shortening_fade_out_before_its_new_region_restores_unfaded_gain() {
+        let mut adjustment = PlaybackFadeAdjustment::default();
+        let old_gain = raw_fade_out_gain(Some(5.0), 8.0);
+        assert!((old_gain - 0.625).abs() < 0.0001);
+
+        rebase(
+            &mut adjustment,
+            PlaybackFadeEdit {
+                fade_in_changed: false,
+                fade_out_changed: true,
+                fade_in_secs: 0.0,
+                fade_out_secs: 3.0,
+                fade_in_elapsed_secs: 10.0,
+                fade_out_remaining_secs: Some(5.0),
+                current_fade_in_gain: 1.0,
+                current_fade_out_gain: old_gain,
+            },
+        );
+        let (_, at_edit) = apply_gains(&mut adjustment, 10.0, 0.0, Some(5.0), 3.0);
+        assert!((at_edit - 1.0).abs() < 0.0001);
+        assert!(adjustment.fade_out.is_none());
+    }
+
+    #[test]
+    fn shortening_fade_out_inside_its_new_region_rebases_to_zero_at_boundary() {
+        let mut adjustment = PlaybackFadeAdjustment::default();
+        let old_gain = raw_fade_out_gain(Some(2.0), 8.0);
+        assert!((old_gain - 0.25).abs() < 0.0001);
+
+        rebase(
+            &mut adjustment,
+            PlaybackFadeEdit {
+                fade_in_changed: false,
+                fade_out_changed: true,
+                fade_in_secs: 0.0,
+                fade_out_secs: 3.0,
+                fade_in_elapsed_secs: 10.0,
+                fade_out_remaining_secs: Some(2.0),
+                current_fade_in_gain: 1.0,
+                current_fade_out_gain: old_gain,
+            },
+        );
+        let (_, at_edit) = apply_gains(&mut adjustment, 10.0, 0.0, Some(2.0), 3.0);
+        let (_, halfway) = apply_gains(&mut adjustment, 10.0, 0.0, Some(1.0), 3.0);
+        let (_, at_end) = apply_gains(&mut adjustment, 10.0, 0.0, Some(0.0), 3.0);
+        assert!((at_edit - 0.25).abs() < 0.0001);
+        assert!((halfway - 0.125).abs() < 0.0001);
+        assert!(at_end.abs() < 0.0001);
+        assert!(adjustment.fade_out.is_none());
+    }
+
+    #[test]
+    fn lengthening_fade_out_from_full_level_fades_to_zero_over_remaining_time() {
+        let mut adjustment = PlaybackFadeAdjustment::default();
+        rebase(
+            &mut adjustment,
+            PlaybackFadeEdit {
+                fade_in_changed: false,
+                fade_out_changed: true,
+                fade_in_secs: 0.0,
+                fade_out_secs: 8.0,
+                fade_in_elapsed_secs: 10.0,
+                fade_out_remaining_secs: Some(5.0),
+                current_fade_in_gain: 1.0,
+                current_fade_out_gain: 1.0,
+            },
+        );
+
+        let (_, at_edit) = apply_gains(&mut adjustment, 10.0, 0.0, Some(5.0), 8.0);
+        let (_, halfway) = apply_gains(&mut adjustment, 10.0, 0.0, Some(2.5), 8.0);
+        let (_, at_end) = apply_gains(&mut adjustment, 10.0, 0.0, Some(0.0), 8.0);
+        assert!((at_edit - 1.0).abs() < 0.0001);
         assert!((halfway - 0.5).abs() < 0.0001);
-
-        let completed = apply(&mut adjustment, 0.8, 4.0, 4.0, 1.0);
-        assert!((completed - 0.8).abs() < 0.0001);
-        assert!(adjustment.is_none());
-    }
-
-    #[test]
-    fn shortening_fade_in_below_elapsed_time_still_completes_smoothly() {
-        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.2 });
-
-        let at_edit = apply(&mut adjustment, 0.8, 10.0, 2.0, 1.0);
-        assert!((at_edit - 0.2).abs() < 0.0001);
-
-        let halfway = apply(&mut adjustment, 0.8, 11.0, 2.0, 1.0);
-        assert!((halfway - 0.5).abs() < 0.0001);
-
-        let completed = apply(&mut adjustment, 0.8, 12.0, 2.0, 1.0);
-        assert!((completed - 0.8).abs() < 0.0001);
-        assert!(adjustment.is_none());
-    }
-
-    #[test]
-    fn editing_fade_in_after_its_original_duration_can_extend_from_current_level() {
-        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.4 });
-
-        let at_edit = apply(&mut adjustment, 0.8, 15.0, 8.0, 1.0);
-        assert!((at_edit - 0.4).abs() < 0.0001);
-
-        let halfway = apply(&mut adjustment, 0.8, 19.0, 8.0, 1.0);
-        assert!((halfway - 0.6).abs() < 0.0001);
-
-        let completed = apply(&mut adjustment, 0.8, 23.0, 8.0, 1.0);
-        assert!((completed - 0.8).abs() < 0.0001);
-    }
-
-    #[test]
-    fn edit_during_dynamic_fade_preserves_the_combined_gain_envelope() {
-        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.2 });
-
-        let at_edit = apply(&mut adjustment, 0.4, 1.0, 4.0, 1.0);
-        assert!((at_edit - 0.2).abs() < 0.0001);
-
-        let later = apply(&mut adjustment, 0.6, 2.5, 4.0, 1.0);
-        assert!((later - 0.45).abs() < 0.0001);
-    }
-
-    #[test]
-    fn edit_during_fade_out_preserves_level_and_still_reaches_silence() {
-        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.3 });
-
-        let at_edit = apply(&mut adjustment, 0.8, 10.0, 0.0, 0.5);
-        assert!((at_edit - 0.3).abs() < 0.0001);
-
-        let halfway_to_end = apply(&mut adjustment, 0.8, 10.0, 0.0, 0.25);
-        assert!((halfway_to_end - 0.15).abs() < 0.0001);
-
-        let at_end = apply(&mut adjustment, 0.8, 10.0, 0.0, 0.0);
         assert!(at_end.abs() < 0.0001);
     }
 
     #[test]
-    fn volume_changes_preserve_the_rebased_envelope_ratio() {
-        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.35 });
+    fn lengthening_fade_out_preserves_existing_attenuation_then_reaches_zero() {
+        let mut adjustment = PlaybackFadeAdjustment::default();
+        let old_gain = raw_fade_out_gain(Some(1.5), 3.0);
+        assert!((old_gain - 0.5).abs() < 0.0001);
 
-        let initial = apply(&mut adjustment, 0.7, 10.0, 0.0, 1.0);
-        assert!((initial - 0.35).abs() < 0.0001);
-
-        let after_volume_change = apply(&mut adjustment, 0.8, 10.0, 0.0, 1.0);
-        assert!((after_volume_change - 0.4).abs() < 0.0001);
+        rebase(
+            &mut adjustment,
+            PlaybackFadeEdit {
+                fade_in_changed: false,
+                fade_out_changed: true,
+                fade_in_secs: 0.0,
+                fade_out_secs: 8.0,
+                fade_in_elapsed_secs: 10.0,
+                fade_out_remaining_secs: Some(1.5),
+                current_fade_in_gain: 1.0,
+                current_fade_out_gain: old_gain,
+            },
+        );
+        let (_, at_edit) = apply_gains(&mut adjustment, 10.0, 0.0, Some(1.5), 8.0);
+        let (_, halfway) = apply_gains(&mut adjustment, 10.0, 0.0, Some(0.75), 8.0);
+        let (_, at_end) = apply_gains(&mut adjustment, 10.0, 0.0, Some(0.0), 8.0);
+        assert!((at_edit - 0.5).abs() < 0.0001);
+        assert!((halfway - 0.25).abs() < 0.0001);
+        assert!(at_end.abs() < 0.0001);
     }
 
     #[test]
-    fn volume_change_updates_a_pending_anchor_before_resume() {
-        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.4 });
-        update_pending_playback_fade_anchor(&mut adjustment, 0.6);
+    fn changing_one_fade_does_not_rebase_the_other_fade() {
+        let mut adjustment = PlaybackFadeAdjustment::default();
+        let current_fade_in = raw_fade_in_gain(2.0, 4.0);
+        let current_fade_out = raw_fade_out_gain(Some(5.0), 8.0);
 
-        let resumed = apply(&mut adjustment, 0.8, 1.0, 4.0, 1.0);
-        assert!((resumed - 0.6).abs() < 0.0001);
+        rebase(
+            &mut adjustment,
+            PlaybackFadeEdit {
+                fade_in_changed: false,
+                fade_out_changed: true,
+                fade_in_secs: 4.0,
+                fade_out_secs: 3.0,
+                fade_in_elapsed_secs: 2.0,
+                fade_out_remaining_secs: Some(5.0),
+                current_fade_in_gain: current_fade_in,
+                current_fade_out_gain: current_fade_out,
+            },
+        );
+        let (fade_in_gain, fade_out_gain) = apply_gains(&mut adjustment, 2.0, 4.0, Some(5.0), 3.0);
+        assert!((fade_in_gain - current_fade_in).abs() < 0.0001);
+        assert!((fade_out_gain - 1.0).abs() < 0.0001);
     }
 
     #[test]
-    fn edit_while_paused_is_rebased_on_the_first_resumed_control_tick() {
-        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.4 });
+    fn changing_fade_in_does_not_rebase_fade_out() {
+        let mut adjustment = PlaybackFadeAdjustment::default();
+        let current_fade_in = raw_fade_in_gain(1.0, 8.0);
+        let current_fade_out = raw_fade_out_gain(Some(2.0), 8.0);
 
-        // The worker does not call the adjustment helper while the Cue is paused.
-        assert!(matches!(
-            adjustment.as_ref(),
-            Some(PlaybackFadeAdjustment::Pending { start_volume }) if (*start_volume - 0.4).abs() < 0.0001
-        ));
-
-        let resumed = apply(&mut adjustment, 0.8, 1.0, 4.0, 1.0);
-        assert!((resumed - 0.4).abs() < 0.0001);
+        rebase(
+            &mut adjustment,
+            PlaybackFadeEdit {
+                fade_in_changed: true,
+                fade_out_changed: false,
+                fade_in_secs: 3.0,
+                fade_out_secs: 8.0,
+                fade_in_elapsed_secs: 1.0,
+                fade_out_remaining_secs: Some(2.0),
+                current_fade_in_gain: current_fade_in,
+                current_fade_out_gain: current_fade_out,
+            },
+        );
+        let (fade_in_gain, fade_out_gain) = apply_gains(&mut adjustment, 1.0, 3.0, Some(2.0), 8.0);
+        assert!((fade_in_gain - current_fade_in).abs() < 0.0001);
+        assert!((fade_out_gain - current_fade_out).abs() < 0.0001);
     }
 
     #[test]
-    fn edit_while_fade_in_and_fade_out_overlap_remains_continuous() {
-        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.12 });
+    fn overlapping_fade_edits_preserve_both_current_gains() {
+        let mut adjustment = PlaybackFadeAdjustment::default();
+        let current_fade_in = raw_fade_in_gain(2.0, 4.0);
+        let current_fade_out = raw_fade_out_gain(Some(2.0), 4.0);
 
-        let at_edit = apply(&mut adjustment, 0.8, 1.0, 4.0, 0.6);
-        assert!((at_edit - 0.12).abs() < 0.0001);
+        rebase(
+            &mut adjustment,
+            PlaybackFadeEdit {
+                fade_in_changed: true,
+                fade_out_changed: true,
+                fade_in_secs: 8.0,
+                fade_out_secs: 6.0,
+                fade_in_elapsed_secs: 2.0,
+                fade_out_remaining_secs: Some(2.0),
+                current_fade_in_gain: current_fade_in,
+                current_fade_out_gain: current_fade_out,
+            },
+        );
+        let (at_edit_in, at_edit_out) = apply_gains(&mut adjustment, 2.0, 8.0, Some(2.0), 6.0);
+        assert!((at_edit_in - current_fade_in).abs() < 0.0001);
+        assert!((at_edit_out - current_fade_out).abs() < 0.0001);
 
-        let later = apply(&mut adjustment, 0.8, 3.0, 4.0, 0.3);
-        assert!(later.is_finite());
-        assert!(later >= 0.0);
+        let (later_in, later_out) = apply_gains(&mut adjustment, 5.0, 8.0, Some(1.0), 6.0);
+        assert!(later_in >= at_edit_in && later_in <= 1.0);
+        assert!(later_out <= at_edit_out && later_out >= 0.0);
     }
 
     #[test]
-    fn repeated_fade_edits_reanchor_to_the_latest_audible_level() {
-        let mut adjustment = Some(PlaybackFadeAdjustment::Pending { start_volume: 0.4 });
-        let first = apply(&mut adjustment, 0.8, 10.0, 0.0, 1.0);
-        assert!((first - 0.4).abs() < 0.0001);
+    fn repeated_live_edits_reanchor_to_the_latest_effective_gain() {
+        let mut adjustment = PlaybackFadeAdjustment::default();
+        rebase(
+            &mut adjustment,
+            PlaybackFadeEdit {
+                fade_in_changed: true,
+                fade_out_changed: false,
+                fade_in_secs: 12.0,
+                fade_out_secs: 0.0,
+                fade_in_elapsed_secs: 2.0,
+                fade_out_remaining_secs: None,
+                current_fade_in_gain: 0.25,
+                current_fade_out_gain: 1.0,
+            },
+        );
+        let (first_edit_gain, _) = apply_gains(&mut adjustment, 4.0, 12.0, None, 0.0);
+        assert!((first_edit_gain - 0.4).abs() < 0.0001);
 
-        adjustment = Some(PlaybackFadeAdjustment::Pending {
-            start_volume: first,
-        });
-        let second = apply(&mut adjustment, 0.8, 10.0, 0.0, 1.0);
-        assert!((second - first).abs() < 0.0001);
+        rebase(
+            &mut adjustment,
+            PlaybackFadeEdit {
+                fade_in_changed: true,
+                fade_out_changed: false,
+                fade_in_secs: 8.0,
+                fade_out_secs: 0.0,
+                fade_in_elapsed_secs: 4.0,
+                fade_out_remaining_secs: None,
+                current_fade_in_gain: first_edit_gain,
+                current_fade_out_gain: 1.0,
+            },
+        );
+        let (at_second_edit, _) = apply_gains(&mut adjustment, 4.0, 8.0, None, 0.0);
+        let (later, _) = apply_gains(&mut adjustment, 6.0, 8.0, None, 0.0);
+        assert!((at_second_edit - first_edit_gain).abs() < 0.0001);
+        assert!((later - 0.7).abs() < 0.0001);
     }
 
     #[test]
-    fn loop_boundary_discards_the_previous_pass_live_edit_rebase() {
-        let mut adjustment = Some(PlaybackFadeAdjustment::Scale { gain_scale: 0.5 });
+    fn pause_keeps_the_rebased_gain_stable_until_playback_time_advances() {
+        let mut adjustment = PlaybackFadeAdjustment::default();
+        rebase(
+            &mut adjustment,
+            PlaybackFadeEdit {
+                fade_in_changed: true,
+                fade_out_changed: false,
+                fade_in_secs: 5.0,
+                fade_out_secs: 0.0,
+                fade_in_elapsed_secs: 1.0,
+                fade_out_remaining_secs: None,
+                current_fade_in_gain: 0.2,
+                current_fade_out_gain: 1.0,
+            },
+        );
+        let (before_pause, _) = apply_gains(&mut adjustment, 2.0, 5.0, None, 0.0);
+        let (while_paused, _) = apply_gains(&mut adjustment, 2.0, 5.0, None, 0.0);
+        let (after_resume, _) = apply_gains(&mut adjustment, 3.0, 5.0, None, 0.0);
+        assert!((before_pause - 0.4).abs() < 0.0001);
+        assert!((while_paused - before_pause).abs() < 0.0001);
+        assert!((after_resume - 0.6).abs() < 0.0001);
+    }
+
+    #[test]
+    fn rebased_fade_gains_remain_relative_to_dynamic_and_master_volume() {
+        let mut adjustment = PlaybackFadeAdjustment {
+            fade_in: Some(PlaybackFadeInAdjustment {
+                start_gain: 0.5,
+                start_elapsed_secs: 1.0,
+                duration_secs: 3.0,
+            }),
+            fade_out: Some(PlaybackFadeOutAdjustment {
+                start_gain: 0.8,
+                start_remaining_secs: 4.0,
+            }),
+        };
+        let (fade_in_gain, fade_out_gain) = apply_gains(&mut adjustment, 2.0, 8.0, Some(3.0), 8.0);
+        let combined_gain = fade_in_gain * fade_out_gain;
+        let lower_dynamic_volume = 0.4 * combined_gain;
+        let higher_dynamic_volume = 0.8 * combined_gain;
+
+        assert!((combined_gain - 0.4).abs() < 0.0001);
+        assert!((lower_dynamic_volume - 0.16).abs() < 0.0001);
+        assert!((higher_dynamic_volume - 0.32).abs() < 0.0001);
+        assert!(higher_dynamic_volume <= 0.8);
+    }
+
+    #[test]
+    fn loop_boundary_discards_both_live_edit_rebases() {
+        let mut adjustment = PlaybackFadeAdjustment {
+            fade_in: Some(PlaybackFadeInAdjustment {
+                start_gain: 0.4,
+                start_elapsed_secs: 1.0,
+                duration_secs: 3.0,
+            }),
+            fade_out: Some(PlaybackFadeOutAdjustment {
+                start_gain: 0.5,
+                start_remaining_secs: 2.0,
+            }),
+        };
         let mut last_iteration = 0;
 
         assert!(reset_playback_fade_adjustment_for_loop_pass(
@@ -10531,7 +10895,8 @@ mod playback_fade_adjustment_tests {
             &mut last_iteration,
             1,
         ));
-        assert!(adjustment.is_none());
+        assert!(adjustment.fade_in.is_none());
+        assert!(adjustment.fade_out.is_none());
         assert_eq!(last_iteration, 1);
         assert!(!reset_playback_fade_adjustment_for_loop_pass(
             &mut adjustment,
