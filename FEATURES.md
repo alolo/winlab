@@ -19,6 +19,7 @@
 - Одновременное воспроизведение нескольких Audio Cue.
 - Loop для аудиособытий, Pause / Resume и StopFade.
 - Master Volume, Cue Trim, Volume Automation, Speed / Pitch.
+- Редактирование Playback Fade In / Fade Out и кривых во время воспроизведения; gain пересчитывается по текущей позиции и актуальной границе Cue / прохода Loop в Legacy и Sparse.
 - Изменение маршрутизации и выходных уровней во время воспроизведения.
 - Индивидуальный выбор выходного устройства для Audio Cue; Cue с Global default используют устройство приложения, а явно закреплённые Cue работают через выбранный endpoint.
 - Выбор Legacy (Rodio) или Sparse Runtime. Настройка движка сохраняется отдельно для приложения и каждого проекта.
@@ -38,7 +39,7 @@
 
 ### В разработке и планах
 
-- **Live Cue Editing:** изменение Fade In / Fade Out, Loop, Loop Region, Loop Count и границ Start / End во время воспроизведения; Seek в Waveform без остановки активной Cue.
+- **Live Cue Editing (оставшаяся часть):** изменение Loop, Loop Region, Loop Count и границ Start / End во время воспроизведения; Seek в Waveform без остановки активной Cue. Редактирование Playback Fade In / Fade Out вынесено в реализованные функции.
 - **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Parametric Equalizer, Gate и Limiter; Cue и Master Insert / Send / Return; сохранение хвостов Reverb / Delay после завершения исходной Cue.
 - **Generic MIDI Learn / MIDI Map Mode:** назначение MIDI-сообщений на фейдеры, потенциометры, кнопки, команды и параметры эффектов независимо от производителя контроллера.
 - **Playlist:** случайный порядок, бесконечный цикл группы и Crossfade между аудиособытиями.
@@ -82,6 +83,7 @@ This document describes available features and capabilities that are still in de
 - Simultaneous playback of multiple Audio Cues.
 - Loop for audio events, Pause / Resume, and StopFade.
 - Master Volume, Cue Trim, Volume Automation, and Speed / Pitch.
+- Live editing of Playback Fade In / Fade Out and fade curves; gain is recalculated from the current playback position and active Cue / Loop-pass boundary in Legacy and Sparse.
 - Live routing and output-level changes during playback.
 - Per-Cue output-device selection; Cues using Global default follow the application device, while explicitly routed Cues use their selected endpoint.
 - Legacy (Rodio) and Sparse Runtime selection. The engine preference is stored separately for the application and each project.
@@ -101,7 +103,7 @@ A long-duration Loop test used TASCAM US-366 ASIO: 12 simultaneously sounding Cu
 
 ### In development and planned
 
-- **Live Cue Editing:** change Fade In / Fade Out, Loop, Loop Region, Loop Count, and Start / End boundaries during playback; seek in Waveform without stopping the active Cue.
+- **Live Cue Editing (remaining scope):** change Loop, Loop Region, Loop Count, and Start / End boundaries during playback; seek in Waveform without stopping the active Cue. Playback Fade In / Fade Out editing is listed under implemented features.
 - **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Parametric Equalizer, Gate, and Limiter; Cue and Master Insert / Send / Return; Reverb / Delay tails that continue after the source Cue ends.
 - **Generic MIDI Learn / MIDI Map Mode:** map MIDI messages to faders, knobs, buttons, commands, and effect parameters, independently of controller brand.
 - **Playlist:** random playback order, infinite group loop, and crossfade between audio events.

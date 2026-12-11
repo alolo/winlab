@@ -18,10 +18,9 @@
 
 ### 3. Редактирование активного Audio Cue
 
-Некоторые параметры пока нельзя безопасно изменять во время воспроизведения:
+Playback Fade In / Fade Out и выбранную кривую можно изменять во время Playing. Gain пересчитывается по текущей позиции воспроизведения и актуальной границе Cue / прохода Loop; Legacy и Sparse используют общий evaluator.
 
-- Изменение Fade In / Fade Out может сбросить текущую слышимую громкость Cue.
-- Waveform отображает Fade линейно, даже если выбрана другая кривая огибающей.
+Оставшиеся ограничения runtime-редактирования активной Cue:
 - Seek по Waveform во время Playing может создать новый источник в состоянии Pause вместо продолжения воспроизведения с выбранной позиции.
 - Изменения Loop, Loop Region, Loop Count и границ Start / End пока не применяются к уже воспроизводящейся Cue в реальном времени.
 
@@ -63,10 +62,9 @@ Sparse Runtime currently supports ASIO only in the Windows build. WASAPI and Dir
 
 ### 3. Editing an active Audio Cue
 
-Some parameters cannot yet be safely changed during playback:
+Playback Fade In / Fade Out and the selected curve can be edited while Playing. Gain is recalculated from the current playback position and active Cue / Loop-pass boundary; Legacy and Sparse use the same evaluator.
 
-- Changing Fade In / Fade Out may reset the Cue's current audible level.
-- Waveform displays Fade as a linear shape even when another fade curve is selected.
+Remaining limitations for live editing of an active Cue:
 - Seeking in Waveform while Playing may create a replacement source in the Paused state instead of continuing playback from the selected position.
 - Changes to Loop, Loop Region, Loop Count, and Start / End boundaries are not yet applied to an already-playing Cue in real time.
 

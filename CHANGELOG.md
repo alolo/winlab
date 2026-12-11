@@ -10,6 +10,7 @@
 - Добавлен выбор Legacy (Rodio) или Sparse Runtime. Настройка движка хранится отдельно для приложения и каждого проекта; при повторном открытии проект восстанавливает собственный выбор.
 - Добавлен индивидуальный выбор выходного устройства для Audio Cue в I/O Routing. Cue с Global default следуют настройке приложения, а Cue с закреплённым endpoint продолжают работать через собственный поток при смене глобального устройства.
 - Улучшены согласованный запуск нескольких Cue, управление аудиоресурсами при повторном запуске и завершение Audio Worker.
+- Добавлено редактирование Playback Fade In / Fade Out и выбранной кривой во время воспроизведения. Gain пересчитывается по текущей позиции воспроизведения и актуальной границе Cue / прохода Loop; Legacy и Sparse используют общий механизм вычисления.
 
 **Устойчивость и работа с устройствами**
 
@@ -49,6 +50,7 @@
 - Added the Legacy (Rodio) / Sparse Runtime selector. The engine preference is stored separately for the application and each project; a project restores its own selection when reopened.
 - Added per-Cue output-device selection in I/O Routing. Cues using Global default follow the application setting, while Cues pinned to an endpoint keep using their own stream when the global device changes.
 - Improved coordinated Cue launching, audio-resource handling during repeated starts, and Audio Worker shutdown.
+- Added live editing of Playback Fade In / Fade Out and the selected fade curve. Gain is recalculated from the current playback position and the active Cue / Loop-pass boundary; Legacy and Sparse use the same evaluation path.
 
 **Reliability and device handling**
 

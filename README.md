@@ -14,6 +14,7 @@
 - Режимы Normal, Playlist, All Cues и Timeline; Auto-Continue и Auto-Follow.
 - Одновременное воспроизведение нескольких Audio Cue, Loop, Pause / Resume, Stop и StopFade.
 - Управление громкостью, Cue Trim, маршрутизацией, Speed / Pitch и Volume Automation.
+- Изменение Playback Fade In / Fade Out и кривых во время воспроизведения.
 - Два аудиодвижка: Legacy (Rodio) и Sparse Runtime.
 - MIDI Output и OSC Output.
 - Сохранение выбора аудиодвижка отдельно для приложения и каждого проекта.
@@ -31,7 +32,7 @@
 
 ### Разработка
 
-В работе находятся редактирование активного Cue без прерывания воспроизведения, собственные DSP-эффекты и маршрутизация FX, универсальное назначение MIDI-контроллеров, а также дополнительные функции Playlist и экспорта партитуры. Полный список приведён в [FEATURES.md](FEATURES.md).
+В работе остаются runtime-изменения Loop, Loop Region, Loop Count и границ Start / End, а также Seek по Waveform во время воспроизведения. Разрабатываются собственные DSP-эффекты и маршрутизация FX, универсальное назначение MIDI-контроллеров, дополнительные функции Playlist и экспорт партитуры. Полный список приведён в [FEATURES.md](FEATURES.md).
 
 ### Известные ограничения
 
@@ -74,6 +75,7 @@
 - Normal, Playlist, All Cues, and Timeline modes; Auto-Continue and Auto-Follow.
 - Simultaneous playback of multiple Audio Cues, Loop, Pause / Resume, Stop, and StopFade.
 - Volume, Cue Trim, routing, Speed / Pitch, and Volume Automation controls.
+- Live editing of Playback Fade In / Fade Out and fade curves.
 - Two playback engines: Legacy (Rodio) and Sparse Runtime.
 - MIDI Output and OSC Output.
 - Separate playback-engine preferences for the application and each project.
@@ -91,7 +93,7 @@ The application setting defines the default engine. Each project stores its own 
 
 ### Development
 
-Work in progress includes live editing of a playing Cue, native DSP effects and FX routing, generic MIDI controller mapping, and additional Playlist and score-export features. See [FEATURES.md](FEATURES.md) for the current list.
+Remaining live-editing work includes Loop, Loop Region, Loop Count, Start / End boundaries, and Waveform Seek during playback. Native DSP effects and FX routing, generic MIDI controller mapping, and additional Playlist and score-export features are also in development. See [FEATURES.md](FEATURES.md) for the current list.
 
 ### Known limitations
 
