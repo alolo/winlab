@@ -34,6 +34,7 @@ struct ThemePalette {
     volume_automation: Color32,
     marker_end: Color32,
     dark_mode: bool,
+    is_custom: bool,
 }
 
 impl ThemePalette {
@@ -50,7 +51,8 @@ impl ThemePalette {
             accent: Color32::from_rgb(90, 170, 255),
             accent2: Color32::from_rgb(60, 220, 130),
             text: Color32::from_rgb(220, 220, 230),
-            text_dim: Color32::from_rgb(150, 150, 165),
+            // Muted labels remain legible on selected, active and paused rows too.
+            text_dim: Color32::from_rgb(205, 205, 215),
             text_active: Color32::from_rgb(80, 255, 140),
             border: Color32::from_rgb(50, 50, 65),
             field_border: Color32::WHITE,
@@ -65,8 +67,9 @@ impl ThemePalette {
             marker_loop: Color32::from_rgb(255, 180, 40),
             loop_region: Color32::from_rgb(75, 155, 245),
             volume_automation: Color32::from_rgb(80, 225, 175),
-            marker_end: Color32::from_rgb(220, 60, 60),
+            marker_end: Color32::from_rgb(255, 119, 119),
             dark_mode: true,
+            is_custom: false,
         }
     }
 
@@ -96,12 +99,14 @@ impl ThemePalette {
             stop_btn: Color32::from_rgb(185, 55, 55),
             pause_btn: Color32::from_rgb(170, 120, 20),
             wave_fill: Color32::from_rgb(70, 125, 195),
-            marker_start: Color32::from_rgb(30, 145, 90),
-            marker_loop: Color32::from_rgb(210, 135, 25),
+            // Darker marker hues keep their small labels readable on the light waveform.
+            marker_start: Color32::from_rgb(0, 100, 60),
+            marker_loop: Color32::from_rgb(138, 79, 0),
             loop_region: Color32::from_rgb(45, 115, 205),
             volume_automation: Color32::from_rgb(0, 145, 115),
             marker_end: Color32::from_rgb(190, 55, 55),
             dark_mode: false,
+            is_custom: false,
         }
     }
 
@@ -133,6 +138,7 @@ impl ThemePalette {
             ThemePreset::Black => Self::black(),
             ThemePreset::Custom => {
                 let mut palette = Self::dark();
+                palette.is_custom = true;
                 palette.bg_dark = rgb(settings.window_color);
                 palette.bg_panel = rgb(settings.panel_color);
                 palette.text = rgb(settings.text_color);
@@ -189,6 +195,94 @@ fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
     )
 }
 
+/// Composite a translucent UI surface over the content behind it.
+/// Color32 stores premultiplied RGB channels, so the foreground channels
+/// already include alpha and must not be multiplied by it a second time.
+fn composite_over(background: Color32, foreground: Color32) -> Color32 {
+    let inverse_alpha = 255_u16 - u16::from(foreground.a());
+    let channel = |front: u8, back: u8| {
+        let background_contribution = (u16::from(back) * inverse_alpha + 127) / 255;
+        (u16::from(front) + background_contribution).min(255) as u8
+    };
+    Color32::from_rgb(
+        channel(foreground.r(), background.r()),
+        channel(foreground.g(), background.g()),
+        channel(foreground.b(), background.b()),
+    )
+}
+
+/// Surfaces on which ordinary UI text and state indicators can appear.
+/// Includes Material surfaces and Liquid Glass surfaces composited over both
+/// black and white backdrops, bounding the possible desktop/window underlay.
+fn theme_surfaces(palette: ThemePalette) -> [Color32; 31] {
+    let input_hover = mix(palette.input_bg, palette.accent, 0.10);
+    let input_active = mix(palette.input_bg, palette.accent, 0.16);
+
+    let black_window = composite_over(Color32::BLACK, palette.bg_dark);
+    let black_panel = composite_over(black_window, palette.bg_panel);
+    let black_row = composite_over(black_panel, palette.bg_row);
+    let black_alternate_row = composite_over(black_panel, palette.bg_row_alt);
+    let black_button = composite_over(black_panel, palette.button_bg);
+
+    let white_window = composite_over(Color32::WHITE, palette.bg_dark);
+    let white_panel = composite_over(white_window, palette.bg_panel);
+    let white_row = composite_over(white_panel, palette.bg_row);
+    let white_alternate_row = composite_over(white_panel, palette.bg_row_alt);
+    let white_button = composite_over(white_panel, palette.button_bg);
+
+    [
+        palette.bg_selected,
+        palette.bg_active,
+        palette.bg_paused,
+        palette.hovered,
+        palette.input_bg,
+        input_hover,
+        input_active,
+        black_window,
+        black_panel,
+        black_row,
+        black_alternate_row,
+        palette.bg_selected,
+        palette.bg_active,
+        palette.bg_paused,
+        palette.hovered,
+        black_button,
+        palette.input_bg,
+        input_hover,
+        input_active,
+        white_window,
+        white_panel,
+        white_row,
+        white_alternate_row,
+        palette.bg_selected,
+        palette.bg_active,
+        palette.bg_paused,
+        palette.hovered,
+        white_button,
+        palette.input_bg,
+        input_hover,
+        input_active,
+    ]
+}
+
+fn meets_theme_contrast(palette: ThemePalette, foreground: Color32, minimum: f32) -> bool {
+    theme_surfaces(palette)
+        .into_iter()
+        .all(|background| contrast_ratio(foreground, background) >= minimum)
+}
+
+fn first_theme_color_meeting_contrast(
+    palette: ThemePalette,
+    candidates: impl IntoIterator<Item = Color32>,
+    minimum: f32,
+    fallback: Color32,
+) -> Color32 {
+    candidates
+        .into_iter()
+        .find(|candidate| meets_theme_contrast(palette, *candidate, minimum))
+        .unwrap_or(fallback)
+}
+
 static ACTIVE_PALETTE: Lazy<RwLock<ThemePalette>> = Lazy::new(|| RwLock::new(ThemePalette::dark()));
 static ACTIVE_FONT_SCALE: Lazy<RwLock<f32>> = Lazy::new(|| RwLock::new(1.0));
 
@@ -197,6 +291,10 @@ pub struct Theme;
 impl Theme {
     fn palette() -> ThemePalette {
         *ACTIVE_PALETTE.read()
+    }
+
+    pub fn is_custom() -> bool {
+        Self::palette().is_custom
     }
 
     /// Current text/Cue List scale factor (1.0 = 100%).
@@ -249,6 +347,49 @@ impl Theme {
         style.visuals.widgets.active.corner_radius = control_radius;
         style.visuals.widgets.open.corner_radius = control_radius;
 
+        let muted_text_color = if palette.is_custom {
+            palette.text_dim
+        } else {
+            first_theme_color_meeting_contrast(
+                palette,
+                [palette.text_dim, palette.text],
+                4.5,
+                palette.text,
+            )
+        };
+        let accent_text_color = if palette.is_custom {
+            palette.accent
+        } else {
+            first_theme_color_meeting_contrast(
+                palette,
+                [
+                    palette.accent,
+                    Color32::from_rgb(176, 213, 255),
+                    Color32::from_rgb(25, 75, 140),
+                    palette.text,
+                ],
+                4.5,
+                palette.text,
+            )
+        };
+        let selection_outline_color = if palette.is_custom {
+            palette.accent
+        } else {
+            first_theme_color_meeting_contrast(
+                palette,
+                [
+                    palette.accent,
+                    Color32::from_rgb(176, 213, 255),
+                    Color32::from_rgb(25, 75, 140),
+                    palette.text,
+                    Color32::WHITE,
+                    Color32::from_rgb(35, 40, 48),
+                ],
+                3.0,
+                palette.text,
+            )
+        };
+
         style.visuals.panel_fill = palette.bg_panel;
         style.visuals.window_fill = palette.bg_dark;
         style.visuals.extreme_bg_color = palette.input_bg;
@@ -264,19 +405,19 @@ impl Theme {
                 palette.border
             },
         );
-        style.visuals.hyperlink_color = palette.accent;
+        style.visuals.hyperlink_color = accent_text_color;
 
         style.visuals.widgets.noninteractive.bg_fill = palette.bg_row;
-        style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.text_dim);
+        style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, muted_text_color);
         style.visuals.widgets.inactive.bg_fill = palette.button_bg;
         style.visuals.widgets.inactive.weak_bg_fill = palette.button_bg;
         style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.text);
         style.visuals.widgets.hovered.bg_fill = palette.hovered;
         style.visuals.widgets.hovered.weak_bg_fill = palette.hovered;
-        style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, palette.accent);
+        style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, accent_text_color);
         style.visuals.widgets.active.bg_fill = palette.bg_selected;
         style.visuals.widgets.active.weak_bg_fill = palette.bg_selected;
-        style.visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, palette.accent);
+        style.visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, accent_text_color);
         style.visuals.widgets.open.bg_fill = palette.bg_panel;
         style.visuals.widgets.open.weak_bg_fill = palette.bg_panel;
         style.visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, palette.text);
@@ -284,7 +425,7 @@ impl Theme {
         // Editable fields draw their own always-visible border via input_scope;
         // ordinary buttons retain the selected theme's normal widget outline.
         style.visuals.selection.bg_fill = palette.bg_selected;
-        style.visuals.selection.stroke = Stroke::new(1.0_f32, palette.accent);
+        style.visuals.selection.stroke = Stroke::new(1.0_f32, selection_outline_color);
 
         style.spacing.item_spacing = egui::vec2(6.0, 4.0);
         style.spacing.button_padding = if glass {
@@ -317,33 +458,332 @@ impl Theme {
     pub fn accent() -> Color32 {
         Self::palette().accent
     }
+    /// Accent color for small text labels. Built-in themes use a shade that
+    /// keeps 4.5:1 contrast on every standard UI surface; Custom keeps its palette.
+    pub fn accent_text() -> Color32 {
+        let palette = Self::palette();
+        if palette.is_custom {
+            palette.accent
+        } else {
+            first_theme_color_meeting_contrast(
+                palette,
+                [
+                    palette.accent,
+                    Color32::from_rgb(176, 213, 255),
+                    Color32::from_rgb(25, 75, 140),
+                    palette.text,
+                ],
+                4.5,
+                palette.text,
+            )
+        }
+    }
+
+    /// Secondary accent for small text labels such as Post-Wait values.
+    pub fn accent2_text() -> Color32 {
+        let palette = Self::palette();
+        if palette.is_custom {
+            palette.accent2
+        } else {
+            first_theme_color_meeting_contrast(
+                palette,
+                [
+                    palette.accent2,
+                    Color32::from_rgb(105, 255, 160),
+                    Color32::from_rgb(0, 100, 60),
+                    palette.text,
+                ],
+                4.5,
+                palette.text,
+            )
+        }
+    }
+
+    pub fn selection_outline() -> Color32 {
+        let palette = Self::palette();
+        if palette.is_custom {
+            palette.accent
+        } else {
+            first_theme_color_meeting_contrast(
+                palette,
+                [
+                    palette.accent,
+                    Color32::from_rgb(176, 213, 255),
+                    Color32::from_rgb(25, 75, 140),
+                    palette.text,
+                    Color32::WHITE,
+                    Color32::from_rgb(35, 40, 48),
+                ],
+                3.0,
+                palette.text,
+            )
+        }
+    }
+
     pub fn accent2() -> Color32 {
         Self::palette().accent2
     }
     pub fn text() -> Color32 {
         Self::palette().text
     }
+    pub fn accessible_text() -> Color32 {
+        let palette = Self::palette();
+        if palette.is_custom || meets_theme_contrast(palette, palette.text, 4.5) {
+            palette.text
+        } else {
+            first_theme_color_meeting_contrast(
+                palette,
+                [palette.text, Color32::WHITE, Color32::from_rgb(35, 40, 48)],
+                4.5,
+                palette.text,
+            )
+        }
+    }
     pub fn text_dim() -> Color32 {
-        Self::palette().text_dim
+        let palette = Self::palette();
+        if palette.is_custom {
+            palette.text_dim
+        } else {
+            Self::accessible_muted_text()
+        }
+    }
+    pub fn accessible_muted_text() -> Color32 {
+        let palette = Self::palette();
+        if palette.is_custom || meets_theme_contrast(palette, palette.text_dim, 4.5) {
+            palette.text_dim
+        } else {
+            Self::accessible_text()
+        }
     }
     pub fn text_active() -> Color32 {
-        Self::palette().text_active
+        let palette = Self::palette();
+        if palette.is_custom {
+            palette.text_active
+        } else {
+            first_theme_color_meeting_contrast(
+                palette,
+                [
+                    palette.text_active,
+                    Color32::from_rgb(105, 255, 160),
+                    Color32::from_rgb(0, 100, 60),
+                    palette.text,
+                ],
+                4.5,
+                palette.text,
+            )
+        }
     }
     pub fn border() -> Color32 {
         Self::palette().border
     }
-    /// Apply the current theme's editable-field fill to a control such as ComboBox.
-    /// The local scope prevents ordinary buttons from inheriting input colors.
+
+    /// Error text uses a readable red on built-in themes; Custom retains its
+    /// previous fixed error-red colour.
+    pub fn error_text() -> Color32 {
+        let palette = Self::palette();
+        if palette.is_custom {
+            Color32::from_rgb(235, 85, 85)
+        } else {
+            first_theme_color_meeting_contrast(
+                palette,
+                [
+                    Color32::from_rgb(255, 190, 190),
+                    Color32::from_rgb(180, 35, 24),
+                    palette.text,
+                ],
+                4.5,
+                palette.text,
+            )
+        }
+    }
+
+    pub fn error_border() -> Color32 {
+        let palette = Self::palette();
+        if palette.is_custom {
+            Color32::from_rgb(220, 65, 65)
+        } else {
+            Self::error_text()
+        }
+    }
+
+    pub fn pause_outline() -> Color32 {
+        let palette = Self::palette();
+        if palette.is_custom {
+            palette.pause_btn
+        } else {
+            first_theme_color_meeting_contrast(
+                palette,
+                [
+                    palette.pause_btn,
+                    Color32::from_rgb(255, 215, 94),
+                    Color32::from_rgb(133, 80, 0),
+                    palette.text,
+                ],
+                3.0,
+                palette.text,
+            )
+        }
+    }
+
+    pub fn group_outline() -> Color32 {
+        let palette = Self::palette();
+        if palette.is_custom || meets_theme_contrast(palette, palette.group_outline, 3.5) {
+            palette.group_outline
+        } else {
+            first_theme_color_meeting_contrast(
+                palette,
+                [Color32::from_rgb(0, 100, 60), Self::selection_outline()],
+                3.5,
+                Self::selection_outline(),
+            )
+        }
+    }
+
+    /// Warning labels remain yellow on dark themes and use a dark amber on Light.
+    pub fn warning_text() -> Color32 {
+        let palette = Self::palette();
+        if palette.is_custom {
+            Color32::YELLOW
+        } else if palette.dark_mode {
+            Color32::from_rgb(255, 215, 94)
+        } else {
+            Color32::from_rgb(133, 80, 0)
+        }
+    }
+
+    /// Paused/parked playhead indicator, with sufficient contrast on the waveform.
+    pub fn playhead_color() -> Color32 {
+        let palette = Self::palette();
+        if palette.is_custom || palette.dark_mode {
+            Color32::from_rgb(255, 205, 45)
+        } else {
+            Color32::from_rgb(133, 80, 0)
+        }
+    }
+
+    /// Timeline playhead stays red; Light uses a darker red for stronger contrast.
+    /// Custom keeps the previous bright-red indicator.
+    pub fn timeline_playhead_color() -> Color32 {
+        let palette = Self::palette();
+        if palette.is_custom || palette.dark_mode {
+            Color32::from_rgb(245, 75, 65)
+        } else {
+            Color32::from_rgb(180, 35, 24)
+        }
+    }
+
+    pub fn meter_red() -> Color32 {
+        let palette = Self::palette();
+        if !palette.is_custom && !palette.dark_mode {
+            Color32::from_rgb(180, 35, 24)
+        } else {
+            Color32::from_rgb(235, 75, 65)
+        }
+    }
+
+    pub fn meter_yellow() -> Color32 {
+        let palette = Self::palette();
+        if !palette.is_custom && !palette.dark_mode {
+            Color32::from_rgb(133, 80, 0)
+        } else {
+            Color32::from_rgb(230, 180, 65)
+        }
+    }
+
+    pub fn meter_green() -> Color32 {
+        let palette = Self::palette();
+        if !palette.is_custom && !palette.dark_mode {
+            Color32::from_rgb(0, 100, 60)
+        } else {
+            Color32::from_rgb(85, 190, 125)
+        }
+    }
+
+    /// Keep a meaningful graphic outline at 3:1 against its actual background
+    /// for built-in themes; Custom preserves the user's selected Cue colour.
+    pub fn contrast_safe_graphic_color(foreground: Color32, background: Color32) -> Color32 {
+        let palette = Self::palette();
+        if palette.is_custom || contrast_ratio(foreground, background) >= 3.0 {
+            foreground
+        } else {
+            Self::contrasting_text_color(background)
+        }
+    }
+
+    /// Pick the higher-contrast black/white foreground for built-in UI surfaces.
+    /// Custom theme keeps the existing luminance-based preference.
+    pub fn contrasting_text_color(background: Color32) -> Color32 {
+        let palette = Self::palette();
+        if palette.is_custom {
+            if luminance(background) >= 145.0 {
+                Color32::BLACK
+            } else {
+                Color32::WHITE
+            }
+        } else {
+            best_contrast_color([Color32::BLACK, Color32::WHITE], background)
+        }
+    }
+
+    /// Stronger checkbox outline and glyph for Playback Speed/Pitch modes.
+    /// The 2-point frame margin provides breathing room without changing other fields.
+    pub fn contrast_checkbox(ui: &mut egui::Ui, checked: &mut bool, text: &str) -> egui::Response {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::same(2_i8))
+            .show(ui, |ui| {
+                ui.scope(|ui| {
+                    let visuals = &mut ui.style_mut().visuals.widgets;
+                    visuals.inactive.bg_stroke =
+                        Stroke::new(1.6_f32, Self::accessible_muted_text());
+                    visuals.inactive.fg_stroke = Stroke::new(1.8_f32, Self::accessible_text());
+                    visuals.hovered.bg_stroke = Stroke::new(2.0_f32, Self::selection_outline());
+                    visuals.hovered.fg_stroke = Stroke::new(2.0_f32, Self::selection_outline());
+                    visuals.active.bg_stroke = Stroke::new(2.0_f32, Self::selection_outline());
+                    visuals.active.fg_stroke = Stroke::new(2.0_f32, Self::selection_outline());
+                    ui.checkbox(checked, text)
+                })
+                .inner
+            })
+            .inner
+    }
+
+    /// egui 0.31.1 TextEdit defaults to 4x2 points. `extra_padding` is added
+    /// to all four sides: 1 for ordinary fields, 2 for time and dB readouts.
+    pub fn text_edit_margin() -> egui::Margin {
+        Self::text_edit_margin_with_padding(1_i8)
+    }
+
+    pub fn text_edit_margin_with_padding(extra_padding: i8) -> egui::Margin {
+        let extra_padding = extra_padding.max(0);
+        egui::Margin::symmetric(4_i8 + extra_padding, 2_i8 + extra_padding)
+    }
+
     pub fn input_scope<R>(
         ui: &mut egui::Ui,
         add_contents: impl FnOnce(&mut egui::Ui) -> R,
     ) -> egui::InnerResponse<R> {
         let palette = Self::palette();
         let response = ui.scope(|ui| {
-            let input_text_color = if luminance(palette.input_bg) < 145.0 {
-                Color32::WHITE
+            // Increase only the standard theme padding by one point. Exact
+            // baseline matching prevents nested input scopes from accumulating
+            // padding and leaves compact custom control spacing untouched.
+            let current_padding = ui.spacing().button_padding;
+            if (current_padding.x - 10.0).abs() < 0.01 && (current_padding.y - 5.0).abs() < 0.01 {
+                ui.spacing_mut().button_padding = egui::vec2(11.0, 6.0);
+            } else if (current_padding.x - 12.0).abs() < 0.01
+                && (current_padding.y - 7.0).abs() < 0.01
+            {
+                ui.spacing_mut().button_padding = egui::vec2(13.0, 8.0);
+            }
+
+            let input_text_color = if palette.is_custom {
+                if luminance(palette.input_bg) < 145.0 {
+                    Color32::WHITE
+                } else {
+                    Color32::BLACK
+                }
             } else {
-                Color32::BLACK
+                best_contrast_color([Color32::BLACK, Color32::WHITE], palette.input_bg)
             };
             let visuals = &mut ui.style_mut().visuals;
             visuals.extreme_bg_color = palette.input_bg;
@@ -393,9 +833,6 @@ impl Theme {
         response
     }
 
-    pub fn group_outline() -> Color32 {
-        Self::palette().group_outline
-    }
     pub fn button_bg() -> Color32 {
         Self::palette().button_bg
     }
@@ -433,15 +870,419 @@ impl Theme {
         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26)
     }
 
-    /// Playing state is always marked with a clear white outline.
+    /// Playing state uses a neutral outline with at least 3:1 contrast on all
+    /// built-in row surfaces. Custom keeps its previous white outline.
     pub fn playing_outline() -> Color32 {
-        Color32::WHITE
+        let palette = Self::palette();
+        if palette.is_custom {
+            Color32::WHITE
+        } else {
+            first_theme_color_meeting_contrast(
+                palette,
+                [Color32::WHITE, Color32::from_rgb(35, 40, 48), palette.text],
+                3.0,
+                palette.text,
+            )
+        }
+    }
+}
+
+fn relative_luminance(color: Color32) -> f32 {
+    let channel = |value: u8| {
+        let value = value as f32 / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+}
+
+fn contrast_ratio(foreground: Color32, background: Color32) -> f32 {
+    let foreground = relative_luminance(foreground);
+    let background = relative_luminance(background);
+    (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05)
+}
+
+fn best_contrast_color(
+    candidates: impl IntoIterator<Item = Color32>,
+    background: Color32,
+) -> Color32 {
+    candidates
+        .into_iter()
+        .max_by(|left, right| {
+            contrast_ratio(*left, background).total_cmp(&contrast_ratio(*right, background))
+        })
+        .unwrap_or(Color32::WHITE)
+}
+
+#[cfg(test)]
+mod ui_contrast_tests {
+    use super::{
+        best_contrast_color, composite_over, contrast_ratio, first_theme_color_meeting_contrast,
+        meets_theme_contrast, Color32, ThemePalette,
+    };
+
+    fn glass_palette(mut palette: ThemePalette) -> ThemePalette {
+        palette.bg_dark = super::with_alpha(palette.bg_dark, 244);
+        palette.bg_panel = super::with_alpha(palette.bg_panel, 236);
+        palette.bg_row = super::with_alpha(palette.bg_row, 224);
+        palette.bg_row_alt = super::with_alpha(palette.bg_row_alt, 218);
+        palette.button_bg = super::with_alpha(palette.button_bg, 228);
+        palette
+    }
+
+    fn built_in_theme_variants() -> [ThemePalette; 6] {
+        let dark = ThemePalette::dark();
+        let light = ThemePalette::light();
+        let black = ThemePalette::black();
+        [
+            dark,
+            light,
+            black,
+            glass_palette(dark),
+            glass_palette(light),
+            glass_palette(black),
+        ]
+    }
+
+    #[test]
+    fn composite_over_respects_premultiplied_foreground_channels() {
+        let foreground = super::with_alpha(Color32::from_rgb(90, 170, 255), 180);
+        let composited = composite_over(Color32::BLACK, foreground);
+
+        assert_eq!(
+            composited,
+            Color32::from_rgb(foreground.r(), foreground.g(), foreground.b())
+        );
+    }
+
+    #[test]
+    fn wcag_contrast_ratio_matches_the_black_white_reference() {
+        assert!((contrast_ratio(Color32::WHITE, Color32::BLACK) - 21.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn built_in_theme_text_colors_meet_wcag_aa_on_material_and_glass_surfaces() {
+        for palette in built_in_theme_variants() {
+            assert!(meets_theme_contrast(palette, palette.text, 4.5));
+            assert!(meets_theme_contrast(palette, palette.text_dim, 4.5));
+
+            let accent_text = first_theme_color_meeting_contrast(
+                palette,
+                [
+                    palette.accent,
+                    Color32::from_rgb(176, 213, 255),
+                    Color32::from_rgb(25, 75, 140),
+                    palette.text,
+                ],
+                4.5,
+                palette.text,
+            );
+            assert!(meets_theme_contrast(palette, accent_text, 4.5));
+
+            let accent2_text = first_theme_color_meeting_contrast(
+                palette,
+                [
+                    palette.accent2,
+                    Color32::from_rgb(105, 255, 160),
+                    Color32::from_rgb(0, 100, 60),
+                    palette.text,
+                ],
+                4.5,
+                palette.text,
+            );
+            assert!(meets_theme_contrast(palette, accent2_text, 4.5));
+
+            let active_text = first_theme_color_meeting_contrast(
+                palette,
+                [
+                    palette.text_active,
+                    Color32::from_rgb(105, 255, 160),
+                    Color32::from_rgb(0, 100, 60),
+                    palette.text,
+                ],
+                4.5,
+                palette.text,
+            );
+            assert!(meets_theme_contrast(palette, active_text, 4.5));
+
+            let error_text = first_theme_color_meeting_contrast(
+                palette,
+                [
+                    Color32::from_rgb(255, 190, 190),
+                    Color32::from_rgb(180, 35, 24),
+                    palette.text,
+                ],
+                4.5,
+                palette.text,
+            );
+            assert!(meets_theme_contrast(palette, error_text, 4.5));
+
+            let warning_text = if palette.dark_mode {
+                Color32::from_rgb(255, 215, 94)
+            } else {
+                Color32::from_rgb(133, 80, 0)
+            };
+            assert!(meets_theme_contrast(palette, warning_text, 4.5));
+
+            // GO / STOP / PAUSE text and glyphs use the higher-contrast black/white.
+            for button_fill in [palette.go_btn, palette.stop_btn, palette.pause_btn] {
+                let button_text = [Color32::BLACK, Color32::WHITE]
+                    .into_iter()
+                    .max_by(|left, right| {
+                        contrast_ratio(*left, button_fill)
+                            .total_cmp(&contrast_ratio(*right, button_fill))
+                    })
+                    .unwrap_or(Color32::WHITE);
+                assert!(contrast_ratio(button_text, button_fill) >= 4.5);
+            }
+
+            // Input text chooses black or white according to actual WCAG contrast.
+            let input_surfaces = [
+                palette.input_bg,
+                super::mix(palette.input_bg, palette.accent, 0.10),
+                super::mix(palette.input_bg, palette.accent, 0.16),
+            ];
+            let input_text = [Color32::BLACK, Color32::WHITE]
+                .into_iter()
+                .max_by(|left, right| {
+                    input_surfaces
+                        .iter()
+                        .map(|background| contrast_ratio(*left, *background))
+                        .fold(f32::INFINITY, f32::min)
+                        .total_cmp(
+                            &input_surfaces
+                                .iter()
+                                .map(|background| contrast_ratio(*right, *background))
+                                .fold(f32::INFINITY, f32::min),
+                        )
+                })
+                .unwrap_or(Color32::WHITE);
+            assert!(input_surfaces
+                .into_iter()
+                .all(|background| contrast_ratio(input_text, background) >= 4.5));
+        }
+    }
+
+    #[test]
+    fn built_in_theme_interactive_indicators_meet_wcag_non_text_contrast() {
+        for palette in built_in_theme_variants() {
+            assert!(contrast_ratio(palette.field_border, palette.input_bg) >= 3.0);
+            for field_parent in [
+                palette.bg_dark,
+                palette.bg_panel,
+                palette.bg_row,
+                palette.bg_row_alt,
+                palette.button_bg,
+            ] {
+                assert!(contrast_ratio(palette.field_border, field_parent) >= 3.0);
+            }
+
+            let selection = first_theme_color_meeting_contrast(
+                palette,
+                [
+                    palette.accent,
+                    Color32::from_rgb(176, 213, 255),
+                    Color32::from_rgb(25, 75, 140),
+                    palette.text,
+                    Color32::WHITE,
+                    Color32::from_rgb(35, 40, 48),
+                ],
+                3.0,
+                palette.text,
+            );
+            assert!(meets_theme_contrast(palette, selection, 3.0));
+
+            let pause = first_theme_color_meeting_contrast(
+                palette,
+                [
+                    palette.pause_btn,
+                    Color32::from_rgb(255, 215, 94),
+                    Color32::from_rgb(133, 80, 0),
+                    palette.text,
+                ],
+                3.0,
+                palette.text,
+            );
+            assert!(meets_theme_contrast(palette, pause, 3.0));
+
+            let error = first_theme_color_meeting_contrast(
+                palette,
+                [
+                    Color32::from_rgb(255, 190, 190),
+                    Color32::from_rgb(180, 35, 24),
+                    palette.text,
+                ],
+                3.0,
+                palette.text,
+            );
+            assert!(meets_theme_contrast(palette, error, 3.0));
+            let group_outline = if meets_theme_contrast(palette, palette.group_outline, 3.5) {
+                palette.group_outline
+            } else {
+                first_theme_color_meeting_contrast(
+                    palette,
+                    [Color32::from_rgb(0, 100, 60), selection],
+                    3.5,
+                    selection,
+                )
+            };
+            assert!(meets_theme_contrast(palette, group_outline, 3.5));
+
+            let playing = first_theme_color_meeting_contrast(
+                palette,
+                [Color32::WHITE, Color32::from_rgb(35, 40, 48), palette.text],
+                3.0,
+                palette.text,
+            );
+            assert!(meets_theme_contrast(palette, playing, 3.0));
+        }
+    }
+
+    #[test]
+    fn built_in_toolbar_timeline_and_drag_indicators_meet_contrast_targets() {
+        for palette in [
+            ThemePalette::dark(),
+            ThemePalette::light(),
+            ThemePalette::black(),
+        ] {
+            let (toolbar_fill, toolbar_glyph) = if palette.dark_mode {
+                (
+                    Color32::from_rgb(255, 255, 227),
+                    Color32::from_rgb(24, 24, 24),
+                )
+            } else {
+                (
+                    Color32::from_rgb(108, 109, 109),
+                    Color32::from_rgb(255, 255, 227),
+                )
+            };
+            assert!(contrast_ratio(toolbar_glyph, toolbar_fill) >= 4.5);
+
+            // Timeline's playhead is drawn over alternating dark/panel rows.
+            let timeline_playhead = if palette.dark_mode {
+                Color32::from_rgb(245, 75, 65)
+            } else {
+                Color32::from_rgb(180, 35, 24)
+            };
+            let glass_dark_backgrounds = [
+                composite_over(Color32::BLACK, super::with_alpha(palette.bg_dark, 244)),
+                composite_over(Color32::WHITE, super::with_alpha(palette.bg_dark, 244)),
+            ];
+            let glass_panel_backgrounds = [
+                composite_over(
+                    glass_dark_backgrounds[0],
+                    super::with_alpha(palette.bg_panel, 236),
+                ),
+                composite_over(
+                    glass_dark_backgrounds[1],
+                    super::with_alpha(palette.bg_panel, 236),
+                ),
+            ];
+            let timeline_backgrounds = [
+                palette.bg_dark,
+                palette.bg_panel,
+                glass_dark_backgrounds[0],
+                glass_dark_backgrounds[1],
+                glass_panel_backgrounds[0],
+                glass_panel_backgrounds[1],
+            ];
+            for background in timeline_backgrounds {
+                assert!(contrast_ratio(timeline_playhead, background) >= 3.0);
+            }
+
+            // Drag-preview labels use black/white text over a translucent blue fill.
+            let ghost_fill = Color32::from_rgb(90, 170, 255);
+            let ghost_text = best_contrast_color([Color32::BLACK, Color32::WHITE], ghost_fill);
+            for row_background in [
+                palette.bg_dark,
+                palette.bg_panel,
+                glass_dark_backgrounds[0],
+                glass_dark_backgrounds[1],
+                glass_panel_backgrounds[0],
+                glass_panel_backgrounds[1],
+            ] {
+                let ghost_background =
+                    composite_over(row_background, super::with_alpha(ghost_fill, 180));
+                assert!(contrast_ratio(ghost_text, ghost_background) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn built_in_waveform_markers_and_meter_colors_meet_their_contrast_targets() {
+        for palette in [
+            ThemePalette::dark(),
+            ThemePalette::light(),
+            ThemePalette::black(),
+        ] {
+            // Small marker labels use the text threshold; waveform and automation
+            // traces use the non-text graphical-object threshold. Liquid Glass is
+            // checked over both extreme backdrops to bound its translucent underlay.
+            let waveform_backgrounds = [
+                palette.bg_dark,
+                composite_over(Color32::BLACK, super::with_alpha(palette.bg_dark, 244)),
+                composite_over(Color32::WHITE, super::with_alpha(palette.bg_dark, 244)),
+            ];
+            let playhead = if palette.dark_mode {
+                Color32::from_rgb(255, 205, 45)
+            } else {
+                Color32::from_rgb(133, 80, 0)
+            };
+            for background in waveform_backgrounds {
+                assert!(contrast_ratio(palette.marker_start, background) >= 4.5);
+                assert!(contrast_ratio(palette.marker_loop, background) >= 4.5);
+                assert!(contrast_ratio(palette.marker_end, background) >= 4.5);
+                assert!(contrast_ratio(playhead, background) >= 3.0);
+                for graphic in [
+                    palette.wave_fill,
+                    composite_over(background, super::with_alpha(palette.loop_region, 225)),
+                    palette.volume_automation,
+                    palette.accent,
+                    palette.accent2,
+                ] {
+                    assert!(contrast_ratio(graphic, background) >= 3.0);
+                }
+            }
+
+            let (meter_red, meter_yellow, meter_green) = if palette.dark_mode {
+                (
+                    Color32::from_rgb(235, 75, 65),
+                    Color32::from_rgb(230, 180, 65),
+                    Color32::from_rgb(85, 190, 125),
+                )
+            } else {
+                (
+                    Color32::from_rgb(180, 35, 24),
+                    Color32::from_rgb(133, 80, 0),
+                    Color32::from_rgb(0, 100, 60),
+                )
+            };
+            let panel_backgrounds = [
+                palette.bg_panel,
+                composite_over(
+                    composite_over(Color32::BLACK, super::with_alpha(palette.bg_dark, 244)),
+                    super::with_alpha(palette.bg_panel, 236),
+                ),
+                composite_over(
+                    composite_over(Color32::WHITE, super::with_alpha(palette.bg_dark, 244)),
+                    super::with_alpha(palette.bg_panel, 236),
+                ),
+            ];
+            for meter_color in [meter_red, meter_yellow, meter_green] {
+                for background in panel_backgrounds {
+                    assert!(contrast_ratio(meter_color, background) >= 4.5);
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod ui_scale_tests {
-    use super::{Color32, ThemePalette};
+    use super::{contrast_ratio, Color32, ThemePalette};
     use crate::config::{AppearanceSettings, ThemePreset, UiScalePreset};
 
     #[test]
@@ -466,10 +1307,42 @@ mod ui_scale_tests {
     }
 
     #[test]
-    fn built_in_theme_field_borders_are_white_in_dark_and_black_in_light() {
+    fn built_in_theme_field_borders_use_one_contrasting_neutral_per_theme() {
         assert_eq!(ThemePalette::dark().field_border, Color32::WHITE);
         assert_eq!(ThemePalette::black().field_border, Color32::WHITE);
         assert_eq!(ThemePalette::light().field_border, Color32::BLACK);
+        for palette in [
+            ThemePalette::dark(),
+            ThemePalette::black(),
+            ThemePalette::light(),
+        ] {
+            for surface in [
+                palette.bg_dark,
+                palette.bg_panel,
+                palette.bg_row,
+                palette.bg_row_alt,
+                palette.button_bg,
+                palette.input_bg,
+            ] {
+                assert!(contrast_ratio(palette.field_border, surface) >= 3.0);
+            }
+        }
+    }
+
+    #[test]
+    fn text_edit_padding_presets_add_the_requested_internal_margin() {
+        assert_eq!(
+            super::Theme::text_edit_margin_with_padding(1_i8),
+            egui::Margin::symmetric(5_i8, 3_i8)
+        );
+        assert_eq!(
+            super::Theme::text_edit_margin_with_padding(2_i8),
+            egui::Margin::symmetric(6_i8, 4_i8)
+        );
+        assert_eq!(
+            super::Theme::text_edit_margin(),
+            egui::Margin::symmetric(5_i8, 3_i8)
+        );
     }
 
     #[test]

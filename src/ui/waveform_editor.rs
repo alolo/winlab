@@ -10,6 +10,14 @@ fn snap_speed_value(value: f64) -> f64 {
     ((value * 10.0).round() / 10.0).clamp(0.1, 4.0)
 }
 
+fn visible_fade_duration(fade_secs: f64, region_duration_secs: f64) -> f64 {
+    if !fade_secs.is_finite() || !region_duration_secs.is_finite() {
+        return 0.0;
+    }
+
+    fade_secs.max(0.0).min(region_duration_secs.max(0.0))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum WaveformAutomationLane {
     Volume,
@@ -24,6 +32,18 @@ enum WaveformRegionMarker {
     End,
     LoopStart,
     LoopEnd,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct WaveformRegionDragState {
+    marker: WaveformRegionMarker,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WaveformEditResult {
+    pub seek_position: Option<f64>,
+    pub volume_automation_changed: bool,
+    pub time_pitch_changed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -67,8 +87,16 @@ fn nearest_region_marker(
         .map(|(marker, _)| marker)
 }
 
+fn waveform_seek_position(clicked_time: f64, start_secs: f64, end_secs: f64) -> Option<f64> {
+    if clicked_time > end_secs {
+        None
+    } else {
+        Some(clicked_time.clamp(start_secs, end_secs))
+    }
+}
+
 impl WaveformEditor {
-    pub fn show(ui: &mut Ui, cue: &mut Cue) -> (Option<f64>, bool, bool) {
+    pub fn show(ui: &mut Ui, cue: &mut Cue) -> WaveformEditResult {
         let dur = cue.duration_secs.max(0.01);
         let eff_end = cue.effective_end_secs();
         let mut automation_changed = false;
@@ -78,19 +106,19 @@ impl WaveformEditor {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("Region & Loop:")
-                    .color(Theme::accent())
+                    .color(Theme::accent_text())
                     .strong(),
             );
             ui.separator();
 
             ui.label("Start:");
-            Theme::input_scope(ui, |ui| {
+            let _start_response = Theme::input_scope(ui, |ui| {
                 ui.add(
                     DragValue::new(&mut cue.start_secs)
                         .range(0.0..=eff_end)
                         .speed(0.02)
                         .suffix(" s"),
-                );
+                )
             });
 
             let mut has_custom_end = cue.end_secs.is_some();
@@ -207,7 +235,7 @@ impl WaveformEditor {
             ),
         };
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Automation:").color(Theme::accent()).strong());
+            ui.label(RichText::new("Automation:").color(Theme::accent_text()).strong());
             Theme::input_scope(ui, |ui| {
                 ComboBox::from_id_salt(("waveform_automation_select", cue.id))
                 .selected_text(match automation_lane {
@@ -423,7 +451,11 @@ impl WaveformEditor {
                 Theme::text_dim(),
             );
             Self::store_automation_lane(cue, automation_lane, lane_enabled, automation_points);
-            return (None, automation_changed, time_pitch_changed);
+            return WaveformEditResult {
+                seek_position: None,
+                volume_automation_changed: automation_changed,
+                time_pitch_changed,
+            };
         }
 
         let secs_to_x = |secs: f64| -> f32 {
@@ -549,9 +581,10 @@ impl WaveformEditor {
                 }
                 let center = pos2(x, value_to_y(point[1]));
                 painter.circle_filled(center, 5.5, envelope_color);
-                painter.circle_stroke(center, 5.5, Stroke::new(1.2_f32, Color32::WHITE));
+                let handle_contrast = Theme::contrasting_text_color(envelope_color);
+                painter.circle_stroke(center, 5.5, Stroke::new(1.2_f32, handle_contrast));
                 if index == 0 || index + 1 == automation_points.len() {
-                    painter.circle_filled(center, 2.0, Color32::WHITE);
+                    painter.circle_filled(center, 2.0, handle_contrast);
                 }
             }
         }
@@ -564,7 +597,8 @@ impl WaveformEditor {
         let fade_height = (fade_bottom - fade_top).max(0.0);
 
         if cue.fade_in_secs > 0.0 {
-            let visible_duration = (eff_end - cue.start_secs).min(cue.fade_in_secs).max(0.0);
+            let visible_duration =
+                visible_fade_duration(cue.fade_in_secs, eff_end - cue.start_secs);
             if visible_duration > 0.0 {
                 let curve_points: Vec<Pos2> = (0..=FADE_CURVE_SEGMENTS)
                     .map(|index| {
@@ -572,7 +606,7 @@ impl WaveformEditor {
                         let elapsed_secs = visible_duration * f64::from(portion);
                         let level = cue.fade_curve.playback_fade_in_gain(
                             elapsed_secs,
-                            cue.fade_in_secs,
+                            visible_duration,
                             &cue.custom_fade_points,
                         );
                         pos2(
@@ -589,7 +623,8 @@ impl WaveformEditor {
         }
 
         if cue.fade_out_secs > 0.0 {
-            let visible_duration = (eff_end - cue.start_secs).min(cue.fade_out_secs).max(0.0);
+            let visible_duration =
+                visible_fade_duration(cue.fade_out_secs, eff_end - cue.start_secs);
             if visible_duration > 0.0 {
                 let fade_start = eff_end - visible_duration;
                 let curve_points: Vec<Pos2> = (0..=FADE_CURVE_SEGMENTS)
@@ -602,7 +637,7 @@ impl WaveformEditor {
                         let remaining_secs = (eff_end - position_secs).max(0.0);
                         let level = cue.fade_curve.playback_fade_out_gain(
                             remaining_secs,
-                            cue.fade_out_secs,
+                            visible_duration,
                             &cue.custom_fade_points,
                         );
                         pos2(secs_to_x(position_secs), fade_bottom - level * fade_height)
@@ -629,14 +664,22 @@ impl WaveformEditor {
             let px = secs_to_x(cue.position_secs.clamp(0.0, dur));
             let is_paused_or_parked = matches!(&cue.state, CueState::Paused | CueState::Stopped);
             let playhead_color = if is_paused_or_parked {
-                Color32::from_rgb(255, 205, 45)
+                Theme::playhead_color()
             } else {
-                Color32::WHITE
+                Theme::text()
             };
             if is_paused_or_parked {
                 painter.line_segment(
                     [pos2(px, rect.top()), pos2(px, rect.bottom())],
-                    Stroke::new(6.0_f32, Color32::from_rgba_unmultiplied(255, 205, 45, 55)),
+                    Stroke::new(
+                        6.0_f32,
+                        Color32::from_rgba_unmultiplied(
+                            playhead_color.r(),
+                            playhead_color.g(),
+                            playhead_color.b(),
+                            55,
+                        ),
+                    ),
                 );
             }
             painter.line_segment(
@@ -718,7 +761,7 @@ impl WaveformEditor {
                     Align2::CENTER_BOTTOM,
                     format_timecode(tick),
                     FontId::monospace(Theme::scaled_font_size(10.0)),
-                    Color32::WHITE,
+                    Theme::text(),
                 );
             }
             tick += tick_step;
@@ -730,7 +773,7 @@ impl WaveformEditor {
             Align2::RIGHT_TOP,
             format!("{:.1}×", view.zoom),
             FontId::monospace(Theme::scaled_font_size(12.0)),
-            Color32::WHITE,
+            Theme::text(),
         );
 
         // Volume automation editing: drag a node, click the envelope to add a
@@ -866,10 +909,14 @@ impl WaveformEditor {
                                 <= 13.0
                         });
                     if !near_point {
-                        let position = clicked_time.clamp(cue.start_secs, eff_end);
-                        cue.position_secs = position;
-                        cue.state = CueState::Paused;
-                        seek_position = Some(position);
+                        // Clicks before Cue Start seek to Start. Clicks beyond Cue End
+                        // are ignored. A marker drag is not a click and never seeks.
+                        if let Some(position) =
+                            waveform_seek_position(clicked_time, cue.start_secs, eff_end)
+                        {
+                            cue.position_secs = position;
+                            seek_position = Some(position);
+                        }
                     }
                 }
             }
@@ -883,8 +930,7 @@ impl WaveformEditor {
         let region_drag_id = Id::new(("waveform_region_marker_drag", cue.id));
         let mut dragging_region_marker = ui
             .ctx()
-            .data(|data| data.get_temp::<WaveformRegionMarker>(region_drag_id));
-
+            .data(|data| data.get_temp::<WaveformRegionDragState>(region_drag_id));
         if resp.drag_started() && dragging_point.is_none() {
             let press_origin = ui
                 .ctx()
@@ -902,11 +948,12 @@ impl WaveformEditor {
                     cue.loop_region
                         .enabled
                         .then(|| secs_to_x(cue.loop_region.end_secs)),
-                );
+                )
+                .map(|marker| WaveformRegionDragState { marker });
 
-                if let Some(marker) = dragging_region_marker {
+                if let Some(drag_state) = dragging_region_marker {
                     ui.ctx()
-                        .data_mut(|data| data.insert_temp(region_drag_id, marker));
+                        .data_mut(|data| data.insert_temp(region_drag_id, drag_state));
                 }
             }
         }
@@ -920,9 +967,9 @@ impl WaveformEditor {
                 .input(|input| input.pointer.interact_pos())
                 .or_else(|| resp.interact_pointer_pos());
 
-            if let (Some(marker), Some(pos)) = (dragging_region_marker, pointer) {
+            if let (Some(drag_state), Some(pos)) = (dragging_region_marker, pointer) {
                 let secs = x_to_secs(pos.x).clamp(0.0, dur);
-                match marker {
+                match drag_state.marker {
                     WaveformRegionMarker::Start => {
                         cue.start_secs = secs.min(eff_end);
                     }
@@ -942,7 +989,7 @@ impl WaveformEditor {
 
         if resp.drag_stopped() {
             ui.ctx()
-                .data_mut(|data| data.remove_temp::<WaveformRegionMarker>(region_drag_id));
+                .data_mut(|data| data.remove_temp::<WaveformRegionDragState>(region_drag_id));
         }
 
         // Full-width waveform scrollbar. The track spans the whole editor and
@@ -973,7 +1020,11 @@ impl WaveformEditor {
                 vec2(thumb_width, 14.0),
             );
             painter.rect_filled(thumb_rect, 7.0, Theme::accent());
-            painter.circle_filled(thumb_rect.center(), 4.0, Color32::WHITE);
+            painter.circle_filled(
+                thumb_rect.center(),
+                4.0,
+                Theme::contrasting_text_color(Theme::accent()),
+            );
 
             if (scroll_response.dragged() || scroll_response.clicked()) && max_offset > 0.0 {
                 if let Some(pointer) = scroll_response.interact_pointer_pos() {
@@ -987,7 +1038,11 @@ impl WaveformEditor {
         ui.ctx().data_mut(|data| data.insert_temp(view_id, view));
 
         Self::store_automation_lane(cue, automation_lane, lane_enabled, automation_points);
-        (seek_position, automation_changed, time_pitch_changed)
+        WaveformEditResult {
+            seek_position,
+            volume_automation_changed: automation_changed,
+            time_pitch_changed,
+        }
     }
 
     fn store_automation_lane(
@@ -1079,7 +1134,7 @@ mod timecode_tests {
 
 #[cfg(test)]
 mod region_marker_drag_tests {
-    use super::{nearest_region_marker, WaveformRegionMarker};
+    use super::{nearest_region_marker, waveform_seek_position, WaveformRegionMarker};
 
     #[test]
     fn captures_start_marker_from_pointer_press_origin() {
@@ -1103,6 +1158,44 @@ mod region_marker_drag_tests {
             nearest_region_marker(250.0, 100.0, Some(400.0), None, None),
             None
         );
+    }
+
+    #[test]
+    fn waveform_click_before_start_seeks_to_start() {
+        assert_eq!(waveform_seek_position(2.0, 5.0, 12.0), Some(5.0));
+    }
+
+    #[test]
+    fn waveform_click_inside_cue_region_seeks_to_clicked_position() {
+        assert_eq!(waveform_seek_position(8.5, 5.0, 12.0), Some(8.5));
+    }
+
+    #[test]
+    fn waveform_click_after_end_does_not_seek() {
+        assert_eq!(waveform_seek_position(12.1, 5.0, 12.0), None);
+    }
+}
+
+#[cfg(test)]
+mod fade_visual_duration_tests {
+    use super::visible_fade_duration;
+
+    #[test]
+    fn clamps_fade_to_shorter_cue_region() {
+        assert_eq!(visible_fade_duration(12.0, 8.0), 8.0);
+    }
+
+    #[test]
+    fn preserves_fade_shorter_than_cue_region() {
+        assert_eq!(visible_fade_duration(5.0, 8.0), 5.0);
+    }
+
+    #[test]
+    fn rejects_non_finite_fade_or_region_duration() {
+        assert_eq!(visible_fade_duration(f64::NAN, 8.0), 0.0);
+        assert_eq!(visible_fade_duration(f64::INFINITY, 8.0), 0.0);
+        assert_eq!(visible_fade_duration(5.0, f64::NAN), 0.0);
+        assert_eq!(visible_fade_duration(5.0, f64::INFINITY), 0.0);
     }
 }
 

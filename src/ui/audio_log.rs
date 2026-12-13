@@ -97,7 +97,7 @@ impl AudioLogViewer {
 
         if let Some(error) = &self.last_error {
             ui.colored_label(
-                egui::Color32::from_rgb(235, 85, 85),
+                Theme::error_text(),
                 format!("Could not read audio log: {error}"),
             );
         }

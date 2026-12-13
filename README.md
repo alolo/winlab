@@ -2,19 +2,22 @@
 
 ## Русская версия
 
-**TaSQ** — программа для управления аудиособытиями (Cue), группами и последовательностями воспроизведения на театральных, концертных и других live-мероприятиях.
+**TaSQ** — программа для управления аудио- и управляющими событиями во время театральных, концертных и других live-мероприятий.
 
-- **Версия:** `0.9.2 Preview`
+- **Версия:** `0.9.25 Beta`
 - **Платформа:** Windows x64
-- **Статус:** предварительная версия; совместимость зависит от аудиооборудования и драйверов.
+- **Статус:** основная функциональность реализована. Beta-сборка проверена на ограниченном наборе аудиоинтерфейсов и драйверов; совместимость со всеми аппаратными конфигурациями не гарантируется.
 
 ### Основные возможности
 
-- Создание и управление Audio Cue, группами и последовательностями.
+- Создание и управление Audio Cue, группами и последовательностями воспроизведения.
 - Режимы Normal, Playlist, All Cues и Timeline; Auto-Continue и Auto-Follow.
 - Одновременное воспроизведение нескольких Audio Cue, Loop, Pause / Resume, Stop и StopFade.
-- Управление громкостью, Cue Trim, маршрутизацией, Speed / Pitch и Volume Automation.
-- Изменение Playback Fade In / Fade Out и кривых во время воспроизведения.
+- Master Volume, Cue Trim, маршрутизация, Speed / Pitch и Volume Automation.
+- Playback Fade In / Fade Out и выбор Fade Curve.
+- Визуализация Fade непосредственно на Waveform соответствует выбранной Fade Curve, включая Custom.
+- Waveform Seek с сохранением состояния транспорта.
+- Runtime-редактирование Fade, Loop, Loop Region, Loop Count и Custom Start / End активной Cue.
 - Два аудиодвижка: Legacy (Rodio) и Sparse Runtime.
 - MIDI Output и OSC Output.
 - Сохранение выбора аудиодвижка отдельно для приложения и каждого проекта.
@@ -22,60 +25,93 @@
 - Событийное обнаружение аудиоустройств, индикация проблем endpoint и восстановление в проверенных конфигурациях.
 - MIDI Learn для основных транспортных и навигационных команд.
 
+### Изменения в 0.9.25 Beta относительно описания 0.9.2 Preview
+
+- Исправлено live-редактирование Playback Fade In / Fade Out и Fade Curve: после изменения длительности или кривой уровень пересчитывается по текущей позиции воспроизведения и новой огибающей, без неожиданного сброса слышимой громкости. Legacy и Sparse используют общий evaluator.
+- Исправлен Waveform Seek во время Playing / Fading и Paused: активная Cue продолжает воспроизведение с новой позиции либо остаётся на паузе. Для Stopped Cue сохраняется позиция следующего запуска; общий Pause All gate не снимается.
+- Добавлено runtime-редактирование Loop Enable / Disable, Loop Start, Loop End и Loop Count без остановки активной Cue. При переходе Finite → Finite сохраняется число завершённых проходов; при Infinite → Finite начинается новый отсчёт.
+- Добавлено runtime-редактирование Custom Start / End. Перемещение Custom Start не вызывает автоматический Seek и не перематывает playhead назад. Для конечного Loop ранние проходы выполняются до Loop End, а последний может завершиться на Custom End с последующим Fade Out.
+- В Inspector добавлена постоянно видимая визуализация Fade Curve для Playback и Fade In / Fade Out events. Встроенные кривые доступны для просмотра; редактирование контрольных точек — только для Custom.
+- Визуализация Fade непосредственно на Waveform соответствует выбранной Fade Curve, включая Custom.
+- Визуализация Fade располагается справа от настроек при достаточной ширине Inspector и переносится ниже, если места недостаточно.
+- Вкладка `Timing & Continue` переименована в `Timing & Triggers`; Time Triggers перенесены в эту вкладку. Event Target / Content занимает прежнее место секции Timing & Continue.
+- В режиме Sparse списки аудиоустройств в настройках и при выборе устройства для Cue показывают только ASIO; рядом с выбором отображается подпись `ASIO only`.
+- Для событий Play / Stop / Pause / Fade значения `None` и `All Active` разделены. Новое событие без выбранного адресата остаётся с `None` и отмечается красной рамкой и подсказкой; Play с `None` сохраняет статус ошибки. Старое сохранённое значение `None` также остаётся `None`.
+- Пауза Cue обозначается жёлтой рамкой и значком паузы слева от значка Cue; жёлтая заливка строки не используется. Рамки состояний событий приведены к толщине 2 px.
+- В готовых темах унифицирован цвет рамок полей ввода; пользовательская тема сохраняет настройки владельца. Проверки контрастности охватывают текст и нетекстовые индикаторы по порогам WCAG AA.
+- Внутренний padding обычных полей увеличен на 1 px, у Daily Local Time и Pitch / Speed Mode — на 2 px. dB-поля в I/O Routing и Trim центрированы относительно фейдеров с margin 2 px; элементы нижней панели выровнены по вертикали.
+- Исправлено предупреждение Rust о неиспользуемом присваивании `dragging_region_marker` в Waveform Editor.
+
+Все остальные функции, описанные для TaSQ 0.9.2 Preview, сохранены и продолжают функционировать. Их состав и ограничения не меняются перечисленными выше обновлениями.
+
 ### Аудиодвижки
 
-**Legacy (Rodio)** поддерживает доступные в текущей сборке Windows-аудиоинтерфейсы через ASIO, WASAPI и DirectSound.
+**Legacy (Rodio)** поддерживает ASIO, WASAPI и DirectSound в текущей Windows-сборке.
 
-**Sparse Runtime** предназначен для многоканального воспроизведения и в текущей Windows-версии работает только с ASIO. Автоматического переключения Sparse на Legacy при ошибке нет. Сменить движок можно после остановки всех Cue.
+**Sparse Runtime** предназначен для многоканального воспроизведения и в текущей Windows-версии поддерживает только ASIO. Автоматического переключения Sparse на Legacy при ошибке нет. Сменить движок можно после остановки всех Cue.
 
 Настройка приложения задаёт движок по умолчанию. Проект сохраняет собственный выбор и восстанавливает его при повторном открытии.
 
-### Разработка
+### В разработке
 
-В работе остаются runtime-изменения Loop, Loop Region, Loop Count и границ Start / End, а также Seek по Waveform во время воспроизведения. Разрабатываются собственные DSP-эффекты и маршрутизация FX, универсальное назначение MIDI-контроллеров, дополнительные функции Playlist и экспорт партитуры. Полный список приведён в [FEATURES.md](FEATURES.md).
+- **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Parametric Equalizer, Gate и Limiter; Cue / Master Insert, Send и Return.
+- **Generic MIDI Learn / MIDI Map Mode:** назначение MIDI-сообщений на фейдеры, потенциометры, кнопки, команды и параметры эффектов независимо от производителя контроллера.
+- **Playlist:** случайный порядок, бесконечный цикл группы и Crossfade между аудиособытиями.
+- Undo / Redo.
+- Синхронизация между независимыми аудиоустройствами.
+- Automatic Silence Trim.
+- MIDI Time Code (MTC) Output Cue.
+- Экспорт Text Score / Cue Sheet в PDF и DOCX, редактирование шаблонов экспорта.
+- Интеграция с Windows: открытие `.tsq` двойным щелчком и передача проекта уже запущенному экземпляру.
+- Дополнительные улучшения Save as Bundle.
 
 ### Известные ограничения
 
-- При высокой нагрузке Dante Virtual Soundcard Legacy может замедлять воспроизведение при пяти и более одновременно звучащих Cue.
-- Sparse прошёл проверку в отдельных сценариях с DVS ASIO, однако это не является гарантией для всех Dante / ASIO-конфигураций и не заменяет проверку с физическим Dante-оборудованием.
-- Совместимость со всеми аудиоинтерфейсами, драйверами и конфигурациями каналов не гарантируется.
-- Текущая Preview-версия предназначена для Windows; macOS-версия не входит в её состав.
+- При высокой нагрузке Dante Virtual Soundcard в Legacy может возникать замедление воспроизведения при пяти и более одновременно звучащих Cue.
+- Sparse Runtime в текущей Windows-версии поддерживает только ASIO; автоматического перехода на Legacy при ошибке нет.
+- После восстановления аудиоустройства Cue не запускаются автоматически повторно.
+- Полная синхронизация между независимыми аудиоустройствами с отдельными аппаратными генераторами тактовой частоты пока не реализована.
+- Совместимость со всеми моделями аудиоинтерфейсов, драйверами, частотами дискретизации, размерами буфера и конфигурациями каналов не гарантируется.
+- Текущая версия предназначена для Windows; macOS-сборка недоступна.
+- Поддержка до 256 одновременно активных Audio Cue на одном выходном устройстве остаётся целевым показателем проектирования, а не гарантированной возможностью текущей версии.
 
-Актуальные ограничения и рекомендации собраны в [KNOWN_ISSUES.md](KNOWN_ISSUES.md). Состояние реализованных и планируемых функций — в [FEATURES.md](FEATURES.md). История изменений — в [CHANGELOG.md](CHANGELOG.md).
+Подробные ограничения приведены в [KNOWN_ISSUES.md](KNOWN_ISSUES.md). Состояние реализованных и планируемых функций — в [FEATURES.md](FEATURES.md). История изменений — в [CHANGELOG.md](CHANGELOG.md).
 
 ### Перед использованием
 
-1. Начните с копии проекта или отдельного тестового проекта.
-2. Проверьте аудиоинтерфейс, тип драйвера, частоту дискретизации, размер буфера и маршрутизацию.
-3. Проверьте GO, Stop, Pause / Resume, Loop и автоматизацию на конфигурации, которая будет использоваться на площадке.
-4. Храните резервные копии проектов.
-5. Не используйте Preview-сборку как единственную систему воспроизведения ответственного мероприятия без предварительной проверки на целевом оборудовании.
+- Проверьте аудиоинтерфейс, тип драйвера, частоту дискретизации, размер буфера и маршрутизацию на целевой системе.
+- Проведите регрессию GO, Stop, Pause / Resume, Loop, Live Cue Editing, автоматизации, MIDI и OSC.
+- Храните резервные копии проектов.
+- Не используйте Beta-сборку как единственную систему воспроизведения ответственного мероприятия без предварительной проверки на целевом оборудовании и подготовки резервного сценария.
 
 ### Сообщить о проблеме
 
-При описании проблемы укажите версию TaSQ и Windows, модель и драйвер аудиоинтерфейса, частоту дискретизации, размер буфера, число выходных каналов, количество одновременно звучащих Cue и шаги для повторения. Диагностические материалы прикладывайте только после удаления личных данных, локальных путей и конфиденциального содержимого проектов.
+Укажите версию TaSQ и Windows, модель аудиоинтерфейса и драйвер, sample rate, размер буфера, число выходных каналов, количество одновременно звучащих Cue и точные шаги для повторения. Перед отправкой удалите личные данные, локальные пути и конфиденциальное содержимое проектов.
 
 ### Лицензия и распространение
 
 Использование и распространение регулируются лицензией, размещённой в репозитории. Если файл лицензии отсутствует, не следует считать исходный код свободным для использования, изменения или распространения.
 
----
+------------------------------------------------------------------------
 
 ## English version
 
-**TaSQ** is an application for controlling audio cues, groups, and playback sequences in theatre, concerts, and other live events.
+**TaSQ** is an application for controlling audio and control events during theatre, concerts, and other live events.
 
-- **Version:** `0.9.2 Preview`
+- **Version:** `0.9.25 Beta`
 - **Platform:** Windows x64
-- **Status:** Preview release; compatibility depends on the audio hardware and drivers.
+- **Status:** The main feature set is implemented. The Beta build has been tested with a limited set of audio interfaces and drivers; compatibility with all hardware configurations is not guaranteed.
 
 ### Main features
 
 - Create and manage Audio Cues, groups, and playback sequences.
 - Normal, Playlist, All Cues, and Timeline modes; Auto-Continue and Auto-Follow.
 - Simultaneous playback of multiple Audio Cues, Loop, Pause / Resume, Stop, and StopFade.
-- Volume, Cue Trim, routing, Speed / Pitch, and Volume Automation controls.
-- Live editing of Playback Fade In / Fade Out and fade curves.
+- Master Volume, Cue Trim, routing, Speed / Pitch, and Volume Automation.
+- Playback Fade In / Fade Out and Fade Curve selection.
+- The Fade visualization on the Waveform follows the selected Fade Curve, including Custom.
+- Waveform Seek with transport-state preservation.
+- Runtime editing of Fade, Loop, Loop Region, Loop Count, and Custom Start / End for an active Cue.
 - Two playback engines: Legacy (Rodio) and Sparse Runtime.
 - MIDI Output and OSC Output.
 - Separate playback-engine preferences for the application and each project.
@@ -83,38 +119,68 @@
 - Event-driven audio-device detection, endpoint issue indicators, and recovery in selected configurations.
 - MIDI Learn for core transport and navigation commands.
 
+### Changes in 0.9.25 Beta compared with the 0.9.2 Preview description
+
+- Fixed live editing of Playback Fade In / Fade Out and Fade Curves. After a duration or curve change, gain is recalculated from the current playback position and the new envelope without an unexpected audible-volume reset. Legacy and Sparse use the same evaluator.
+- Fixed Waveform Seek while Playing / Fading and Paused: an active Cue continues from the new position or remains paused. For a Stopped Cue, the next start position is stored; the global Pause All gate is not released.
+- Added runtime editing of Loop Enable / Disable, Loop Start, Loop End, and Loop Count without stopping the active Cue. Finite → Finite preserves completed passes; Infinite → Finite starts a new count.
+- Added runtime editing of Custom Start / End. Moving Custom Start does not trigger an automatic Seek or rewind the playhead. In a finite Loop, earlier passes run to Loop End; the final pass may end at Custom End, followed by Fade Out.
+- Added a persistent Fade Curve visualization in the Inspector for Playback and Fade In / Fade Out events. Built-in curves are read-only; control-point editing is available only for Custom.
+- The Fade visualization directly on the Waveform follows the selected Fade Curve, including Custom.
+- Fade visualizations are placed beside their controls when the Inspector is wide enough and move below them when space is limited.
+- Renamed the `Timing & Continue` tab to `Timing & Triggers` and moved Time Triggers into this tab. Event Target / Content now occupies the former Timing & Continue section area.
+- Sparse audio-device selectors in Settings and Cue routing show ASIO devices only and display the `ASIO only` label.
+- `None` and `All Active` are separate targets for Play / Stop / Pause / Fade events. New events without an explicitly selected target remain `None` and show an error outline and tooltip; Play with `None` remains an error. Previously saved `None` values also remain `None`.
+- Paused Cues use a yellow outline and a pause icon to the left of the Cue icon, without a yellow row fill. Event-state outlines use a 2 px stroke.
+- Built-in themes use consistent field-border colors and have WCAG AA contrast regression checks for text and non-text indicators; Custom remains user-controlled.
+- Standard input padding is 1 px; Daily Local Time and Pitch / Speed Mode use 2 px. I/O Routing and Trim dB fields are centered under their faders with a 2 px margin; bottom transport/status controls are vertically aligned.
+- Fixed the Rust warning caused by an unused assignment to `dragging_region_marker` in the Waveform Editor.
+
+All other features described for TaSQ 0.9.2 Preview are retained and continue to function. The updates listed above do not remove or replace the other 0.9.2 capabilities.
+
 ### Playback engines
 
-**Legacy (Rodio)** supports the Windows audio backends available in the current build: ASIO, WASAPI, and DirectSound.
+**Legacy (Rodio)** supports ASIO, WASAPI, and DirectSound in the current Windows build.
 
-**Sparse Runtime** is designed for multichannel playback and currently supports ASIO only on Windows. It does not silently fall back to Legacy if initialization fails. The playback engine can be changed only after all Cues have stopped.
+**Sparse Runtime** is designed for multichannel playback and currently supports ASIO only on Windows. It does not automatically fall back to Legacy if initialization fails. The playback engine can be changed only after all Cues have stopped.
 
 The application setting defines the default engine. Each project stores its own selection and restores it when reopened.
 
-### Development
+### In development
 
-Remaining live-editing work includes Loop, Loop Region, Loop Count, Start / End boundaries, and Waveform Seek during playback. Native DSP effects and FX routing, generic MIDI controller mapping, and additional Playlist and score-export features are also in development. See [FEATURES.md](FEATURES.md) for the current list.
+- **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Parametric Equalizer, Gate, and Limiter; Cue / Master Insert, Send, and Return.
+- **Generic MIDI Learn / MIDI Map Mode:** map MIDI messages to faders, knobs, buttons, commands, and effect parameters independently of controller brand.
+- **Playlist:** random playback order, infinite group loop, and crossfade between audio events.
+- Undo / Redo.
+- Synchronization between independent audio devices.
+- Automatic Silence Trim.
+- MIDI Time Code (MTC) Output Cue.
+- Text Score / Cue Sheet export to PDF and DOCX, with editable export templates.
+- Windows integration: open `.tsq` files by double-clicking and pass projects to an already running instance.
+- Further Save as Bundle improvements.
 
 ### Known limitations
 
 - Under high Dante Virtual Soundcard load, Legacy may slow down when five or more Cues are sounding simultaneously.
-- Sparse has passed selected DVS ASIO scenarios, but this does not guarantee operation with every Dante / ASIO configuration or replace testing with physical Dante hardware.
-- Compatibility with every audio interface, driver, and channel configuration is not guaranteed.
-- This Preview version targets Windows; a macOS version is not included.
+- Sparse Runtime currently supports ASIO only on Windows and does not automatically fall back to Legacy if initialization fails.
+- Cue playback does not automatically resume after audio-endpoint recovery.
+- Full synchronization between independent audio devices with separate hardware clocks has not yet been implemented.
+- Compatibility with every audio interface, driver, sample rate, buffer size, and channel configuration is not guaranteed.
+- The current release targets Windows; a macOS build is not available.
+- Support for up to 256 simultaneously active Audio Cues on one output device remains a design target, not a guaranteed capability of the current version.
 
-Current limitations and recommendations are listed in [KNOWN_ISSUES.md](KNOWN_ISSUES.md). The status of implemented and planned features is in [FEATURES.md](FEATURES.md). Version history is in [CHANGELOG.md](CHANGELOG.md).
+See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for detailed limitations. The status of implemented and planned features is in [FEATURES.md](FEATURES.md). Version history is in [CHANGELOG.md](CHANGELOG.md).
 
 ### Before using TaSQ
 
-1. Start with a copy of your project or a separate test project.
-2. Check the audio interface, driver type, sample rate, buffer size, and routing.
-3. Test GO, Stop, Pause / Resume, Loop, and automation with the configuration intended for the venue.
-4. Keep backup copies of your projects.
-5. Do not rely on a Preview build as the only playback system for a critical show until it has been tested on the target hardware.
+- Check the audio interface, driver, sample rate, buffer size, and routing on the target system.
+- Run regression checks for GO, Stop, Pause / Resume, Loop, Live Cue Editing, automation, MIDI, and OSC.
+- Keep backup copies of your projects.
+- Do not rely on a Beta build as the only playback system for a critical show until it has been tested on the target hardware and a fallback plan is ready.
 
 ### Reporting an issue
 
-Include the TaSQ and Windows versions, audio-interface model and driver, sample rate, buffer size, output-channel count, number of simultaneously sounding Cues, and reproduction steps. Attach diagnostic material only after removing personal data, local paths, and confidential project content.
+Include the TaSQ and Windows versions, audio-interface model and driver, sample rate, buffer size, output-channel count, number of simultaneously sounding Cues, and exact reproduction steps. Remove personal data, local paths, and confidential project content before sharing diagnostic material.
 
 ### License and distribution
 

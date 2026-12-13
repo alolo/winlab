@@ -2,7 +2,7 @@
 
 ## Русская версия
 
-Этот документ описывает доступные функции и возможности, которые ещё находятся в разработке. Проверка в отдельных конфигурациях не означает гарантированной совместимости со всеми компьютерами и аудиодрайверами.
+Этот документ описывает возможности TaSQ 0.9.25 Beta и функции, которые ещё находятся в разработке. Проверка на отдельных конфигурациях не означает гарантированной совместимости со всеми компьютерами и аудиодрайверами.
 
 ### Реализовано
 
@@ -19,11 +19,30 @@
 - Одновременное воспроизведение нескольких Audio Cue.
 - Loop для аудиособытий, Pause / Resume и StopFade.
 - Master Volume, Cue Trim, Volume Automation, Speed / Pitch.
-- Редактирование Playback Fade In / Fade Out и кривых во время воспроизведения; gain пересчитывается по текущей позиции и актуальной границе Cue / прохода Loop в Legacy и Sparse.
+- Live-редактирование Playback Fade In / Fade Out и Fade Curve. После изменения длительности или кривой gain пересчитывается по текущей позиции воспроизведения и новой огибающей; Legacy и Sparse используют общий evaluator.
+- Визуализация Fade непосредственно на Waveform соответствует выбранной Fade Curve, включая Custom.
+- Waveform Seek во время Playing / Fading и Paused с сохранением состояния транспорта; для Stopped Cue меняется только позиция следующего запуска. Общий Pause All gate не снимается.
+- Runtime-редактирование Loop Enable / Disable, Loop Start, Loop End и Loop Count активной Cue без непреднамеренной остановки или перезапуска.
+- При изменении конечного количества проходов Finite → Finite сохраняется число уже завершённых проходов; переход Infinite → Finite начинает новый отсчёт.
+- Fade In / Fade Out привязаны к Cue Start / End, а не к каждому Loop pass: Fade In не перезапускается на каждом проходе, Fade Out выполняется после завершения конечного Loop.
+- Runtime-редактирование Custom Start / End активной Cue.
+- Перемещение Custom Start не вызывает автоматический Seek вперёд и не перематывает playhead назад.
+- Для конечного Loop ранние проходы выполняются полностью от Loop Start до Loop End. Последний проход может завершиться на Custom End, затем выполняется Fade Out и Cue завершается.
 - Изменение маршрутизации и выходных уровней во время воспроизведения.
 - Индивидуальный выбор выходного устройства для Audio Cue; Cue с Global default используют устройство приложения, а явно закреплённые Cue работают через выбранный endpoint.
-- Выбор Legacy (Rodio) или Sparse Runtime. Настройка движка сохраняется отдельно для приложения и каждого проекта.
+- Выбор Legacy (Rodio) или Sparse Runtime. Настройка движка сохраняется отдельно для приложения и каждого проекта. В режиме Sparse списки выбора аудиоустройств показывают только ASIO.
 - Восстановление аудиоустройств и индикация проблем endpoint в проверенных конфигурациях.
+
+**Inspector и управление**
+
+- Постоянная визуализация выбранной Fade Curve для Playback и Fade In / Fade Out events.
+- Встроенные кривые доступны для просмотра; редактирование контрольных точек доступно только для Custom.
+- Адаптивное расположение Fade Preview: справа от настроек при достаточной ширине, ниже — при узком Inspector.
+- Вкладка `Timing & Triggers` содержит `Pre-Wait`, `Post-Wait`, `Continue`, `Hotkey` и `Time Triggers`.
+- `Event Target / Content` отображается в основной области Inspector на месте прежней секции Timing & Continue.
+- Для событий Play / Stop / Pause / Fade `None` отделён от `All Active`; новые события без адресата получают `None` и показывают ошибку до выбора цели.
+- Пауза Cue обозначается жёлтой рамкой и значком паузы без изменения заливки строки.
+- Готовые темы проходят автоматические проверки контрастности текста и нетекстовых индикаторов; пользовательская тема сохраняет собственную палитру.
 
 **MIDI и OSC**
 
@@ -39,7 +58,6 @@
 
 ### В разработке и планах
 
-- **Live Cue Editing (оставшаяся часть):** изменение Loop, Loop Region, Loop Count и границ Start / End во время воспроизведения; Seek в Waveform без остановки активной Cue. Редактирование Playback Fade In / Fade Out вынесено в реализованные функции.
 - **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Parametric Equalizer, Gate и Limiter; Cue и Master Insert / Send / Return; сохранение хвостов Reverb / Delay после завершения исходной Cue.
 - **Generic MIDI Learn / MIDI Map Mode:** назначение MIDI-сообщений на фейдеры, потенциометры, кнопки, команды и параметры эффектов независимо от производителя контроллера.
 - **Playlist:** случайный порядок, бесконечный цикл группы и Crossfade между аудиособытиями.
@@ -51,9 +69,9 @@
 - Интеграция с Windows: открытие `.tsq` двойным щелчком и передача проекта уже запущенному экземпляру.
 - Дополнительные улучшения Save as Bundle.
 
-Цель дальнейшего развития движка — поддержка до 256 одновременно звучащих Audio Cue на одном endpoint. Это целевой показатель, а не заявленная возможность текущей Preview-версии.
+Цель дальнейшего развития движка — поддержка до 256 одновременно звучащих Audio Cue на одном endpoint. Это целевой показатель, а не заявленная возможность текущей Beta-версии.
 
-### Не входит в текущую Preview-версию
+### Не входит в текущую Beta-версию
 
 - macOS-версия.
 - Полная синхронизация независимых аудиоустройств.
@@ -62,11 +80,11 @@
 
 Подробные ограничения приведены в [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
----
+------------------------------------------------------------------------
 
 ## English version
 
-This document describes available features and capabilities that are still in development. Testing with selected configurations does not guarantee compatibility with every computer or audio driver.
+This document describes the features available in TaSQ 0.9.25 Beta and capabilities that are still in development. Testing with selected configurations does not guarantee compatibility with every computer or audio driver.
 
 ### Implemented
 
@@ -83,11 +101,30 @@ This document describes available features and capabilities that are still in de
 - Simultaneous playback of multiple Audio Cues.
 - Loop for audio events, Pause / Resume, and StopFade.
 - Master Volume, Cue Trim, Volume Automation, and Speed / Pitch.
-- Live editing of Playback Fade In / Fade Out and fade curves; gain is recalculated from the current playback position and active Cue / Loop-pass boundary in Legacy and Sparse.
+- Live editing of Playback Fade In / Fade Out and Fade Curves. After a duration or curve change, gain is recalculated from the current playback position and the new envelope; Legacy and Sparse use the same evaluator.
+- The Fade visualization directly on the Waveform follows the selected Fade Curve, including Custom.
+- Waveform Seek while Playing / Fading and Paused preserves the transport state; for a Stopped Cue, only the next start position is updated. The global Pause All gate is not released.
+- Runtime editing of Loop Enable / Disable, Loop Start, Loop End, and Loop Count for an active Cue without unintended stopping or restarting.
+- When changing finite loop counts (Finite → Finite), the number of completed passes is preserved; changing Infinite → Finite starts a new count.
+- Fade In / Fade Out are tied to Cue Start / End rather than each Loop pass: Fade In does not restart on every pass, and Fade Out runs after the finite Loop completes.
+- Runtime editing of Custom Start / End for an active Cue.
+- Moving Custom Start does not trigger an automatic forward Seek or rewind the playhead.
+- In a finite Loop, earlier passes run fully from Loop Start to Loop End. The final pass may end at Custom End, followed by Fade Out and Cue completion.
 - Live routing and output-level changes during playback.
 - Per-Cue output-device selection; Cues using Global default follow the application device, while explicitly routed Cues use their selected endpoint.
-- Legacy (Rodio) and Sparse Runtime selection. The engine preference is stored separately for the application and each project.
+- Legacy (Rodio) and Sparse Runtime selection. The engine preference is stored separately for the application and each project. Sparse device selectors show ASIO endpoints only.
 - Audio-device recovery and endpoint issue indication in selected configurations.
+
+**Inspector and controls**
+
+- Persistent visualization of the selected Fade Curve for Playback and Fade In / Fade Out events.
+- Built-in curves are read-only; control-point editing is available only for Custom.
+- Adaptive Fade Preview layout: beside the controls when there is enough width, below them when the Inspector is narrow.
+- The `Timing & Triggers` tab contains `Pre-Wait`, `Post-Wait`, `Continue`, `Hotkey`, and `Time Triggers`.
+- `Event Target / Content` is displayed in the main Inspector area where the former Timing & Continue section was located.
+- `None` is separate from `All Active` for Play / Stop / Pause / Fade targets; new events without a target default to `None` and are flagged until configured.
+- Paused Cues use a yellow outline and pause icon without changing the row fill.
+- Built-in themes have automated contrast checks for text and non-text indicators; the Custom palette remains user-controlled.
 
 **MIDI and OSC**
 
@@ -103,9 +140,8 @@ A long-duration Loop test used TASCAM US-366 ASIO: 12 simultaneously sounding Cu
 
 ### In development and planned
 
-- **Live Cue Editing (remaining scope):** change Loop, Loop Region, Loop Count, and Start / End boundaries during playback; seek in Waveform without stopping the active Cue. Playback Fade In / Fade Out editing is listed under implemented features.
 - **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Parametric Equalizer, Gate, and Limiter; Cue and Master Insert / Send / Return; Reverb / Delay tails that continue after the source Cue ends.
-- **Generic MIDI Learn / MIDI Map Mode:** map MIDI messages to faders, knobs, buttons, commands, and effect parameters, independently of controller brand.
+- **Generic MIDI Learn / MIDI Map Mode:** map MIDI messages to faders, knobs, buttons, commands, and effect parameters independently of controller brand.
 - **Playlist:** random playback order, infinite group loop, and crossfade between audio events.
 - Undo / Redo.
 - Synchronization between independent audio devices.
@@ -115,9 +151,9 @@ A long-duration Loop test used TASCAM US-366 ASIO: 12 simultaneously sounding Cu
 - Windows integration: open `.tsq` files by double-clicking and pass projects to an already running instance.
 - Further Save as Bundle improvements.
 
-A long-term engine target is support for up to 256 simultaneously sounding Audio Cues on one endpoint. This is a development target, not a capability claimed for the current Preview version.
+A long-term engine target is support for up to 256 simultaneously sounding Audio Cues on one endpoint. This is a development target, not a capability claimed for the current Beta version.
 
-### Not included in the current Preview version
+### Not included in the current Beta version
 
 - macOS version.
 - Full synchronization between independent audio devices.

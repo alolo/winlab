@@ -12,15 +12,24 @@ pub enum CueType {
     Audio,
     Pause {
         target_id: Option<Uuid>,
+        /// Explicitly targets every active audio cue; false + no ID means None.
+        #[serde(default)]
+        all_active: bool,
     },
     Play {
         target_id: Option<Uuid>,
     },
     Stop {
         target_id: Option<Uuid>,
+        /// Explicitly targets every active audio cue; false + no ID means None.
+        #[serde(default)]
+        all_active: bool,
     },
     Fade {
         target_id: Option<Uuid>,
+        /// Explicitly targets every active audio cue; false + no ID means None.
+        #[serde(default)]
+        all_active: bool,
         fade_in: bool,
         duration_secs: f64,
         stop_on_finish: bool,
@@ -801,6 +810,8 @@ pub struct Cue {
     pub state: CueState,
     #[serde(skip)]
     pub position_secs: f64,
+    #[serde(skip)]
+    pub loop_repeats_remaining: Option<i32>,
     /// Runtime-only wait clock. A future start time supports Fade duration + post-wait.
     #[serde(skip)]
     pub wait_phase: WaitPhase,
@@ -864,6 +875,7 @@ impl Cue {
             continue_mode: ContinueMode::Nothing,
             state: CueState::Stopped,
             position_secs: 0.0,
+            loop_repeats_remaining: None,
             wait_phase: WaitPhase::None,
             wait_started_at: None,
             wait_duration_secs: 0.0,
@@ -905,6 +917,7 @@ impl Cue {
             continue_mode: ContinueMode::Nothing,
             state: CueState::Stopped,
             position_secs: 0.0,
+            loop_repeats_remaining: None,
             wait_phase: WaitPhase::None,
             wait_started_at: None,
             wait_duration_secs: 0.0,
@@ -957,9 +970,8 @@ impl Cue {
         }
     }
 
-    /// Maximum Playback Fade duration for this Cue. For an active Loop, the
-    /// shortest traversed pass is used so each pass can complete its envelope.
-    /// A 60-second fallback is retained only while media duration is unknown.
+    /// Maximum Playback Fade duration for this Cue, based only on its own
+    /// Start/End span. Loop regions do not shorten the Cue-level envelopes.
     pub fn playback_fade_duration_limit_secs(&self) -> f64 {
         let duration = if self.duration_secs.is_finite() && self.duration_secs > 0.0 {
             self.duration_secs
@@ -967,21 +979,10 @@ impl Cue {
             0.0
         };
         let explicit_end = self.end_secs.filter(|end| end.is_finite() && *end > 0.0);
-        let loop_is_active = self.loop_region.enabled
-            && (self.loop_region.count == -1 || self.loop_region.count > 1);
-        let configured_loop_end = self.loop_region.end_secs;
-        let fallback_end = if loop_is_active
-            && configured_loop_end.is_finite()
-            && configured_loop_end > self.loop_region.start_secs
-        {
-            configured_loop_end
-        } else {
-            60.0
-        };
         let media_end = if duration > 0.0 {
             duration
         } else {
-            explicit_end.unwrap_or(fallback_end)
+            explicit_end.unwrap_or(0.0)
         };
         let effective_end = explicit_end.unwrap_or(media_end).min(media_end).max(0.0);
         let start = if self.start_secs.is_finite() {
@@ -989,43 +990,72 @@ impl Cue {
         } else {
             0.0
         };
-        let cue_span = (effective_end - start).max(0.0);
 
-        if !loop_is_active || cue_span <= 0.0 {
-            return if duration > 0.0 || explicit_end.is_some() {
-                cue_span
-            } else {
-                60.0
-            };
+        if effective_end > 0.0 {
+            (effective_end - start).max(0.0)
+        } else {
+            // Retain the existing fallback while media duration is unknown.
+            60.0
         }
+    }
 
-        let loop_start = if self.loop_region.start_secs.is_finite() {
-            self.loop_region.start_secs.max(0.0).min(effective_end)
+    /// Progress range used by the Cue List Duration bar.
+    ///
+    /// The bar uses whichever configured playback range is wider. On the
+    /// final finite pass, when the wider Loop range contains Cue End, the
+    /// visual range shortens to Loop Start -> Cue End.
+    fn duration_progress_range(&self) -> (f64, f64) {
+        let cue_start = if self.start_secs.is_finite() {
+            self.start_secs.max(0.0)
         } else {
             0.0
         };
-        let loop_end = if configured_loop_end.is_finite() && configured_loop_end > loop_start {
-            configured_loop_end.min(effective_end)
-        } else {
-            effective_end
-        };
-        let repeat_pass = (loop_end - loop_start).max(0.0);
-        let first_pass = (loop_end - start).max(0.0);
+        let cue_end = self.effective_end_secs();
 
-        if repeat_pass > 0.0 && first_pass > 0.0 {
-            cue_span.min(repeat_pass).min(first_pass)
+        if !self.loop_region.enabled {
+            return (cue_start, cue_end);
+        }
+
+        let loop_start = self.loop_region.start_secs;
+        let loop_end = self.loop_region.end_secs;
+        let loop_has_repeats = self.loop_region.count == -1 || self.loop_region.count > 1;
+        if !loop_has_repeats
+            || !loop_start.is_finite()
+            || !loop_end.is_finite()
+            || loop_start < 0.0
+            || loop_end <= loop_start
+            || loop_start >= cue_end
+        {
+            return (cue_start, cue_end);
+        }
+
+        let cue_span = (cue_end - cue_start).max(0.0);
+        let loop_span = loop_end - loop_start;
+        if loop_span <= cue_span {
+            return (cue_start, cue_end);
+        }
+
+        let playback_inside_loop =
+            self.position_secs >= loop_start && self.position_secs < loop_end;
+        let final_pass_ends_inside_loop = playback_inside_loop
+            && self.loop_repeats_remaining == Some(0)
+            && cue_end > loop_start
+            && cue_end < loop_end;
+
+        if final_pass_ends_inside_loop {
+            (loop_start, cue_end)
         } else {
-            cue_span
+            (loop_start, loop_end)
         }
     }
 
     pub fn progress(&self) -> f32 {
-        let eff_end = self.effective_end_secs();
-        let span = (eff_end - self.start_secs).max(0.001);
-        if eff_end <= 0.0 {
+        let (range_start, range_end) = self.duration_progress_range();
+        let span = (range_end - range_start).max(0.001);
+        if range_end <= 0.0 {
             0.0
         } else {
-            ((self.position_secs - self.start_secs) / span).clamp(0.0, 1.0) as f32
+            ((self.position_secs - range_start) / span).clamp(0.0, 1.0) as f32
         }
     }
 
@@ -1037,6 +1067,12 @@ impl Cue {
 #[cfg(test)]
 mod fade_status_tests {
     use super::*;
+
+    fn assert_duration_progress_range(cue: &Cue, expected_start: f64, expected_end: f64) {
+        let (actual_start, actual_end) = cue.duration_progress_range();
+        assert!((actual_start - expected_start).abs() < 1.0e-9);
+        assert!((actual_end - expected_end).abs() < 1.0e-9);
+    }
 
     #[test]
     fn clear_wait_runtime_resets_wait_clock() {
@@ -1054,6 +1090,84 @@ mod fade_status_tests {
         assert_eq!(cue.wait_phase, WaitPhase::None);
         assert!(cue.wait_started_at.is_none());
         assert_eq!(cue.wait_duration_secs, 0.0);
+    }
+
+    #[test]
+    fn runtime_loop_counter_is_not_serialized_into_project_cues() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.loop_repeats_remaining = Some(3);
+
+        let serialized = serde_json::to_string(&cue).expect("cue serializes");
+        assert!(!serialized.contains("loop_repeats_remaining"));
+
+        let restored: Cue = serde_json::from_str(&serialized).expect("cue deserializes");
+        assert_eq!(restored.loop_repeats_remaining, None);
+    }
+
+    #[test]
+    fn legacy_control_targets_with_null_id_migrate_to_none_not_all_active() {
+        let pause: CueType = serde_json::from_str(r#"{"Pause":{"target_id":null}}"#)
+            .expect("legacy Pause cue deserializes");
+        assert_eq!(
+            pause,
+            CueType::Pause {
+                target_id: None,
+                all_active: false,
+            }
+        );
+
+        let stop: CueType = serde_json::from_str(r#"{"Stop":{"target_id":null}}"#)
+            .expect("legacy Stop cue deserializes");
+        assert_eq!(
+            stop,
+            CueType::Stop {
+                target_id: None,
+                all_active: false,
+            }
+        );
+
+        let all_active: CueType =
+            serde_json::from_str(r#"{"Pause":{"target_id":null,"all_active":true}}"#)
+                .expect("explicit All Active target deserializes");
+        assert_eq!(
+            all_active,
+            CueType::Pause {
+                target_id: None,
+                all_active: true,
+            }
+        );
+
+        let mut legacy_fade = serde_json::to_value(CueType::Fade {
+            target_id: None,
+            all_active: false,
+            fade_in: true,
+            duration_secs: 3.0,
+            stop_on_finish: false,
+            target_volume: None,
+            fade_curve: FadeCurve::Linear,
+            custom_fade_points: Vec::new(),
+        })
+        .expect("Fade cue serializes");
+        assert!(legacy_fade["Fade"]
+            .as_object_mut()
+            .expect("Fade is represented as an object")
+            .remove("all_active")
+            .is_some());
+        let restored_fade: CueType = serde_json::from_value(legacy_fade)
+            .expect("legacy Fade cue deserializes without All Active field");
+        assert_eq!(
+            restored_fade,
+            CueType::Fade {
+                target_id: None,
+                all_active: false,
+                fade_in: true,
+                duration_secs: 3.0,
+                stop_on_finish: false,
+                target_volume: None,
+                fade_curve: FadeCurve::Linear,
+                custom_fade_points: Vec::new(),
+            }
+        );
     }
 
     #[test]
@@ -1078,7 +1192,7 @@ mod fade_status_tests {
     }
 
     #[test]
-    fn playback_fade_duration_limit_uses_shortest_loop_pass() {
+    fn playback_fade_duration_limit_ignores_loop_region() {
         let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
         cue.duration_secs = 20.0;
         cue.loop_region = LoopRegion {
@@ -1088,11 +1202,11 @@ mod fade_status_tests {
             count: -1,
         };
 
-        assert!((cue.playback_fade_duration_limit_secs() - 15.0).abs() < 0.0001);
+        assert!((cue.playback_fade_duration_limit_secs() - 20.0).abs() < 0.0001);
     }
 
     #[test]
-    fn playback_fade_duration_limit_respects_short_first_pass() {
+    fn playback_fade_duration_limit_respects_cue_span_with_loop_enabled() {
         let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
         cue.duration_secs = 20.0;
         cue.start_secs = 12.0;
@@ -1128,9 +1242,112 @@ mod fade_status_tests {
     }
 
     #[test]
+    fn duration_progress_uses_loop_range_when_loop_contains_cue_region() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.duration_secs = 40.0;
+        cue.start_secs = 10.0;
+        cue.end_secs = Some(15.0);
+        cue.loop_region.enabled = true;
+        cue.loop_region.start_secs = 5.0;
+        cue.loop_region.end_secs = 20.0;
+        cue.loop_region.count = 3;
+        cue.position_secs = 12.5;
+
+        assert_duration_progress_range(&cue, 5.0, 20.0);
+        assert!((cue.progress() - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn duration_progress_keeps_cue_region_when_it_contains_loop_region() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.duration_secs = 40.0;
+        cue.start_secs = 5.0;
+        cue.end_secs = Some(30.0);
+        cue.loop_region.enabled = true;
+        cue.loop_region.start_secs = 10.0;
+        cue.loop_region.end_secs = 20.0;
+        cue.loop_region.count = 3;
+        cue.position_secs = 15.0;
+
+        assert_duration_progress_range(&cue, 5.0, 30.0);
+        assert!((cue.progress() - 0.4).abs() < 0.001);
+    }
+
+    #[test]
+    fn duration_progress_uses_loop_start_to_cue_end_on_final_shortened_pass() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.duration_secs = 40.0;
+        cue.start_secs = 0.0;
+        cue.end_secs = Some(12.0);
+        cue.loop_region.enabled = true;
+        cue.loop_region.start_secs = 5.0;
+        cue.loop_region.end_secs = 20.0;
+        cue.loop_region.count = 3;
+        cue.loop_repeats_remaining = Some(0);
+        cue.position_secs = 8.5;
+
+        assert_duration_progress_range(&cue, 5.0, 12.0);
+        assert!((cue.progress() - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn duration_progress_uses_full_loop_range_before_final_pass() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.duration_secs = 40.0;
+        cue.start_secs = 0.0;
+        cue.end_secs = Some(12.0);
+        cue.loop_region.enabled = true;
+        cue.loop_region.start_secs = 5.0;
+        cue.loop_region.end_secs = 20.0;
+        cue.loop_region.count = 3;
+        cue.loop_repeats_remaining = Some(1);
+        cue.position_secs = 8.5;
+
+        assert_duration_progress_range(&cue, 5.0, 20.0);
+        assert!((cue.progress() - (3.5 / 15.0)).abs() < 0.001);
+    }
+
+    #[test]
+    fn duration_progress_uses_wider_loop_range_for_partial_overlap() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.duration_secs = 40.0;
+        cue.start_secs = 0.0;
+        cue.end_secs = Some(12.0);
+        cue.loop_region.enabled = true;
+        cue.loop_region.start_secs = 5.0;
+        cue.loop_region.end_secs = 20.0;
+        cue.loop_region.count = 3;
+
+        cue.position_secs = 3.0;
+        assert_duration_progress_range(&cue, 5.0, 20.0);
+        assert!(cue.progress().abs() < 0.001);
+
+        cue.position_secs = 8.0;
+        assert_duration_progress_range(&cue, 5.0, 20.0);
+        assert!((cue.progress() - 0.2).abs() < 0.001);
+    }
+
+    #[test]
+    fn duration_progress_ignores_loop_region_after_cue_end() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.duration_secs = 40.0;
+        cue.start_secs = 2.0;
+        cue.end_secs = Some(8.0);
+        cue.loop_region.enabled = true;
+        cue.loop_region.start_secs = 10.0;
+        cue.loop_region.end_secs = 20.0;
+        cue.loop_region.count = 3;
+        cue.position_secs = 5.0;
+
+        assert_duration_progress_range(&cue, 2.0, 8.0);
+        assert!((cue.progress() - 0.5).abs() < 0.001);
+    }
+
+    #[test]
     fn fade_status_uses_runtime_elapsed_time() {
         let mut cue = Cue::new_typed(CueType::Fade {
             target_id: None,
+            all_active: false,
             fade_in: true,
             duration_secs: 4.0,
             stop_on_finish: false,

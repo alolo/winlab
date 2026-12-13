@@ -15,14 +15,7 @@ pub enum TransportAction {
 pub struct TransportBar;
 
 fn contrasting_icon_color(background: Color32) -> Color32 {
-    let luminance = 0.2126 * background.r() as f32
-        + 0.7152 * background.g() as f32
-        + 0.0722 * background.b() as f32;
-    if luminance >= 145.0 {
-        Color32::BLACK
-    } else {
-        Color32::WHITE
-    }
+    Theme::contrasting_text_color(background)
 }
 
 fn paint_transport_icon(
@@ -53,9 +46,9 @@ fn paint_output_meter(ui: &mut Ui, peak: f32) {
     let db = output_level_db(peak);
     let value_text = db.map_or_else(|| "−∞ dBFS".to_string(), |value| format!("{value:.1} dBFS"));
     let value_color = match db {
-        Some(value) if value >= -3.0 => Color32::from_rgb(235, 75, 65),
-        Some(value) if value >= -12.0 => Color32::from_rgb(230, 180, 65),
-        Some(_) => Color32::from_rgb(85, 190, 125),
+        Some(value) if value >= -3.0 => Theme::meter_red(),
+        Some(value) if value >= -12.0 => Theme::meter_yellow(),
+        Some(_) => Theme::meter_green(),
         None => Theme::text_dim(),
     };
 
@@ -95,9 +88,9 @@ fn paint_output_meter(ui: &mut Ui, peak: f32) {
     let fill_width = bar_rect.width() * ratio;
     if fill_width > 0.0 {
         let fill_color = match db {
-            Some(value) if value >= -3.0 => Color32::from_rgb(235, 75, 65),
-            Some(value) if value >= -12.0 => Color32::from_rgb(230, 180, 65),
-            _ => Color32::from_rgb(85, 190, 125),
+            Some(value) if value >= -3.0 => Theme::meter_red(),
+            Some(value) if value >= -12.0 => Theme::meter_yellow(),
+            _ => Theme::meter_green(),
         };
         let fill_rect = Rect::from_min_max(
             bar_rect.left_top(),
@@ -132,60 +125,67 @@ fn paint_cpu_indicator(ui: &mut Ui, performance: &PerformanceSnapshot) {
     let app_memory = performance.app_memory_mb.current;
     let worker_cpu = performance.audio_worker_cpu.current;
     let color = match system_cpu {
-        Some(value) if value >= 90.0 => Color32::from_rgb(235, 75, 65),
-        Some(value) if value >= 70.0 => Color32::from_rgb(230, 180, 65),
-        Some(_) => Theme::text_active(),
+        Some(value) if value >= 90.0 => Theme::meter_red(),
+        Some(value) if value >= 70.0 => Theme::meter_yellow(),
+        Some(_) if Theme::is_custom() => Theme::text_active(),
+        Some(_) => Theme::meter_green(),
         None => Theme::text_dim(),
     };
 
-    ui.vertical(|ui| {
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("CPU")
-                    .color(Theme::text_dim())
-                    .size(Theme::scaled_font_size(10.0)),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(system_cpu.map_or_else(|| "--%".to_string(), |v| format!("{v:.0}%")))
+    ui.scope(|ui| {
+        // Fit the compact CPU readout inside the transport row so the parent
+        // row can center the complete block vertically.
+        ui.spacing_mut().item_spacing.y = 0.5;
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("CPU")
+                        .color(Theme::text_dim())
+                        .size(Theme::scaled_font_size(10.0)),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        system_cpu.map_or_else(|| "--%".to_string(), |v| format!("{v:.0}%")),
+                    )
                     .color(color)
                     .size(Theme::scaled_font_size(11.0)),
+                );
+            });
+
+            let (bar_rect, response) = ui.allocate_exact_size(vec2(64.0, 7.0), Sense::hover());
+            ui.painter().rect_filled(bar_rect, 2_u8, Theme::bg_dark());
+            if let Some(value) = system_cpu {
+                let fill_rect = Rect::from_min_max(
+                    bar_rect.left_top(),
+                    Pos2::new(
+                        bar_rect.left() + bar_rect.width() * (value as f32 / 100.0_f32),
+                        bar_rect.bottom(),
+                    ),
+                );
+                ui.painter().rect_filled(fill_rect, 2_u8, color);
+            }
+            response.on_hover_text("System-wide CPU load, sampled once per second");
+
+            ui.label(
+                RichText::new(format!(
+                    "APP {}% · {} MB",
+                    app_cpu.map_or_else(|| "--".to_string(), |value| format!("{value:.0}")),
+                    app_memory.map_or_else(|| "--".to_string(), |value| format!("{value:.0}"))
+                ))
+                .color(Theme::text_dim())
+                .size(Theme::scaled_font_size(9.0)),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "AUDIO {} · {}%",
+                    performance.active_audio_workers,
+                    worker_cpu.map_or_else(|| "--".to_string(), |value| format!("{value:.0}"))
+                ))
+                .color(Theme::text_dim())
+                .size(Theme::scaled_font_size(9.0)),
             );
         });
-
-        let (bar_rect, response) = ui.allocate_exact_size(vec2(64.0, 7.0), Sense::hover());
-        ui.painter().rect_filled(bar_rect, 2_u8, Theme::bg_dark());
-        if let Some(value) = system_cpu {
-            let fill_rect = Rect::from_min_max(
-                bar_rect.left_top(),
-                Pos2::new(
-                    bar_rect.left() + bar_rect.width() * (value as f32 / 100.0_f32),
-                    bar_rect.bottom(),
-                ),
-            );
-            ui.painter().rect_filled(fill_rect, 2_u8, color);
-        }
-        response.on_hover_text("System-wide CPU load, sampled once per second");
-
-        ui.label(
-            RichText::new(format!(
-                "APP {}% · {} MB",
-                app_cpu.map_or_else(|| "--".to_string(), |value| format!("{value:.0}")),
-                app_memory.map_or_else(|| "--".to_string(), |value| format!("{value:.0}"))
-            ))
-            .color(Theme::text_dim())
-            .size(Theme::scaled_font_size(9.0)),
-        );
-        ui.label(
-            RichText::new(format!(
-                "AUDIO {} · {}%",
-                performance.active_audio_workers,
-                worker_cpu.map_or_else(|| "--".to_string(), |value| format!("{value:.0}"))
-            ))
-            .color(Theme::text_dim())
-            .size(Theme::scaled_font_size(9.0)),
-        );
     });
 }
 
@@ -225,160 +225,167 @@ impl TransportBar {
             appearance,
             contrasting_icon_color(pause_fill),
         );
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
+        // Keep enough vertical room for scaled status labels while preserving
+        // the original 44pt height at the default UI scale.
+        let transport_bar_height = (44.0_f32 * Theme::font_scale()).max(44.0_f32);
+        let transport_bar_width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            vec2(transport_bar_width, transport_bar_height),
+            // The cross-axis alignment centers every control/group vertically
+            // inside the transport bar.
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add_space(4.0);
 
-            // GO keeps its original green button and dimensions; only the
-            // play glyph is replaced with the matching SVG.
-            let go_resp = ui.add_sized(
-                [80.0, 44.0],
-                Button::new("").fill(go_fill).corner_radius(6_u8),
-            );
-            if let Some(texture_id) = go_icon {
-                paint_transport_icon(
-                    ui,
-                    go_resp.rect,
-                    texture_id,
-                    Pos2::new(go_resp.rect.left() + 19.0, go_resp.rect.center().y),
-                    20.0,
+                // GO keeps its original green button and dimensions; only the
+                // play glyph is replaced with the matching SVG.
+                let go_resp = ui.add_sized(
+                    [80.0, 44.0],
+                    Button::new("").fill(go_fill).corner_radius(6_u8),
                 );
-            }
-            ui.painter().text(
-                Pos2::new(go_resp.rect.left() + 54.0, go_resp.rect.center().y),
-                Align2::CENTER_CENTER,
-                "GO",
-                FontId::proportional(Theme::scaled_font_size(15.0)),
-                Color32::WHITE,
-            );
-            if go_resp.clicked() {
-                action = Some(TransportAction::Go);
-            }
-            go_resp.on_hover_text("GO / Resume selected Cue or Group (Space)");
-
-            ui.add_space(8.0);
-
-            // STOP button keeps its existing size and appearance, but now stops all cues.
-            let stop_resp = ui.add_sized(
-                [60.0, 44.0],
-                Button::new("").fill(stop_fill).corner_radius(6_u8),
-            );
-            if let Some(texture_id) = stop_icon {
-                paint_transport_icon(
-                    ui,
-                    stop_resp.rect,
-                    texture_id,
-                    stop_resp.rect.center(),
-                    24.0,
+                if let Some(texture_id) = go_icon {
+                    paint_transport_icon(
+                        ui,
+                        go_resp.rect,
+                        texture_id,
+                        Pos2::new(go_resp.rect.left() + 19.0, go_resp.rect.center().y),
+                        20.0,
+                    );
+                }
+                ui.painter().text(
+                    Pos2::new(go_resp.rect.left() + 54.0, go_resp.rect.center().y),
+                    Align2::CENTER_CENTER,
+                    "GO",
+                    FontId::proportional(Theme::scaled_font_size(15.0)),
+                    contrasting_icon_color(go_fill),
                 );
-            }
-            if stop_resp.on_hover_text("Stop all cues (Escape)").clicked() {
-                action = Some(TransportAction::StopAll);
-            }
+                if go_resp.clicked() {
+                    action = Some(TransportAction::Go);
+                }
+                go_resp.on_hover_text("GO / Resume selected Cue or Group (Space)");
 
-            // PAUSE button keeps its existing size and appearance, but pauses all cues.
-            let pause_resp = ui.add_sized(
-                [60.0, 44.0],
-                Button::new("").fill(pause_fill).corner_radius(6_u8),
-            );
-            if let Some(texture_id) = pause_icon {
-                paint_transport_icon(
-                    ui,
-                    pause_resp.rect,
-                    texture_id,
-                    pause_resp.rect.center(),
-                    24.0,
+                ui.add_space(8.0);
+
+                // STOP button keeps its existing size and appearance, but now stops all cues.
+                let stop_resp = ui.add_sized(
+                    [60.0, 44.0],
+                    Button::new("").fill(stop_fill).corner_radius(6_u8),
                 );
-            }
-            if pause_resp
-                .on_hover_text("Pause all cues (Shift+P)")
-                .clicked()
-            {
-                action = Some(TransportAction::PauseAll);
-            }
+                if let Some(texture_id) = stop_icon {
+                    paint_transport_icon(
+                        ui,
+                        stop_resp.rect,
+                        texture_id,
+                        stop_resp.rect.center(),
+                        24.0,
+                    );
+                }
+                if stop_resp.on_hover_text("Stop all cues (Escape)").clicked() {
+                    action = Some(TransportAction::StopAll);
+                }
 
-            ui.add_space(12.0);
-            ui.add(Separator::default().vertical());
-            ui.add_space(8.0);
-
-            // Two-line Cue status: active playback count and total project Cue count.
-            ui.vertical(|ui| {
-                ui.add_space(3.0);
-                let active_color = if active_count > 0 {
-                    Theme::text_active()
-                } else {
-                    Theme::text_dim()
-                };
-                ui.label(
-                    RichText::new(format!("{active_count} active cues"))
-                        .color(active_color)
-                        .size(Theme::scaled_font_size(12.0)),
+                // PAUSE button keeps its existing size and appearance, but pauses all cues.
+                let pause_resp = ui.add_sized(
+                    [60.0, 44.0],
+                    Button::new("").fill(pause_fill).corner_radius(6_u8),
                 );
-                ui.label(
-                    RichText::new(format!("{total_count} cues"))
-                        .color(Theme::text_dim())
-                        .size(Theme::scaled_font_size(10.0)),
-                );
-            });
-
-            // Мастер-громкость
-            ui.add_space(12.0);
-            ui.add(Separator::default().vertical());
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("MASTER")
-                        .color(Theme::text_dim())
-                        .size(Theme::scaled_font_size(10.0)),
-                );
-                ui.add(
-                    Slider::new(master_vol, 0_u8..=100_u8)
-                        .show_value(true)
-                        .suffix("%")
-                        .text(""),
-                );
-            });
-
-            // Live output peak meter, sampled in the audio workers and forwarded at 10 Hz.
-            ui.add_space(12.0);
-            ui.add(Separator::default().vertical());
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
-                ui.add_space(2.0);
-                paint_output_meter(ui, output_peak);
-            });
-
-            // System CPU usage is sampled once per second outside the audio thread.
-            ui.add_space(12.0);
-            ui.add(Separator::default().vertical());
-            ui.add_space(8.0);
-            paint_cpu_indicator(ui, performance);
-
-            // Keep the lower-panel visibility control in one stable location:
-            // at the far right of the complete transport bar, after the monitors.
-            ui.add_space(12.0);
-            ui.add(Separator::default().vertical());
-            ui.add_space(8.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (label, tooltip) = if *bottom_panel_visible {
-                    ("Hide panel ▾", "Hide lower panel")
-                } else {
-                    ("Show panel ▴", "Show lower panel")
-                };
-                if ui
-                    .add_sized(
-                        [116.0, 44.0],
-                        Button::new(RichText::new(label).size(Theme::scaled_font_size(12.0)))
-                            .fill(Theme::button_bg())
-                            .corner_radius(6_u8),
-                    )
-                    .on_hover_text(tooltip)
+                if let Some(texture_id) = pause_icon {
+                    paint_transport_icon(
+                        ui,
+                        pause_resp.rect,
+                        texture_id,
+                        pause_resp.rect.center(),
+                        24.0,
+                    );
+                }
+                if pause_resp
+                    .on_hover_text("Pause all cues (Shift+P)")
                     .clicked()
                 {
-                    *bottom_panel_visible = !*bottom_panel_visible;
+                    action = Some(TransportAction::PauseAll);
                 }
-            });
-        });
+
+                ui.add_space(12.0);
+                ui.add(Separator::default().vertical());
+                ui.add_space(8.0);
+
+                // Two-line Cue status: active playback count and total project Cue count.
+                ui.vertical(|ui| {
+                    let active_color = if active_count > 0 {
+                        Theme::text_active()
+                    } else {
+                        Theme::text_dim()
+                    };
+                    ui.label(
+                        RichText::new(format!("{active_count} active cues"))
+                            .color(active_color)
+                            .size(Theme::scaled_font_size(12.0)),
+                    );
+                    ui.label(
+                        RichText::new(format!("{total_count} cues"))
+                            .color(Theme::text_dim())
+                            .size(Theme::scaled_font_size(10.0)),
+                    );
+                });
+
+                // Мастер-громкость
+                ui.add_space(12.0);
+                ui.add(Separator::default().vertical());
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("MASTER")
+                            .color(Theme::text_dim())
+                            .size(Theme::scaled_font_size(10.0)),
+                    );
+                    ui.add(
+                        Slider::new(master_vol, 0_u8..=100_u8)
+                            .show_value(true)
+                            .suffix("%")
+                            .text(""),
+                    );
+                });
+
+                // Live output peak meter, sampled in the audio workers and forwarded at 10 Hz.
+                ui.add_space(12.0);
+                ui.add(Separator::default().vertical());
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    paint_output_meter(ui, output_peak);
+                });
+
+                // System CPU usage is sampled once per second outside the audio thread.
+                ui.add_space(12.0);
+                ui.add(Separator::default().vertical());
+                ui.add_space(8.0);
+                paint_cpu_indicator(ui, performance);
+
+                // Keep the lower-panel visibility control in one stable location:
+                // at the far right of the complete transport bar, after the monitors.
+                ui.add_space(12.0);
+                ui.add(Separator::default().vertical());
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (label, tooltip) = if *bottom_panel_visible {
+                        ("Hide panel ▾", "Hide lower panel")
+                    } else {
+                        ("Show panel ▴", "Show lower panel")
+                    };
+                    if ui
+                        .add_sized(
+                            [116.0, 44.0],
+                            Button::new(RichText::new(label).size(Theme::scaled_font_size(12.0)))
+                                .fill(Theme::button_bg())
+                                .corner_radius(6_u8),
+                        )
+                        .on_hover_text(tooltip)
+                        .clicked()
+                    {
+                        *bottom_panel_visible = !*bottom_panel_visible;
+                    }
+                });
+            },
+        );
 
         action
     }

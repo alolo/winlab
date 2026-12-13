@@ -1,4 +1,5 @@
-// src/ui/inspector.rs — вкладки нижней панели: Inspector, Playback, I/O Routing и MIDI
+// src/ui/inspector.rs — вкладки нижней панели: Inspector, Timing & Triggers,
+// Playback, I/O Routing и MIDI
 
 use crate::audio::engine::AudioEngine;
 use crate::cue::{
@@ -50,11 +51,11 @@ fn inspector_notes_editor_size(
     available_height: f32,
     preferred_size: Vec2,
 ) -> Vec2 {
-    const GAP_BEFORE_TIMING_COLUMN: f32 = 6.0;
+    const COLUMN_GAP: f32 = 6.0;
     const MIN_WIDTH: f32 = 120.0;
     const MIN_HEIGHT: f32 = 48.0;
 
-    let max_width = (available_width - GAP_BEFORE_TIMING_COLUMN).max(1.0);
+    let max_width = (available_width - COLUMN_GAP).max(1.0);
     let max_height = available_height.max(1.0);
     let min_width = MIN_WIDTH.min(max_width);
     let min_height = MIN_HEIGHT.min(max_height);
@@ -83,10 +84,15 @@ fn show_resizable_inspector_notes(ui: &mut Ui, cue_id: Uuid, notes: &mut String)
     let available_height = (ui.clip_rect().bottom() - ui.cursor().top()).max(1.0);
     let editor_size =
         inspector_notes_editor_size(available_width, available_height, preferred_size);
+    let editor_size = vec2(
+        (editor_size.x + 6.0).min(available_width),
+        (editor_size.y + 6.0).min(available_height),
+    );
 
     let editor_response = ui.add_sized(
         editor_size,
         TextEdit::multiline(notes)
+            .margin(Theme::text_edit_margin())
             .desired_width(editor_size.x)
             .desired_rows(3)
             .hint_text("Notes for selected event…"),
@@ -158,23 +164,22 @@ pub enum InspectorAction {
 }
 
 impl Inspector {
-    /// Вкладка 1: Основные свойства, тайминги Pre/Post-Wait, выбор цели (для Play/Pause/Stop/Fade) и состав группы
+    /// Main event properties: identity and event-specific target/content.
     pub fn show_inspector(
         ui: &mut Ui,
         cue: &mut Cue,
         cue_targets: &[(Uuid, String, Option<std::path::PathBuf>)],
         all_cues: &[(Uuid, String)],
-        capturing_hotkey: bool,
     ) -> Option<InspectorAction> {
         let mut action = None;
-        ui.columns(3, |cols| {
+        ui.columns(2, |cols| {
                     // Колонка 1: Identity & Color
                     Self::section(&mut cols[0], "Identity", |ui| {
                         Self::field(ui, "Number", |ui| {
-                            ui.add(TextEdit::singleline(&mut cue.number).desired_width(70.0));
+                            ui.add(TextEdit::singleline(&mut cue.number).margin(Theme::text_edit_margin()).desired_width(70.0));
                         });
                         Self::field(ui, "Name", |ui| {
-                            ui.add(TextEdit::singleline(&mut cue.name).desired_width(180.0));
+                            ui.add(TextEdit::singleline(&mut cue.name).margin(Theme::text_edit_margin()).desired_width(180.0));
                         });
                         Self::field(ui, "Color", |ui| {
 
@@ -192,67 +197,8 @@ impl Inspector {
                         });
                     });
 
-                    // Колонка 2: Timing (Pre-Wait / Post-Wait / Continue Mode на всех событиях)
-                    Self::section(&mut cols[1], "Timing & Continue", |ui| {
-                        Self::field(ui, "Pre-Wait", |ui| {
-                            ui.add(
-                                DragValue::new(&mut cue.pre_wait_secs)
-                                    .range(0.0..=3600.0)
-                                    .speed(0.1)
-                                    .custom_formatter(|value, _| crate::ui::cue_table::format_timecode(value))
-                                    .custom_parser(crate::ui::cue_table::parse_timecode),
-                            );
-                        });
-                        Self::field(ui, "Post-Wait", |ui| {
-                            ui.add(
-                                DragValue::new(&mut cue.post_wait_secs)
-                                    .range(0.0..=3600.0)
-                                    .speed(0.1)
-                                    .custom_formatter(|value, _| crate::ui::cue_table::format_timecode(value))
-                                    .custom_parser(crate::ui::cue_table::parse_timecode),
-                            );
-                        });
-                        Self::field(ui, "Continue", |ui| {
-
-                                egui::ComboBox::from_id_salt("inspector_continue")
-                                .selected_text(cue.continue_mode.label())
-                                .show_ui(ui, |ui| {
-                                    for m in ContinueMode::ALL {
-                                        ui.selectable_value(
-                                            &mut cue.continue_mode,
-                                            m.clone(),
-                                            m.label(),
-                                        );
-                                    }
-                                });
-
-                        });
-                        Self::field(ui, "Hotkey", |ui| {
-                            ui.horizontal(|ui| {
-                                let button_label = if capturing_hotkey {
-                                    "Press a key…"
-                                } else {
-                                    cue.hotkey.as_deref().unwrap_or("Assign…")
-                                };
-                                if ui.button(button_label).clicked() {
-                                    action = Some(InspectorAction::CaptureCueHotkey);
-                                }
-                                if cue.hotkey.is_some() && ui.small_button("Clear").clicked() {
-                                    action = Some(InspectorAction::ClearCueHotkey);
-                                }
-                            });
-                            if capturing_hotkey {
-                                ui.label(
-                                    RichText::new("Press a key combination · Esc to cancel · Backspace to clear")
-                                        .color(Theme::text_dim())
-                                        .size(Theme::scaled_font_size(10.5)),
-                                );
-                            }
-                        });
-                    });
-
-                    // Колонка 3: Специфичные настройки типа события (Target / Group / File)
-                    Self::section(&mut cols[2], "Event Target / Content", |ui| {
+                    // Колонка 2: Специфичные настройки типа события (Target / Group / File)
+                    Self::section(&mut cols[1], "Event Target / Content", |ui| {
                         let cue_id = cue.id;
                         match &mut cue.cue_type {
                             CueType::Audio => {
@@ -267,7 +213,7 @@ impl Inspector {
                                         .color(if file_exists {
                                             Theme::text_dim()
                                         } else {
-                                            egui::Color32::from_rgb(235, 85, 85)
+                                            Theme::error_text()
                                         })
                                         .size(Theme::scaled_font_size(11.0)),
                                 )
@@ -295,7 +241,7 @@ impl Inspector {
                                     }
                                     if !file_exists {
                                         ui.colored_label(
-                                            egui::Color32::from_rgb(235, 85, 85),
+                                            Theme::error_text(),
                                             "Missing media",
                                         );
                                     }
@@ -305,19 +251,30 @@ impl Inspector {
                                         "Duration: {}",
                                         crate::ui::cue_table::format_duration(cue.duration_secs)
                                     ))
-                                    .color(Theme::accent())
+                                    .color(Theme::accent_text())
                                     .monospace(),
                                 );
                             }
 
-                            CueType::Play { target_id }
-                            | CueType::Pause { target_id }
-                            | CueType::Stop { target_id } => {
-                                Self::target_selector(ui, target_id, &mut cue.file_path, cue_targets);
+                            CueType::Play { target_id } => {
+                                let mut all_active = false;
+                                Self::target_selector(
+                                    ui, target_id, &mut all_active, false,
+                                    &mut cue.file_path, cue_targets,
+                                );
+                            }
+
+                            CueType::Pause { target_id, all_active }
+                            | CueType::Stop { target_id, all_active } => {
+                                Self::target_selector(
+                                    ui, target_id, all_active, true,
+                                    &mut cue.file_path, cue_targets,
+                                );
                             }
 
                             CueType::Fade {
                                 target_id,
+                                all_active,
                                 fade_in,
                                 duration_secs,
                                 stop_on_finish,
@@ -325,97 +282,46 @@ impl Inspector {
                                 fade_curve,
                                 custom_fade_points,
                             } => {
-                                Self::target_selector(ui, target_id, &mut cue.file_path, cue_targets);
+                                Self::target_selector(
+                                    ui, target_id, all_active, true,
+                                    &mut cue.file_path, cue_targets,
+                                );
                                 ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.selectable_value(fade_in, true, "↗ Fade In");
-                                    ui.selectable_value(fade_in, false, "↘ Fade Out");
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Duration:");
-                                    Theme::input_scope(ui, |ui| {
-                                        ui.add(
-                                            DragValue::new(duration_secs)
-                                                .range(0.05..=600.0)
-                                                .speed(0.1)
-                                                .fixed_decimals(1)
-                                                .suffix(" s"),
+
+                                if ui.available_width() >= 540.0 {
+                                    ui.columns(2, |cols| {
+                                        Self::show_fade_event_controls(
+                                            &mut cols[0],
+                                            cue_id,
+                                            fade_in,
+                                            duration_secs,
+                                            stop_on_finish,
+                                            target_volume,
+                                            fade_curve,
+                                        );
+                                        Self::show_fade_curve_graph(
+                                            &mut cols[1],
+                                            *fade_curve,
+                                            *fade_in,
+                                            custom_fade_points,
                                         );
                                     });
-                                });
-
-                                let mut clear_target_level = false;
-                                let mut set_target_level = false;
-                                ui.horizontal(|ui| {
-                                    ui.label("Target level:");
-                                    if target_volume.is_some() {
-                                        if let Some(level) = target_volume.as_mut() {
-                                            let mut db = vol_to_db(*level);
-                                            if Theme::input_scope(ui, |ui| {
-                                                ui.add(
-                                                    DragValue::new(&mut db)
-                                                        .range(-60.0..=6.0)
-                                                        .speed(0.1)
-                                                        .suffix(" dB"),
-                                                )
-                                            })
-                                            .inner
-                                            .changed()
-                                            {
-                                                *level = db_to_vol(db);
-                                            }
-                                        }
-                                        clear_target_level = ui.small_button("Target default").clicked();
-                                    } else {
-                                        let default_label = if *fade_in {
-                                            "Follow target cue volume"
-                                        } else {
-                                            "Silence (0.0 linear)"
-                                        };
-                                        ui.label(RichText::new(if *fade_in {
-                                        "Follow target volume (0 dB if muted)"
-                                    } else {
-                                        default_label
-                                    }).color(Theme::text_dim()).size(Theme::scaled_font_size(10.5)));
-                                        set_target_level = ui.small_button("Set level").clicked();
-                                    }
-                                });
-                                if clear_target_level {
-                                    *target_volume = None;
-                                } else if set_target_level {
-                                    *target_volume = Some(if *fade_in { 1.0 } else { 0.0 });
-                                }
-
-                                ui.horizontal(|ui| {
-                                    ui.label("Fade curve:");
-                                    Theme::input_scope(ui, |ui| {
-                                        egui::ComboBox::from_id_salt(("cue_fade_curve", cue_id))
-                                        .selected_text(match fade_curve {
-                                            FadeCurve::Linear => "Linear",
-                                            FadeCurve::SCurve => "S-Curve",
-                                            FadeCurve::Logarithmic => "Logarithmic",
-                                            FadeCurve::Exponential => "Exponential",
-                                            FadeCurve::Custom => "Custom",
-                                        })
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(fade_curve, FadeCurve::Linear, "Linear");
-                                            ui.selectable_value(fade_curve, FadeCurve::SCurve, "S-Curve");
-                                            ui.selectable_value(fade_curve, FadeCurve::Logarithmic, "Logarithmic");
-                                            ui.selectable_value(fade_curve, FadeCurve::Exponential, "Exponential");
-                                            ui.selectable_value(fade_curve, FadeCurve::Custom, "Custom");
-                                        });
-                                    });
-                                });
-                                if *fade_curve == FadeCurve::Custom {
-                                    if custom_fade_points.len() < 2 {
-                                        *custom_fade_points = vec![[0.0, 0.0], [1.0, 1.0]];
-                                    }
-                                    Self::custom_fade_editor(ui, custom_fade_points, *fade_in);
                                 } else {
-                                    Self::fade_curve_preview(ui, *fade_curve, *fade_in);
-                                }
-                                if !*fade_in {
-                                    ui.checkbox(stop_on_finish, "Stop target when fade finishes");
+                                    Self::show_fade_event_controls(
+                                        ui,
+                                        cue_id,
+                                        fade_in,
+                                        duration_secs,
+                                        stop_on_finish,
+                                        target_volume,
+                                        fade_curve,
+                                    );
+                                    Self::show_fade_curve_graph(
+                                        ui,
+                                        *fade_curve,
+                                        *fade_in,
+                                        custom_fade_points,
+                                    );
                                 }
                             }
 
@@ -508,7 +414,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
     ui.label(RichText::new(format!(
         "Children: {} (drag cues onto the group row in the table to add, or use context menu)",
         children.len()
-    )).color(Theme::accent()).size(Theme::scaled_font_size(11.0)));
+    )).color(Theme::accent_text()).size(Theme::scaled_font_size(11.0)));
 
     // Список детей только для справки (без чекбоксов)
     egui::ScrollArea::vertical()
@@ -528,7 +434,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                             CueType::Midi { .. } => {
                                 ui.label(
                                     RichText::new("Switch to the '🎹 MIDI' tab to configure MIDI parameters and raw hex code.")
-                                        .color(Theme::accent())
+                                        .color(Theme::accent_text())
                                         .size(Theme::scaled_font_size(11.5)),
                                 );
                             }
@@ -540,11 +446,11 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                                         .size(Theme::scaled_font_size(11.0)),
                                 );
                                 ui.add_space(6.0);
-                                ui.label(RichText::new("Comment text").color(Theme::accent()).strong());
+                                ui.label(RichText::new("Comment text").color(Theme::accent_text()).strong());
                                 let comment_width = ui.available_width();
                                 Theme::input_scope(ui, |ui| {
                                     ui.add(
-                                        TextEdit::multiline(text)
+                                        TextEdit::multiline(text).margin(Theme::text_edit_margin())
                                             .desired_width(comment_width)
                                             .desired_rows(6)
                                             .hint_text("Write a stage direction, reminder or show note…"),
@@ -555,13 +461,13 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                             CueType::Osc { address, args } => {
                                 Self::field(ui, "Address", |ui| {
                                     ui.add(
-                                        TextEdit::singleline(address)
+                                        TextEdit::singleline(address).margin(Theme::text_edit_margin())
                                             .hint_text("/show/cue/go")
                                             .desired_width(220.0),
                                     );
                                 });
                                 ui.add_space(6.0);
-                                ui.label(RichText::new("Arguments").color(Theme::accent()).strong());
+                                ui.label(RichText::new("Arguments").color(Theme::accent_text()).strong());
                                 let mut remove_index = None;
                                 for (index, arg) in args.iter_mut().enumerate() {
                                     ui.push_id(("osc_arg", cue_id, index), |ui| {
@@ -598,7 +504,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                                                 }
                                                 OscCueArg::String(value) => {
                                                     Theme::input_scope(ui, |ui| {
-                                                        ui.add(TextEdit::singleline(value).desired_width(110.0));
+                                                        ui.add(TextEdit::singleline(value).margin(Theme::text_edit_margin()).desired_width(110.0));
                                                     });
                                                 }
                                                 OscCueArg::Bool(value) => { ui.checkbox(value, "True"); }
@@ -625,60 +531,6 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                                 );
                             }
                         }
-
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.label(
-                            RichText::new("Time Triggers")
-                                .strong()
-                                .color(Theme::accent()),
-                        );
-                        let is_comment = matches!(&cue.cue_type, CueType::Comment { .. });
-                        ui.add_enabled_ui(!is_comment, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut cue.time_trigger_enabled, "Daily");
-                                ui.label("Local time:");
-                                Theme::input_scope(ui, |ui| {
-                                    ui.add(
-                                        TextEdit::singleline(&mut cue.time_trigger_time)
-                                            .desired_width(86.0)
-                                            .hint_text("HH:MM"),
-                                    );
-                                });
-                            });
-                        });
-                        if is_comment {
-                            ui.label(
-                                RichText::new("Comment cues cannot be started by a time trigger.")
-                                    .color(Theme::text_dim())
-                                    .size(Theme::scaled_font_size(10.5)),
-                            );
-                        } else if chrono::NaiveTime::parse_from_str(
-                            &cue.time_trigger_time,
-                            "%H:%M",
-                        )
-                        .is_err()
-                            && chrono::NaiveTime::parse_from_str(
-                                &cue.time_trigger_time,
-                                "%H:%M:%S",
-                            )
-                            .is_err()
-                        {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(235, 85, 85),
-                                "Use 24-hour HH:MM (or HH:MM:SS), e.g. 19:30.",
-                            );
-                        } else {
-                            ui.label(
-                                RichText::new(if cue.time_trigger_enabled {
-                                    "Runs once per day using the computer's local clock."
-                                } else {
-                                    "Trigger is disabled."
-                                })
-                                .color(Theme::text_dim())
-                                .size(Theme::scaled_font_size(10.5)),
-                            );
-                        }
                     });
                 });
 
@@ -688,13 +540,19 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
     fn target_selector(
         ui: &mut Ui,
         target_id: &mut Option<Uuid>,
+        all_active: &mut bool,
+        allow_all_active: bool,
         cue_file_path: &mut std::path::PathBuf,
         cue_targets: &[(Uuid, String, Option<std::path::PathBuf>)],
     ) {
         let selected_label = target_id
             .and_then(|id| cue_targets.iter().find(|(tid, _, _)| *tid == id))
             .map(|(_, label, _)| label.as_str())
-            .unwrap_or("None / All Active");
+            .unwrap_or(if allow_all_active && *all_active {
+                "All Active"
+            } else {
+                "None"
+            });
 
         ui.label(
             RichText::new("Target Cue / Group:")
@@ -707,10 +565,18 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                 .selected_text(selected_label)
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(target_id.is_none(), "None / All Active")
+                        .selectable_label(target_id.is_none() && !*all_active, "None")
                         .clicked()
                     {
                         *target_id = None;
+                        *all_active = false;
+                        cue_file_path.clear();
+                    }
+                    if allow_all_active && ui.selectable_label(*all_active, "All Active").clicked()
+                    {
+                        *target_id = None;
+                        *all_active = true;
+                        cue_file_path.clear();
                     }
                     for (tid, label, file_path) in cue_targets {
                         if ui
@@ -718,6 +584,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                             .clicked()
                         {
                             *target_id = Some(*tid);
+                            *all_active = false;
                             if let Some(path) = file_path {
                                 *cue_file_path = path.clone();
                             }
@@ -727,7 +594,125 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
         });
     }
 
-    /// Вкладка 2: Playback
+    /// Dedicated tab shared by all event types for timing, continuation and time-trigger
+    /// settings.
+    pub fn show_timing_triggers(
+        ui: &mut Ui,
+        cue: &mut Cue,
+        capturing_hotkey: bool,
+    ) -> Option<InspectorAction> {
+        let mut action = None;
+        ui.columns(2, |cols| {
+            Self::section(&mut cols[0], "Timing & Continue", |ui| {
+                Self::field(ui, "Pre-Wait", |ui| {
+                    ui.add(
+                        DragValue::new(&mut cue.pre_wait_secs)
+                            .range(0.0..=3600.0)
+                            .speed(0.1)
+                            .custom_formatter(|value, _| {
+                                crate::ui::cue_table::format_timecode(value)
+                            })
+                            .custom_parser(crate::ui::cue_table::parse_timecode),
+                    );
+                });
+                Self::field(ui, "Post-Wait", |ui| {
+                    ui.add(
+                        DragValue::new(&mut cue.post_wait_secs)
+                            .range(0.0..=3600.0)
+                            .speed(0.1)
+                            .custom_formatter(|value, _| {
+                                crate::ui::cue_table::format_timecode(value)
+                            })
+                            .custom_parser(crate::ui::cue_table::parse_timecode),
+                    );
+                });
+                Self::field(ui, "Continue", |ui| {
+                    egui::ComboBox::from_id_salt("inspector_continue")
+                        .selected_text(cue.continue_mode.label())
+                        .show_ui(ui, |ui| {
+                            for mode in ContinueMode::ALL {
+                                ui.selectable_value(
+                                    &mut cue.continue_mode,
+                                    mode.clone(),
+                                    mode.label(),
+                                );
+                            }
+                        });
+                });
+                Self::field(ui, "Hotkey", |ui| {
+                    ui.horizontal(|ui| {
+                        let button_label = if capturing_hotkey {
+                            "Press a key…"
+                        } else {
+                            cue.hotkey.as_deref().unwrap_or("Assign…")
+                        };
+                        if ui.button(button_label).clicked() {
+                            action = Some(InspectorAction::CaptureCueHotkey);
+                        }
+                        if cue.hotkey.is_some() && ui.small_button("Clear").clicked() {
+                            action = Some(InspectorAction::ClearCueHotkey);
+                        }
+                    });
+                    if capturing_hotkey {
+                        ui.label(
+                            RichText::new(
+                                "Press a key combination · Esc to cancel · Backspace to clear",
+                            )
+                            .color(Theme::text_dim())
+                            .size(Theme::scaled_font_size(10.5)),
+                        );
+                    }
+                });
+            });
+
+            Self::section(&mut cols[1], "Time Triggers", |ui| {
+                let is_comment = matches!(&cue.cue_type, CueType::Comment { .. });
+                ui.add_enabled_ui(!is_comment, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut cue.time_trigger_enabled, "Daily");
+                        ui.label("Local time:");
+                        Theme::input_scope(ui, |ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut cue.time_trigger_time)
+                                    .margin(Theme::text_edit_margin_with_padding(2_i8))
+                                    .desired_width(86.0)
+                                    .hint_text("HH:MM"),
+                            );
+                        });
+                    });
+                });
+                if is_comment {
+                    ui.label(
+                        RichText::new("Comment cues cannot be started by a time trigger.")
+                            .color(Theme::text_dim())
+                            .size(Theme::scaled_font_size(10.5)),
+                    );
+                } else if chrono::NaiveTime::parse_from_str(&cue.time_trigger_time, "%H:%M")
+                    .is_err()
+                    && chrono::NaiveTime::parse_from_str(&cue.time_trigger_time, "%H:%M:%S")
+                        .is_err()
+                {
+                    ui.colored_label(
+                        Theme::error_text(),
+                        "Use 24-hour HH:MM (or HH:MM:SS), e.g. 19:30.",
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(if cue.time_trigger_enabled {
+                            "Runs once per day using the computer's local clock."
+                        } else {
+                            "Trigger is disabled."
+                        })
+                        .color(Theme::text_dim())
+                        .size(Theme::scaled_font_size(10.5)),
+                    );
+                }
+            });
+        });
+        action
+    }
+
+    /// Playback controls for audio cues.
     pub fn show_playback(ui: &mut Ui, cue: &mut Cue) -> (bool, bool, bool) {
         let mut volume_changed = false;
         let mut time_pitch_changed = false;
@@ -752,79 +737,38 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
         // multi-column layout used by the main Inspector.
         ui.columns(2, |cols| {
             Self::section(&mut cols[0], "Levels & Envelope", |ui| {
-                Self::field(ui, "Volume", |ui| {
-                    let mut db_val = vol_to_db(cue.volume);
-                    if ui
-                        .add(
-                            DragValue::new(&mut db_val)
-                                .range(-60.0..=6.0)
-                                .speed(0.1)
-                                .suffix(" dB"),
-                        )
-                        .changed()
-                    {
-                        cue.volume = db_to_vol(db_val);
-                        volume_changed = true;
-                    }
-                });
-
-                Self::field(ui, "Fade In", |ui| {
-                    if ui
-                        .add(
-                            DragValue::new(&mut cue.fade_in_secs)
-                                .range(0.0..=fade_duration_limit)
-                                .speed(0.05)
-                                .suffix(" s"),
-                        )
-                        .changed()
-                    {
-                        fade_settings_changed = true;
-                    }
-                });
-
-                Self::field(ui, "Fade Out", |ui| {
-                    if ui
-                        .add(
-                            DragValue::new(&mut cue.fade_out_secs)
-                                .range(0.0..=fade_duration_limit)
-                                .speed(0.05)
-                                .suffix(" s"),
-                        )
-                        .changed()
-                    {
-                        fade_settings_changed = true;
-                    }
-                });
-
-                Self::field(ui, "Fade Curve", |ui| {
-                    let previous_curve = cue.fade_curve;
-                    egui::ComboBox::from_id_salt("playback_fade_curve")
-                        .selected_text(format!("{:?}", cue.fade_curve))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut cue.fade_curve, FadeCurve::Linear, "Linear");
-                            ui.selectable_value(
-                                &mut cue.fade_curve,
-                                FadeCurve::Logarithmic,
-                                "Logarithmic",
-                            );
-                            ui.selectable_value(&mut cue.fade_curve, FadeCurve::SCurve, "S-Curve");
-                            ui.selectable_value(
-                                &mut cue.fade_curve,
-                                FadeCurve::Exponential,
-                                "Exponential",
-                            );
-                            ui.selectable_value(&mut cue.fade_curve, FadeCurve::Custom, "Custom");
-                        });
-                    fade_settings_changed |= cue.fade_curve != previous_curve;
-                });
-
-                if cue.fade_curve == FadeCurve::Custom {
-                    if cue.custom_fade_points.len() < 2 {
-                        cue.custom_fade_points = vec![[0.0, 0.0], [1.0, 1.0]];
-                        fade_settings_changed = true;
-                    }
-                    fade_settings_changed |=
-                        Self::custom_fade_editor(ui, &mut cue.custom_fade_points, true);
+                if ui.available_width() >= 540.0 {
+                    ui.columns(2, |fade_cols| {
+                        Self::show_playback_fade_controls(
+                            &mut fade_cols[0],
+                            cue,
+                            fade_duration_limit,
+                            &mut volume_changed,
+                            &mut fade_settings_changed,
+                        );
+                        let curve = cue.fade_curve;
+                        fade_settings_changed |= Self::show_fade_curve_graph(
+                            &mut fade_cols[1],
+                            curve,
+                            true,
+                            &mut cue.custom_fade_points,
+                        );
+                    });
+                } else {
+                    Self::show_playback_fade_controls(
+                        ui,
+                        cue,
+                        fade_duration_limit,
+                        &mut volume_changed,
+                        &mut fade_settings_changed,
+                    );
+                    let curve = cue.fade_curve;
+                    fade_settings_changed |= Self::show_fade_curve_graph(
+                        ui,
+                        curve,
+                        true,
+                        &mut cue.custom_fade_points,
+                    );
                 }
             });
 
@@ -846,15 +790,15 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                     }
                 });
                 Self::field(ui, "Speed mode", |ui| {
-                    if ui
-                        .checkbox(
-                            &mut cue.time_pitch.preserve_pitch_on_speed_change,
-                            "Preserve pitch (time-stretch)",
-                        )
-                        .on_hover_text(
-                            "On: speed changes duration but keeps pitch. Off: pitch follows speed (varispeed).",
-                        )
-                        .changed()
+                    if Theme::contrast_checkbox(
+                        ui,
+                        &mut cue.time_pitch.preserve_pitch_on_speed_change,
+                        "Preserve pitch (time-stretch)",
+                    )
+                    .on_hover_text(
+                        "On: speed changes duration but keeps pitch. Off: pitch follows speed (varispeed).",
+                    )
+                    .changed()
                     {
                         time_pitch_changed = true;
                     }
@@ -889,15 +833,15 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                     });
                 });
                 Self::field(ui, "Pitch mode", |ui| {
-                    if ui
-                        .checkbox(
-                            &mut cue.time_pitch.pitch_shift_changes_speed,
-                            "Varispeed: pitch shift also changes duration",
-                        )
-                        .on_hover_text(
-                            "On: pitch shift also changes playback speed and duration. Off: pitch changes without changing duration.",
-                        )
-                        .changed()
+                    if Theme::contrast_checkbox(
+                        ui,
+                        &mut cue.time_pitch.pitch_shift_changes_speed,
+                        "Varispeed: pitch shift also changes duration",
+                    )
+                    .on_hover_text(
+                        "On: pitch shift also changes playback speed and duration. Off: pitch changes without changing duration.",
+                    )
+                    .changed()
                     {
                         time_pitch_changed = true;
                     }
@@ -959,7 +903,12 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
 
         let mut changed = false;
         let cue_id = cue.id;
-        let global_device = format!("{} — {}", audio.backend.short_label(), audio.current_device);
+        let playback_engine = audio.playback_engine();
+        let global_device = if playback_engine.supports_backend(audio.backend) {
+            format!("{} — {}", audio.backend.short_label(), audio.current_device)
+        } else {
+            "ASIO required".to_string()
+        };
         let mut selected_device = cue.io.output_device.clone();
         let mut selected_backend = selected_device.as_ref().map(|_| {
             cue.io
@@ -984,22 +933,28 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
             }
         }
 
-        let selected_endpoint_label = selected_device.as_ref().map_or_else(
-            || format!("Global default ({})", global_device),
-            |device_name| {
-                selected_device_id
-                    .as_deref()
-                    .and_then(|id| audio.device_registry.find_by_id(id))
-                    .map(|endpoint| endpoint.label())
-                    .unwrap_or_else(|| {
-                        format!(
-                            "{} — {} (not in registry)",
-                            selected_backend.unwrap_or(audio.backend).short_label(),
-                            device_name
-                        )
-                    })
-            },
-        );
+        let selected_route_is_unsupported =
+            selected_backend.is_some_and(|backend| !playback_engine.supports_backend(backend));
+        let selected_endpoint_label = if selected_route_is_unsupported {
+            "Saved route unavailable — Sparse requires ASIO".to_string()
+        } else {
+            selected_device.as_ref().map_or_else(
+                || format!("Global default ({})", global_device),
+                |device_name| {
+                    selected_device_id
+                        .as_deref()
+                        .and_then(|id| audio.device_registry.find_by_id(id))
+                        .map(|endpoint| endpoint.label())
+                        .unwrap_or_else(|| {
+                            format!(
+                                "{} — {} (not in registry)",
+                                selected_backend.unwrap_or(audio.backend).short_label(),
+                                device_name
+                            )
+                        })
+                },
+            )
+        };
 
         ui.horizontal(|ui| {
             ui.label("Output device");
@@ -1008,19 +963,24 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                     .width(350.0)
                     .selected_text(&selected_endpoint_label)
                     .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(
-                                selected_device.is_none(),
-                                format!("Global default ({})", global_device),
-                            )
-                            .clicked()
-                        {
-                            selected_device = None;
-                            selected_backend = None;
-                            selected_device_id = None;
-                        }
+                        ui.add_enabled_ui(playback_engine.supports_backend(audio.backend), |ui| {
+                            if ui
+                                .selectable_label(
+                                    selected_device.is_none(),
+                                    format!("Global default ({})", global_device),
+                                )
+                                .clicked()
+                            {
+                                selected_device = None;
+                                selected_backend = None;
+                                selected_device_id = None;
+                            }
+                        });
 
                         for endpoint in audio.device_registry.endpoints().to_vec() {
+                            if !playback_engine.supports_backend(endpoint.backend) {
+                                continue;
+                            }
                             let selected = selected_device_id.as_deref()
                                 == Some(endpoint.id.as_str())
                                 || (selected_device_id.is_none()
@@ -1093,7 +1053,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                 device_name,
             ) {
                 ui.colored_label(
-                    egui::Color32::YELLOW,
+                    Theme::warning_text(),
                     format!(
                         "{} — {} is currently unavailable. The saved route is retained and will become available when the device reconnects.",
                         route_backend.short_label(),
@@ -1186,7 +1146,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                     format, input_channels, output_channels
                 ))
                 .strong()
-                .color(Theme::accent()),
+                .color(Theme::accent_text()),
             );
             ui.label(
                 RichText::new("Select one or more source channels for each output.")
@@ -1417,7 +1377,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                         .collect::<Vec<_>>()
                         .join(", ");
                     ui.colored_label(
-                        egui::Color32::YELLOW,
+                        Theme::warning_text(),
                         format!(
                             "Routing warning: Left and Right are both sent to {}. Their signals are summed on the shared output.",
                             labels
@@ -1543,7 +1503,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
             ui.label(
                 RichText::new(format!("{} · {} source channels", format, input_channels))
                     .strong()
-                    .color(Theme::accent()),
+                    .color(Theme::accent_text()),
             );
             ui.label(
                 RichText::new(
@@ -1871,6 +1831,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                 if Theme::input_scope(ui, |ui| {
                     ui.add(
                         TextEdit::multiline(raw_hex)
+                            .margin(Theme::text_edit_margin())
                             .font(TextStyle::Monospace)
                             .desired_width(260.0)
                             .desired_rows(2),
@@ -1897,7 +1858,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                         RichText::new(format!("Compiled bytes: {:02X?}", bytes_to_send))
                             .monospace()
                             .size(Theme::scaled_font_size(11.0))
-                            .color(Theme::accent()),
+                            .color(Theme::accent_text()),
                     );
                     if ui.button("🎹 Send MIDI Now").clicked() {
                         let _ = midi_out.send_bytes(&bytes_to_send);
@@ -1907,8 +1868,199 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
         });
     }
 
-    fn fade_curve_preview(ui: &mut Ui, curve: FadeCurve, fade_in: bool) {
-        let (rect, _) = ui.allocate_exact_size(vec2(300.0, 72.0), Sense::hover());
+    fn show_playback_fade_controls(
+        ui: &mut Ui,
+        cue: &mut Cue,
+        fade_duration_limit: f64,
+        volume_changed: &mut bool,
+        fade_settings_changed: &mut bool,
+    ) {
+        Self::field(ui, "Volume", |ui| {
+            let mut db_val = vol_to_db(cue.volume);
+            if ui
+                .add(
+                    DragValue::new(&mut db_val)
+                        .range(-60.0..=6.0)
+                        .speed(0.1)
+                        .suffix(" dB"),
+                )
+                .changed()
+            {
+                cue.volume = db_to_vol(db_val);
+                *volume_changed = true;
+            }
+        });
+
+        Self::field(ui, "Fade In", |ui| {
+            if ui
+                .add(
+                    DragValue::new(&mut cue.fade_in_secs)
+                        .range(0.0..=fade_duration_limit)
+                        .speed(0.05)
+                        .suffix(" s"),
+                )
+                .changed()
+            {
+                *fade_settings_changed = true;
+            }
+        });
+
+        Self::field(ui, "Fade Out", |ui| {
+            if ui
+                .add(
+                    DragValue::new(&mut cue.fade_out_secs)
+                        .range(0.0..=fade_duration_limit)
+                        .speed(0.05)
+                        .suffix(" s"),
+                )
+                .changed()
+            {
+                *fade_settings_changed = true;
+            }
+        });
+
+        Self::field(ui, "Fade Curve", |ui| {
+            let previous_curve = cue.fade_curve;
+            egui::ComboBox::from_id_salt("playback_fade_curve")
+                .selected_text(match cue.fade_curve {
+                    FadeCurve::Linear => "Linear",
+                    FadeCurve::Logarithmic => "Logarithmic",
+                    FadeCurve::SCurve => "S-Curve",
+                    FadeCurve::Exponential => "Exponential",
+                    FadeCurve::Custom => "Custom",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut cue.fade_curve, FadeCurve::Linear, "Linear");
+                    ui.selectable_value(&mut cue.fade_curve, FadeCurve::Logarithmic, "Logarithmic");
+                    ui.selectable_value(&mut cue.fade_curve, FadeCurve::SCurve, "S-Curve");
+                    ui.selectable_value(&mut cue.fade_curve, FadeCurve::Exponential, "Exponential");
+                    ui.selectable_value(&mut cue.fade_curve, FadeCurve::Custom, "Custom");
+                });
+            *fade_settings_changed |= cue.fade_curve != previous_curve;
+        });
+    }
+
+    fn show_fade_event_controls(
+        ui: &mut Ui,
+        cue_id: Uuid,
+        fade_in: &mut bool,
+        duration_secs: &mut f64,
+        stop_on_finish: &mut bool,
+        target_volume: &mut Option<f32>,
+        fade_curve: &mut FadeCurve,
+    ) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(fade_in, true, "↗ Fade In");
+            ui.selectable_value(fade_in, false, "↘ Fade Out");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Duration:");
+            Theme::input_scope(ui, |ui| {
+                ui.add(
+                    DragValue::new(duration_secs)
+                        .range(0.05..=600.0)
+                        .speed(0.1)
+                        .fixed_decimals(1)
+                        .suffix(" s"),
+                );
+            });
+        });
+
+        let mut clear_target_level = false;
+        let mut set_target_level = false;
+        ui.horizontal(|ui| {
+            ui.label("Target level:");
+            if let Some(level) = target_volume.as_mut() {
+                let mut db = vol_to_db(*level);
+                if Theme::input_scope(ui, |ui| {
+                    ui.add(
+                        DragValue::new(&mut db)
+                            .range(-60.0..=6.0)
+                            .speed(0.1)
+                            .suffix(" dB"),
+                    )
+                })
+                .inner
+                .changed()
+                {
+                    *level = db_to_vol(db);
+                }
+                clear_target_level = ui.small_button("Target default").clicked();
+            } else {
+                let default_label = if *fade_in {
+                    "Follow target volume (0 dB if muted)"
+                } else {
+                    "Silence (0.0 linear)"
+                };
+                ui.label(
+                    RichText::new(default_label)
+                        .color(Theme::text_dim())
+                        .size(Theme::scaled_font_size(10.5)),
+                );
+                set_target_level = ui.small_button("Set level").clicked();
+            }
+        });
+        if clear_target_level {
+            *target_volume = None;
+        } else if set_target_level {
+            *target_volume = Some(if *fade_in { 1.0 } else { 0.0 });
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("Fade curve:");
+            Theme::input_scope(ui, |ui| {
+                egui::ComboBox::from_id_salt(("cue_fade_curve", cue_id))
+                    .selected_text(match fade_curve {
+                        FadeCurve::Linear => "Linear",
+                        FadeCurve::SCurve => "S-Curve",
+                        FadeCurve::Logarithmic => "Logarithmic",
+                        FadeCurve::Exponential => "Exponential",
+                        FadeCurve::Custom => "Custom",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(fade_curve, FadeCurve::Linear, "Linear");
+                        ui.selectable_value(fade_curve, FadeCurve::SCurve, "S-Curve");
+                        ui.selectable_value(fade_curve, FadeCurve::Logarithmic, "Logarithmic");
+                        ui.selectable_value(fade_curve, FadeCurve::Exponential, "Exponential");
+                        ui.selectable_value(fade_curve, FadeCurve::Custom, "Custom");
+                    });
+            });
+        });
+        if !*fade_in {
+            ui.checkbox(stop_on_finish, "Stop target when fade finishes");
+        }
+    }
+
+    fn show_fade_curve_graph(
+        ui: &mut Ui,
+        curve: FadeCurve,
+        fade_in: bool,
+        custom_points: &mut Vec<[f32; 2]>,
+    ) -> bool {
+        ui.label(
+            RichText::new("PREVIEW")
+                .color(Theme::text_dim())
+                .size(Theme::scaled_font_size(10.5))
+                .strong(),
+        );
+        if curve == FadeCurve::Custom {
+            let mut initialized = false;
+            if custom_points.len() < 2 {
+                *custom_points = vec![[0.0, 0.0], [1.0, 1.0]];
+                initialized = true;
+            }
+            let width = ui.available_width().clamp(120.0, 320.0);
+            let edited = Self::custom_fade_editor(ui, custom_points, fade_in, width);
+            initialized || edited
+        } else {
+            let width = ui.available_width().clamp(120.0, 320.0);
+            Self::fade_curve_preview(ui, curve, fade_in, width);
+            false
+        }
+    }
+
+    fn fade_curve_preview(ui: &mut Ui, curve: FadeCurve, fade_in: bool, width: f32) {
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 118.0), Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 3.0, Theme::bg_dark());
         painter.rect_stroke(
@@ -1917,6 +2069,19 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
             Stroke::new(1.0_f32, Theme::border()),
             StrokeKind::Inside,
         );
+        for step in 1..4 {
+            let t = step as f32 / 4.0;
+            let x = rect.left() + rect.width() * t;
+            let y = rect.bottom() - rect.height() * t;
+            painter.line_segment(
+                [pos2(x, rect.top()), pos2(x, rect.bottom())],
+                Stroke::new(1.0_f32, Theme::border()),
+            );
+            painter.line_segment(
+                [pos2(rect.left(), y), pos2(rect.right(), y)],
+                Stroke::new(1.0_f32, Theme::border()),
+            );
+        }
         let points: Vec<Pos2> = (0..=48)
             .map(|index| {
                 let t = index as f32 / 48.0;
@@ -1931,7 +2096,12 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
         painter.add(Shape::line(points, Stroke::new(2.0_f32, Theme::accent())));
     }
 
-    fn custom_fade_editor(ui: &mut Ui, points: &mut Vec<[f32; 2]>, fade_in: bool) -> bool {
+    fn custom_fade_editor(
+        ui: &mut Ui,
+        points: &mut Vec<[f32; 2]>,
+        fade_in: bool,
+        width: f32,
+    ) -> bool {
         let mut changed = false;
         ui.add_space(4.0);
         ui.label(
@@ -1940,7 +2110,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                 .size(Theme::scaled_font_size(11.0)),
         );
 
-        let (rect, response) = ui.allocate_exact_size(vec2(300.0, 118.0), Sense::drag());
+        let (rect, response) = ui.allocate_exact_size(vec2(width, 118.0), Sense::drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 3.0, Theme::bg_dark());
         painter.rect_stroke(
@@ -2035,10 +2205,11 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
         });
         changed
     }
+
     fn section(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
         ui.label(
             RichText::new(title)
-                .color(Theme::accent())
+                .color(Theme::accent_text())
                 .size(Theme::scaled_font_size(11.5))
                 .strong(),
         );
@@ -2106,15 +2277,29 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
             .ctx()
             .data(|data| data.get_temp::<String>(text_id))
             .unwrap_or_else(|| format!("{:+.1}", *value));
-        let response = Theme::input_scope(ui, |ui| {
-            ui.add_sized(
-                [62.0, 22.0],
-                TextEdit::singleline(&mut text)
-                    .desired_width(62.0)
-                    .font(FontId::monospace(Theme::scaled_font_size(10.0))),
-            )
-        })
-        .inner;
+        // Centre the editable dB value itself directly beneath the fader;
+        // the unit label follows to its right.
+        let field_width = 62.0;
+        let field_outer_margin = 2.0;
+        let centered_outer_width = field_width + field_outer_margin * 2.0;
+        let left_padding = ((ui.available_width() - centered_outer_width) * 0.5).max(0.0);
+        ui.add_space(left_padding);
+        let response = Frame::NONE
+            .outer_margin(egui::Margin::same(2_i8))
+            .show(ui, |ui| {
+                Theme::input_scope(ui, |ui| {
+                    ui.add_sized(
+                        [62.0, 28.0],
+                        TextEdit::singleline(&mut text)
+                            .margin(Theme::text_edit_margin_with_padding(2_i8))
+                            .desired_width(62.0)
+                            .horizontal_align(Align::Center)
+                            .font(FontId::monospace(Theme::scaled_font_size(10.0))),
+                    )
+                })
+            })
+            .inner
+            .inner;
         ui.label(
             RichText::new("dB")
                 .size(Theme::scaled_font_size(10.0))

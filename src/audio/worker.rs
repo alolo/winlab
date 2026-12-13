@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-pub(crate) const WORKER_PROTOCOL_VERSION: u32 = 7;
+pub(crate) const WORKER_PROTOCOL_VERSION: u32 = 10;
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const WORKER_FORCE_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -341,6 +341,12 @@ enum WorkerCommand {
         id: Uuid,
         position_secs: f64,
     },
+    SetCueRegion {
+        id: Uuid,
+        start_secs: f64,
+        end_secs: f64,
+        seek_to_start: bool,
+    },
     PauseAll,
     Resume(Uuid),
     ResumeAll,
@@ -360,6 +366,13 @@ enum WorkerCommand {
         fade_out_secs: f64,
         fade_curve: FadeCurve,
         custom_fade_points: Vec<[f32; 2]>,
+    },
+    SetLoop {
+        id: Uuid,
+        enabled: bool,
+        start_secs: f64,
+        end_secs: f64,
+        count: i32,
     },
     Fade {
         id: Uuid,
@@ -1412,6 +1425,17 @@ pub(crate) fn spawn_audio_worker(
                     AudioCommand::Seek { id, position_secs } => {
                         WorkerCommand::Seek { id, position_secs }
                     }
+                    AudioCommand::SetCueRegion {
+                        id,
+                        start_secs,
+                        end_secs,
+                        seek_to_start,
+                    } => WorkerCommand::SetCueRegion {
+                        id,
+                        start_secs,
+                        end_secs,
+                        seek_to_start,
+                    },
                     AudioCommand::PauseAll => WorkerCommand::PauseAll,
                     AudioCommand::Resume(id) => WorkerCommand::Resume(id),
                     AudioCommand::ResumeAll => WorkerCommand::ResumeAll,
@@ -1440,6 +1464,19 @@ pub(crate) fn spawn_audio_worker(
                         fade_out_secs,
                         fade_curve,
                         custom_fade_points,
+                    },
+                    AudioCommand::SetLoop {
+                        id,
+                        enabled,
+                        start_secs,
+                        end_secs,
+                        count,
+                    } => WorkerCommand::SetLoop {
+                        id,
+                        enabled,
+                        start_secs,
+                        end_secs,
+                        count,
                     },
                     AudioCommand::Fade {
                         id,
@@ -1916,6 +1953,7 @@ fn send_recovered_cue_states(
                     generation,
                     position_secs: 0.0,
                     state: CueState::Stopped,
+                    loop_repeats_remaining: None,
                 })
                 .is_ok()
             {
@@ -2106,6 +2144,7 @@ fn stop_worker_cues_for_restart(
                 generation,
                 position_secs: 0.0,
                 state: CueState::Stopped,
+                loop_repeats_remaining: None,
             });
         }
     }
@@ -2371,6 +2410,7 @@ pub(crate) fn run_audio_worker_manager(
                             profile.device_name,
                             issue.description()
                         )),
+                        loop_repeats_remaining: None,
                     }) {
                         warn!(
                             "Could not publish the failed Worker state for Cue {} (endpoint={}): {}",
@@ -2878,6 +2918,7 @@ pub(crate) fn run_audio_worker_manager(
                         generation,
                         position_secs: 0.0,
                         state: CueState::Error("Global audio worker is unavailable.".to_string()),
+                        loop_repeats_remaining: None,
                     });
                     continue;
                 };
@@ -2898,6 +2939,7 @@ pub(crate) fn run_audio_worker_manager(
                             target_backend.short_label(),
                             target_name
                         )),
+                        loop_repeats_remaining: None,
                     });
                     continue;
                 }
@@ -3006,6 +3048,7 @@ pub(crate) fn run_audio_worker_manager(
                                         target_backend.short_label(),
                                         target_name
                                     )),
+                                    loop_repeats_remaining: None,
                                 });
                                 continue;
                             }
@@ -3058,6 +3101,7 @@ pub(crate) fn run_audio_worker_manager(
                                     generation,
                                     position_secs: 0.0,
                                     state: CueState::Error(message),
+                                    loop_repeats_remaining: None,
                                 });
                                 continue;
                             }
@@ -3146,6 +3190,7 @@ pub(crate) fn run_audio_worker_manager(
                                         )
                                     },
                                 ),
+                                loop_repeats_remaining: None,
                             });
                             continue;
                         }
@@ -3229,6 +3274,7 @@ pub(crate) fn run_audio_worker_manager(
                             state: CueState::Error(
                                 "Could not prepare the audio launch transaction on the selected Worker.".to_string(),
                             ),
+                            loop_repeats_remaining: None,
                         });
                         continue;
                     }
@@ -3256,6 +3302,7 @@ pub(crate) fn run_audio_worker_manager(
                                 state: CueState::Error(format!(
                                     "Could not send playback command to audio worker: {error}"
                                 )),
+                                loop_repeats_remaining: None,
                             });
                             error!(
                                 "Could not send Cue {} to endpoint worker {}: {}",
@@ -3271,6 +3318,7 @@ pub(crate) fn run_audio_worker_manager(
                         generation,
                         position_secs: 0.0,
                         state: CueState::Error("Selected audio worker is unavailable.".to_string()),
+                        loop_repeats_remaining: None,
                     });
                 }
             }
@@ -3343,6 +3391,27 @@ pub(crate) fn run_audio_worker_manager(
                     .unwrap_or_else(|| global_key.clone());
                 send_to_worker(&workers, &key, AudioCommand::Seek { id, position_secs });
             }
+            Ok(AudioCommand::SetCueRegion {
+                id,
+                start_secs,
+                end_secs,
+                seek_to_start,
+            }) => {
+                let key = cue_owners
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| global_key.clone());
+                send_to_worker(
+                    &workers,
+                    &key,
+                    AudioCommand::SetCueRegion {
+                        id,
+                        start_secs,
+                        end_secs,
+                        seek_to_start,
+                    },
+                );
+            }
             Ok(AudioCommand::PauseAll) => {
                 for worker in workers.values() {
                     let _ = worker.command_tx.send(AudioCommand::PauseAll);
@@ -3413,6 +3482,29 @@ pub(crate) fn run_audio_worker_manager(
                         fade_out_secs,
                         fade_curve,
                         custom_fade_points,
+                    },
+                );
+            }
+            Ok(AudioCommand::SetLoop {
+                id,
+                enabled,
+                start_secs,
+                end_secs,
+                count,
+            }) => {
+                let key = cue_owners
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| global_key.clone());
+                send_to_worker(
+                    &workers,
+                    &key,
+                    AudioCommand::SetLoop {
+                        id,
+                        enabled,
+                        start_secs,
+                        end_secs,
+                        count,
                     },
                 );
             }
@@ -4027,6 +4119,7 @@ pub(crate) fn run_audio_worker_manager(
                                 endpoint.backend.short_label(),
                                 endpoint.device_name
                             )),
+                            loop_repeats_remaining: None,
                         });
                     }
                     if !affected.is_empty() {
@@ -4668,6 +4761,20 @@ fn handle_worker_command(
             engine.send(AudioCommand::Seek { id, position_secs });
             None
         }
+        WorkerCommand::SetCueRegion {
+            id,
+            start_secs,
+            end_secs,
+            seek_to_start,
+        } => {
+            engine.send(AudioCommand::SetCueRegion {
+                id,
+                start_secs,
+                end_secs,
+                seek_to_start,
+            });
+            None
+        }
         WorkerCommand::PauseAll => {
             engine.send(AudioCommand::PauseAll);
             None
@@ -4713,6 +4820,22 @@ fn handle_worker_command(
                 fade_out_secs,
                 fade_curve,
                 custom_fade_points,
+            });
+            None
+        }
+        WorkerCommand::SetLoop {
+            id,
+            enabled,
+            start_secs,
+            end_secs,
+            count,
+        } => {
+            engine.send(AudioCommand::SetLoop {
+                id,
+                enabled,
+                start_secs,
+                end_secs,
+                count,
             });
             None
         }
@@ -4847,12 +4970,74 @@ mod protocol_tests {
     }
 
     #[test]
+    fn worker_live_loop_command_round_trips() {
+        let id = Uuid::new_v4();
+        let command = WorkerCommand::SetLoop {
+            id,
+            enabled: true,
+            start_secs: 5.0,
+            end_secs: 20.0,
+            count: 5,
+        };
+
+        let encoded = serde_json::to_string(&command).expect("command serializes");
+        let decoded: WorkerCommand = serde_json::from_str(&encoded).expect("command deserializes");
+
+        match decoded {
+            WorkerCommand::SetLoop {
+                id: decoded_id,
+                enabled,
+                start_secs,
+                end_secs,
+                count,
+            } => {
+                assert_eq!(decoded_id, id);
+                assert!(enabled);
+                assert_eq!(start_secs, 5.0);
+                assert_eq!(end_secs, 20.0);
+                assert_eq!(count, 5);
+            }
+            _ => panic!("expected SetLoop command"),
+        }
+    }
+
+    #[test]
+    fn worker_live_cue_region_command_round_trips() {
+        let id = Uuid::new_v4();
+        let command = WorkerCommand::SetCueRegion {
+            id,
+            start_secs: 7.5,
+            end_secs: 18.25,
+            seek_to_start: true,
+        };
+
+        let encoded = serde_json::to_string(&command).expect("command serializes");
+        let decoded: WorkerCommand = serde_json::from_str(&encoded).expect("command deserializes");
+
+        match decoded {
+            WorkerCommand::SetCueRegion {
+                id: decoded_id,
+                start_secs,
+                end_secs,
+                seek_to_start,
+            } => {
+                assert_eq!(decoded_id, id);
+                assert_eq!(start_secs, 7.5);
+                assert_eq!(end_secs, 18.25);
+                assert!(seek_to_start);
+            }
+            _ => panic!("expected SetCueRegion command"),
+        }
+    }
+
+    #[test]
     fn worker_position_event_round_trips() {
         let event = WorkerEvent::Position(PositionUpdate {
             id: Uuid::new_v4(),
             generation: 11,
             position_secs: 3.25,
             state: CueState::Playing,
+            loop_repeats_remaining: Some(4),
         });
         let encoded = serde_json::to_string(&event).expect("position event serializes");
         let decoded: WorkerEvent =
@@ -4863,6 +5048,7 @@ mod protocol_tests {
                 generation: 11,
                 position_secs: 3.25,
                 state: CueState::Playing,
+                loop_repeats_remaining: Some(4),
                 ..
             })
         ));
@@ -5080,12 +5266,14 @@ mod worker_manager_identity_tests {
             generation: 11,
             position_secs: 0.0,
             state: CueState::Stopped,
+            loop_repeats_remaining: None,
         };
         let current_update = PositionUpdate {
             id: cue_id,
             generation: current_generation,
             position_secs: 0.0,
             state: CueState::Playing,
+            loop_repeats_remaining: None,
         };
 
         assert!(!position_update_matches_owner(

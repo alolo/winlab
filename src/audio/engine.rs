@@ -156,6 +156,15 @@ pub enum AudioCommand {
         id: Uuid,
         position_secs: f64,
     },
+    /// Update the live Cue playback region without changing its Loop region.
+    SetCueRegion {
+        id: Uuid,
+        start_secs: f64,
+        end_secs: f64,
+        /// True only when a Start edit is committed; prevents repeated seeks
+        /// while the operator is still dragging the marker.
+        seek_to_start: bool,
+    },
     PauseAll,
     Resume(Uuid),
     ResumeAll,
@@ -176,6 +185,13 @@ pub enum AudioCommand {
         fade_out_secs: f64,
         fade_curve: FadeCurve,
         custom_fade_points: Vec<[f32; 2]>,
+    },
+    SetLoop {
+        id: Uuid,
+        enabled: bool,
+        start_secs: f64,
+        end_secs: f64,
+        count: i32,
     },
     Fade {
         id: Uuid,
@@ -239,6 +255,8 @@ pub struct PositionUpdate {
     pub generation: u64,
     pub position_secs: f64,
     pub state: CueState,
+    #[serde(default)]
+    pub loop_repeats_remaining: Option<i32>,
 }
 
 fn host_for_backend(backend: AudioBackend) -> Result<Host> {
@@ -2406,6 +2424,7 @@ impl AudioEngine {
                     | AudioCommand::Resume(_)
                     | AudioCommand::ResumeAll
                     | AudioCommand::Seek { .. }
+                    | AudioCommand::SetCueRegion { .. }
                     | AudioCommand::TestOutput { .. }
             )
         {
@@ -2554,12 +2573,11 @@ struct DynamicFade {
 const PLAYBACK_FADE_GAIN_EPSILON: f32 = 1.0e-6;
 const STOP_DECLICK_FADE_MS: f64 = 5.0;
 
-/// Evaluate both Playback Fade envelopes directly from the current playhead.
+/// Evaluate both Playback Fade envelopes from the Cue's playback timeline.
 ///
-/// Fade In uses elapsed time within the current playback pass. Fade Out uses
-/// remaining time to that pass's effective end boundary. Because the gains are
-/// derived from the current position on every worker tick, live duration and
-/// curve edits take effect without preserving or rebasing a previous gain.
+/// Fade In uses monotonically elapsed rendered frames from Cue Start. Fade Out
+/// uses the remaining playback time until the Cue's final end, including any
+/// finite Loop passes still ahead. Loop boundaries never restart either fade.
 fn playback_fade_gains(
     fade_in_elapsed_secs: f64,
     fade_in_secs: f64,
@@ -2596,89 +2614,132 @@ fn sanitize_playback_fade_duration(duration_secs: f64) -> f64 {
     }
 }
 
-/// Returns the maximum Fade duration that can complete on every playback pass.
-/// A repeating Cue is limited by the shorter of its initial and repeated passes.
-fn playback_fade_duration_limit_secs(
-    start_secs: f64,
-    end_secs: f64,
-    loop_runtime_active: bool,
-    loop_start_secs: f64,
-    loop_end_secs: f64,
-) -> f64 {
+/// Returns the maximum Playback Fade duration based only on the Cue's own
+/// Start/End span. Loop regions do not shorten the Cue-level envelopes.
+fn playback_fade_duration_limit_secs(start_secs: f64, end_secs: f64) -> f64 {
     let start = if start_secs.is_finite() {
         start_secs.max(0.0)
     } else {
         0.0
     };
-    let known_end = end_secs.is_finite() && end_secs > 0.0 && end_secs < f64::MAX;
-    let cue_span = if known_end {
+    if end_secs.is_finite() && end_secs > 0.0 && end_secs < f64::MAX {
         (end_secs - start).max(0.0)
     } else {
+        // Retain the existing fallback while the media duration is unknown.
         60.0
-    };
-
-    if !loop_runtime_active {
-        return cue_span;
-    }
-
-    let loop_start = if loop_start_secs.is_finite() {
-        loop_start_secs.max(0.0)
-    } else {
-        0.0
-    };
-    let loop_end = if loop_end_secs.is_finite() && loop_end_secs > loop_start {
-        loop_end_secs
-    } else if known_end {
-        end_secs
-    } else {
-        return cue_span;
-    };
-    let repeat_pass = (loop_end - loop_start).max(0.0);
-    let first_pass = (loop_end - start).max(0.0);
-    if repeat_pass > 0.0 && first_pass > 0.0 {
-        cue_span.min(repeat_pass).min(first_pass)
-    } else {
-        cue_span
     }
 }
 
-fn playback_fade_elapsed_secs(
-    loop_runtime_active: bool,
-    playback_elapsed_frames: u64,
-    rendered_loop_iterations: u64,
-    loop_boundary_frame: u64,
-    source_sample_rate: u32,
-) -> f64 {
-    let elapsed_frames = if loop_runtime_active && rendered_loop_iterations > 0 {
-        playback_elapsed_frames.saturating_sub(loop_boundary_frame)
-    } else {
-        playback_elapsed_frames
-    };
-    elapsed_frames as f64 / f64::from(source_sample_rate.max(1))
+/// Elapsed playback time from the Cue's original start. This clock advances
+/// only when rendered audio frames are consumed, so Loop wraps and pauses do
+/// not restart or advance the Fade In envelope.
+fn playback_fade_elapsed_secs(playback_elapsed_frames: u64, source_sample_rate: u32) -> f64 {
+    playback_elapsed_frames as f64 / f64::from(source_sample_rate.max(1))
 }
 
-/// Selects the end boundary for the current Fade Out. Every repeated pass fades
-/// toward its loop boundary. If the final finite pass has a tail after the loop,
-/// that tail remains part of the final pass and fades at the Cue end instead.
-fn playback_fade_out_boundary_secs(
+/// Remaining playback time until the Cue's final end. A finite Loop contributes
+/// the remainder of the current pass, every still-pending repeat, and the tail
+/// from Loop End to Cue End. Infinite Loop has no automatic final end.
+fn playback_fade_out_remaining_secs(
     loop_runtime_active: bool,
-    rendered_loops_remaining: i32,
+    loops_remaining: i32,
+    position_secs: f64,
     end_secs: f64,
+    loop_start_secs: f64,
     loop_end_secs: f64,
 ) -> Option<f64> {
-    if !loop_runtime_active {
-        return (end_secs.is_finite() && end_secs > 0.0).then_some(end_secs);
+    if !end_secs.is_finite() || end_secs <= 0.0 {
+        return None;
     }
 
-    if end_secs.is_finite() && end_secs > 0.0 && end_secs < loop_end_secs {
-        return Some(end_secs);
+    let cue_end_inside_loop = loop_runtime_active
+        && loop_end_secs > loop_start_secs
+        && end_secs > loop_start_secs
+        && end_secs <= loop_end_secs;
+
+    if !loop_runtime_active || end_secs <= loop_start_secs {
+        return Some((end_secs - position_secs).max(0.0));
     }
 
-    if rendered_loops_remaining == 1 && end_secs.is_finite() && end_secs > loop_end_secs {
-        return Some(end_secs);
+    if loops_remaining == -1 {
+        // An Infinite Loop has no final pass. If Cue End is before Loop Start,
+        // the earlier branch above still allows the Cue-level Fade Out.
+        return None;
     }
 
-    (loop_end_secs.is_finite() && loop_end_secs > 0.0).then_some(loop_end_secs)
+    if loops_remaining <= 1 {
+        return Some((end_secs - position_secs).max(0.0));
+    }
+
+    let loop_len = (loop_end_secs - loop_start_secs).max(0.0);
+    if loop_len <= 0.0 || !loop_len.is_finite() {
+        return Some((end_secs - position_secs).max(0.0));
+    }
+
+    let current_pass_remaining = (loop_end_secs - position_secs).max(0.0);
+    if cue_end_inside_loop {
+        // The current and any intermediate passes reach Loop End. Only the
+        // final pass is shortened to Cue End.
+        let intermediate_full_passes = loops_remaining.saturating_sub(2) as f64;
+        let final_pass_remaining = (end_secs - loop_start_secs).max(0.0);
+        Some(current_pass_remaining + intermediate_full_passes * loop_len + final_pass_remaining)
+    } else {
+        // Cue End is after Loop End: complete all remaining Loop passes, then
+        // play the linear tail from Loop End to Cue End.
+        let future_full_passes = loops_remaining.saturating_sub(1) as f64;
+        let final_tail = (end_secs - loop_end_secs).max(0.0);
+        Some(current_pass_remaining + future_full_passes * loop_len + final_tail)
+    }
+}
+
+/// The render-side remaining count is authoritative for Seek. Deriving
+/// completed passes from the last applied count avoids counting producer
+/// prefetch and correctly handles Infinite -> Finite transitions.
+fn completed_loop_passes_from_render_state(applied_count: i32, rendered_remaining: i32) -> u64 {
+    if applied_count <= 0 || applied_count == -1 {
+        0
+    } else {
+        (applied_count as u64).saturating_sub(rendered_remaining.max(0) as u64)
+    }
+}
+
+/// A forward Cue Start edit moves the live playhead only when the new marker
+/// is strictly ahead of the audible position. Backward edits never rewind it.
+fn cue_start_requires_seek(new_start_secs: f64, current_position_secs: f64) -> bool {
+    new_start_secs.is_finite()
+        && current_position_secs.is_finite()
+        && new_start_secs > current_position_secs + 1.0e-6
+}
+
+fn cue_region_update_requires_seek(
+    seek_to_start: bool,
+    new_start_secs: f64,
+    current_position_secs: f64,
+) -> bool {
+    seek_to_start && cue_start_requires_seek(new_start_secs, current_position_secs)
+}
+
+/// Determines whether the render-side playhead may stop at Cue End. When Cue
+/// End lies inside the independent Loop region, finite loops defer that stop
+/// until the final pass; Infinite Loop has no automatic Cue End.
+fn cue_end_should_stop(
+    position_secs: f64,
+    end_secs: f64,
+    loop_enabled: bool,
+    loops_remaining: i32,
+    loop_start_secs: f64,
+    loop_end_secs: f64,
+) -> bool {
+    if !end_secs.is_finite() || end_secs <= 0.0 || position_secs < end_secs {
+        return false;
+    }
+
+    let end_inside_loop = loop_enabled
+        && loop_end_secs > loop_start_secs
+        && end_secs > loop_start_secs
+        && end_secs <= loop_end_secs;
+
+    !(end_inside_loop && (loops_remaining == -1 || loops_remaining > 1))
 }
 
 /// Shared control between the audio worker and one Cue's render source.
@@ -2798,6 +2859,8 @@ struct ActivePlayer {
     automation_update_rx: Receiver<VolumeAutomationUpdate>,
     fade_in_secs: f64,
     fade_out_secs: f64,
+    requested_fade_in_secs: f64,
+    requested_fade_out_secs: f64,
     fade_duration_limit_secs: f64,
     fade_curve: FadeCurve,
     custom_fade_points: Vec<[f32; 2]>,
@@ -2813,12 +2876,17 @@ struct ActivePlayer {
     loop_runtime_active: bool,
     loop_start: f64,
     loop_end: f64,
+    requested_loop_config: LoopConfigSnapshot,
+    loop_update_control: LoopUpdateControl,
     loops_remaining: Arc<AtomicI32>, // -1 = infinite; finite count includes initial pass
     /// Producer-side count: decoder has prepared a loop repeat, not yet rendered it.
     loop_iterations: Arc<AtomicU64>,
     last_reported_loop_iterations: u64,
     /// Render-side count: the PCM consumer has crossed an audible loop boundary.
     render_loop_iterations: Arc<AtomicU64>,
+    /// Count of the Loop configuration currently visible to the render side.
+    /// -1 = infinite; 0 = disabled; finite values include the current pass.
+    applied_loop_count: i32,
     last_reported_render_loop_iterations: u64,
     render_loop_boundary_frame: Arc<AtomicU64>,
     render_loop_boundary_position_bits: Arc<AtomicU64>,
@@ -2829,6 +2897,9 @@ struct ActivePlayer {
     loop_pcm_capture: Arc<LoopPcmCapture>,
     last_reported_loop_pcm_capture_iteration: u64,
     playback_elapsed_frames: Arc<AtomicU64>,
+    /// Rendered-frame position at which the current Fade In envelope began.
+    /// This is separate from the monotonic playback clock used by diagnostics.
+    fade_in_start_elapsed_frame: u64,
     render_loop_remaining_state: Arc<AtomicI32>,
     source_sample_rate: u32,
     paused_at: Option<f64>,
@@ -2848,6 +2919,58 @@ impl ActivePlayer {
     fn current_pos(&self) -> f64 {
         self.paused_at
             .unwrap_or_else(|| atomic_load_f64(&self.position_state))
+    }
+
+    fn loop_repeats_remaining(&self) -> Option<i32> {
+        if !self.loop_enabled {
+            return None;
+        }
+        let remaining_passes = self.render_loop_remaining_state.load(Ordering::Acquire);
+        Some(if remaining_passes == -1 {
+            -1
+        } else {
+            remaining_passes.saturating_sub(1).max(0)
+        })
+    }
+
+    fn apply_rendered_loop_updates(&mut self) {
+        while let Ok(update) = self.loop_update_control.result_rx.try_recv() {
+            self.loop_update_control.pending_updates.push_back(update);
+        }
+
+        let rendered_revision = self
+            .loop_update_control
+            .render_revision_state
+            .load(Ordering::Acquire);
+        while self
+            .loop_update_control
+            .pending_updates
+            .front()
+            .is_some_and(|update| update.revision <= rendered_revision)
+        {
+            let update = self
+                .loop_update_control
+                .pending_updates
+                .pop_front()
+                .expect("front checked above");
+            self.loop_enabled = update.enabled && update.end_secs > update.start_secs;
+            self.loop_start = update.start_secs;
+            self.loop_end = update.end_secs;
+            self.applied_loop_count = if self.loop_enabled { update.count } else { 0 };
+        }
+
+        let remaining_passes = self.render_loop_remaining_state.load(Ordering::Acquire);
+        self.loop_runtime_active = self.loop_enabled
+            && self.loop_end > self.loop_start
+            && (remaining_passes == -1 || remaining_passes > 1);
+        self.fade_duration_limit_secs =
+            playback_fade_duration_limit_secs(self.start_secs, self.end_secs);
+        self.fade_in_secs = self
+            .requested_fade_in_secs
+            .min(self.fade_duration_limit_secs);
+        self.fade_out_secs = self
+            .requested_fade_out_secs
+            .min(self.fade_duration_limit_secs);
     }
 }
 
@@ -3341,50 +3464,194 @@ struct LoopSeekFailure {
     media_frame: AtomicU64,
 }
 
-/// Maps the monotonically increasing decoded-frame index to the file's media
-/// timeline. This lets automation and the UI playhead wrap with the audio while
-/// the PCM stream itself remains continuous.
+/// A piecewise mapping from monotonically increasing decoded-frame indices to
+/// the file's media timeline. Live Loop edits append a new segment at the end
+/// of the decoder's already-buffered input, so existing PCM keeps its original
+/// timeline and the new settings take effect without restarting the source.
 #[derive(Clone)]
-struct LoopTimeline {
-    initial_start_frame: u64,
+struct LoopTimelineSegment {
+    input_start_frame: u64,
+    media_start_frame: u64,
     loop_start_frame: u64,
     loop_end_frame: u64,
+    loop_enabled: bool,
+    loop_active: bool,
+    /// Total passes remaining at this segment's start, including the current pass.
     initial_loops_remaining: i32,
+    /// Total additional passes completed before this segment starts.
+    completed_loops_at_start: u64,
+    revision: u64,
     failure: Arc<LoopSeekFailure>,
 }
 
+#[derive(Clone)]
+struct LoopTimeline {
+    segments: VecDeque<LoopTimelineSegment>,
+}
+
 impl LoopTimeline {
+    #[cfg(test)]
+    fn new(
+        initial_start_frame: u64,
+        loop_start_frame: u64,
+        loop_end_frame: u64,
+        initial_loops_remaining: i32,
+        failure: Arc<LoopSeekFailure>,
+    ) -> Self {
+        Self::new_with_baseline(
+            initial_start_frame,
+            loop_start_frame,
+            loop_end_frame,
+            initial_loops_remaining,
+            0,
+            0,
+            failure,
+        )
+    }
+
+    fn new_with_baseline(
+        initial_start_frame: u64,
+        loop_start_frame: u64,
+        loop_end_frame: u64,
+        initial_loops_remaining: i32,
+        completed_loops_at_start: u64,
+        revision: u64,
+        failure: Arc<LoopSeekFailure>,
+    ) -> Self {
+        let loop_enabled = initial_loops_remaining != 0;
+        let loop_active = loop_enabled
+            && loop_end_frame > loop_start_frame
+            && (initial_loops_remaining == -1 || initial_loops_remaining > 1);
+        let segment = LoopTimelineSegment {
+            input_start_frame: 0,
+            media_start_frame: initial_start_frame,
+            loop_start_frame,
+            loop_end_frame,
+            loop_enabled,
+            loop_active,
+            initial_loops_remaining,
+            completed_loops_at_start,
+            revision,
+            failure,
+        };
+        let mut segments = VecDeque::new();
+        segments.push_back(segment);
+        Self { segments }
+    }
+
+    fn from_segment(segment: LoopTimelineSegment) -> Self {
+        let mut segments = VecDeque::new();
+        segments.push_back(segment);
+        Self { segments }
+    }
+
+    fn append_segment(&mut self, segment: LoopTimelineSegment) {
+        if self
+            .segments
+            .back()
+            .is_some_and(|current| current.input_start_frame == segment.input_start_frame)
+        {
+            let _ = self.segments.pop_back();
+        }
+        self.segments.push_back(segment);
+    }
+
+    fn prune_before(&mut self, input_start_frame: u64) {
+        while self.segments.len() > 1
+            && self
+                .segments
+                .get(1)
+                .is_some_and(|segment| segment.input_start_frame <= input_start_frame)
+        {
+            let _ = self.segments.pop_front();
+        }
+    }
+
+    fn segment_at_input_frame(&self, input_frame: f64) -> &LoopTimelineSegment {
+        self.segments
+            .iter()
+            .rev()
+            .find(|segment| input_frame >= segment.input_start_frame as f64)
+            .or_else(|| self.segments.front())
+            .expect("LoopTimeline always contains at least one segment")
+    }
+
+    fn is_initial_linear(&self) -> bool {
+        self.segments.len() == 1
+            && self.segments.front().is_some_and(|segment| {
+                segment.input_start_frame == 0
+                    && !segment.loop_enabled
+                    && segment.failure.input_frame.load(Ordering::Acquire) == u64::MAX
+            })
+    }
+
+    fn additional_passes_completed(segment: &LoopTimelineSegment, delta: f64) -> u64 {
+        if !segment.loop_active {
+            return 0;
+        }
+
+        let loop_len = segment
+            .loop_end_frame
+            .saturating_sub(segment.loop_start_frame) as f64;
+        if loop_len <= 0.0 {
+            return 0;
+        }
+
+        let first_pass_frames = segment
+            .loop_end_frame
+            .saturating_sub(segment.media_start_frame) as f64;
+        if delta < first_pass_frames {
+            return 0;
+        }
+
+        let after_first_pass = delta - first_pass_frames;
+        let completed = (after_first_pass / loop_len).floor() as u64 + 1;
+        if segment.initial_loops_remaining == -1 {
+            completed
+        } else {
+            completed.min(segment.initial_loops_remaining.saturating_sub(1).max(0) as u64)
+        }
+    }
+
     fn media_frame_at_input_frame(&self, input_frame: f64) -> f64 {
         let input_frame = input_frame.max(0.0);
-        let failure_at = self.failure.input_frame.load(Ordering::Acquire);
+        let segment = self.segment_at_input_frame(input_frame);
+        let delta = (input_frame - segment.input_start_frame as f64).max(0.0);
+        let failure_at = segment.failure.input_frame.load(Ordering::Acquire);
         if failure_at != u64::MAX && input_frame >= failure_at as f64 {
-            let failure_media = self.failure.media_frame.load(Ordering::Acquire) as f64;
+            let failure_media = segment.failure.media_frame.load(Ordering::Acquire) as f64;
             return failure_media + (input_frame - failure_at as f64);
         }
 
-        let loop_len = self.loop_end_frame.saturating_sub(self.loop_start_frame) as f64;
+        if !segment.loop_active {
+            return segment.media_start_frame as f64 + delta;
+        }
+
+        let loop_len = segment
+            .loop_end_frame
+            .saturating_sub(segment.loop_start_frame) as f64;
         if loop_len <= 0.0 {
-            return self.initial_start_frame as f64 + input_frame;
+            return segment.media_start_frame as f64 + delta;
         }
 
-        let first_pass_frames = self.loop_end_frame.saturating_sub(self.initial_start_frame) as f64;
-        if input_frame < first_pass_frames {
-            return self.initial_start_frame as f64 + input_frame;
+        let first_pass_frames = segment
+            .loop_end_frame
+            .saturating_sub(segment.media_start_frame) as f64;
+        if delta < first_pass_frames {
+            return segment.media_start_frame as f64 + delta;
         }
 
-        let after_first_pass = input_frame - first_pass_frames;
-        if self.initial_loops_remaining == -1 {
-            return self.loop_start_frame as f64 + after_first_pass.rem_euclid(loop_len);
+        let after_first_pass = delta - first_pass_frames;
+        if segment.initial_loops_remaining == -1 {
+            return segment.loop_start_frame as f64 + after_first_pass.rem_euclid(loop_len);
         }
 
-        // loop_count is the total number of passes, including the first pass.
-        // Therefore count=2 means one additional traversal of the loop region.
-        let additional_passes = self.initial_loops_remaining.saturating_sub(1).max(0) as f64;
+        let additional_passes = segment.initial_loops_remaining.saturating_sub(1).max(0) as f64;
         let repeated_frames = loop_len * additional_passes;
         if after_first_pass < repeated_frames {
-            self.loop_start_frame as f64 + after_first_pass.rem_euclid(loop_len)
+            segment.loop_start_frame as f64 + after_first_pass.rem_euclid(loop_len)
         } else {
-            self.loop_end_frame as f64 + (after_first_pass - repeated_frames)
+            segment.loop_end_frame as f64 + (after_first_pass - repeated_frames)
         }
     }
 
@@ -3394,28 +3661,116 @@ impl LoopTimeline {
 
     fn loops_remaining_at_input_frame(&self, input_frame: f64) -> i32 {
         let input_frame = input_frame.max(0.0);
-        let failure_at = self.failure.input_frame.load(Ordering::Acquire);
+        let segment = self.segment_at_input_frame(input_frame);
+        if !segment.loop_enabled {
+            return 0;
+        }
+
+        let failure_at = segment.failure.input_frame.load(Ordering::Acquire);
         if failure_at != u64::MAX && input_frame >= failure_at as f64 {
             return 1;
         }
-        if self.initial_loops_remaining == -1 {
+        if segment.initial_loops_remaining == -1 {
             return -1;
         }
-
-        let first_pass_frames = self.loop_end_frame.saturating_sub(self.initial_start_frame) as f64;
-        if input_frame < first_pass_frames {
-            return self.initial_loops_remaining;
+        if !segment.loop_active {
+            return segment.initial_loops_remaining.max(1);
         }
 
-        let loop_len = self.loop_end_frame.saturating_sub(self.loop_start_frame) as f64;
-        if loop_len <= 0.0 {
-            return 1;
-        }
-        let after_first_pass = input_frame - first_pass_frames;
-        let completed_additional_passes = (after_first_pass / loop_len).floor() as i32 + 1;
-        self.initial_loops_remaining
-            .saturating_sub(completed_additional_passes)
+        let delta = (input_frame - segment.input_start_frame as f64).max(0.0);
+        let completed = Self::additional_passes_completed(segment, delta) as i32;
+        segment
+            .initial_loops_remaining
+            .saturating_sub(completed)
             .max(1)
+    }
+
+    #[cfg(test)]
+    fn loops_completed_at_input_frame(&self, input_frame: f64) -> u64 {
+        let input_frame = input_frame.max(0.0);
+        let segment = self.segment_at_input_frame(input_frame);
+        let failure_at = segment.failure.input_frame.load(Ordering::Acquire);
+        let effective_input_frame = if failure_at != u64::MAX && input_frame >= failure_at as f64 {
+            failure_at as f64
+        } else {
+            input_frame
+        };
+        let delta = (effective_input_frame - segment.input_start_frame as f64).max(0.0);
+        segment.completed_loops_at_start + Self::additional_passes_completed(segment, delta)
+    }
+
+    fn revision_at_input_frame(&self, input_frame: f64) -> u64 {
+        self.segment_at_input_frame(input_frame).revision
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoopUpdateRequest {
+    revision: u64,
+    enabled: bool,
+    start_secs: f64,
+    end_secs: f64,
+    count: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoopUpdateApplied {
+    revision: u64,
+    enabled: bool,
+    start_secs: f64,
+    end_secs: f64,
+    count: i32,
+}
+
+/// A single-slot, latest-value mailbox. Loop edits are coalesced before the
+/// decoder producer consumes them; the real-time render callback never locks it.
+#[derive(Clone)]
+struct LoopUpdateMailbox {
+    pending: Arc<parking_lot::Mutex<Option<LoopUpdateRequest>>>,
+}
+
+impl LoopUpdateMailbox {
+    fn new() -> Self {
+        Self {
+            pending: Arc::new(parking_lot::Mutex::new(None)),
+        }
+    }
+
+    fn submit(&self, request: LoopUpdateRequest) {
+        *self.pending.lock() = Some(request);
+    }
+
+    fn take_latest(&self) -> Option<LoopUpdateRequest> {
+        self.pending.lock().take()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoopConfigSnapshot {
+    enabled: bool,
+    start_secs: f64,
+    end_secs: f64,
+    count: i32,
+}
+
+struct LoopUpdateControl {
+    mailbox: LoopUpdateMailbox,
+    result_rx: Receiver<LoopUpdateApplied>,
+    render_revision_state: Arc<AtomicU64>,
+    next_revision: u64,
+    pending_updates: VecDeque<LoopUpdateApplied>,
+}
+
+impl LoopUpdateControl {
+    fn submit(&mut self, config: LoopConfigSnapshot) {
+        self.next_revision = self.next_revision.wrapping_add(1).max(1);
+        self.mailbox.submit(LoopUpdateRequest {
+            revision: self.next_revision,
+            enabled: config.enabled,
+            start_secs: config.start_secs,
+            end_secs: config.end_secs,
+            count: config.count,
+        });
     }
 }
 
@@ -3477,18 +3832,21 @@ where
         let loop_active = loop_enabled
             && loop_end_frame > loop_start_frame
             && (initial_loops_remaining == -1 || initial_loops_remaining > 1);
-        let timeline = loop_active.then(|| LoopTimeline {
+        let failure = Arc::new(LoopSeekFailure {
+            input_frame: AtomicU64::new(u64::MAX),
+            media_frame: AtomicU64::new(0),
+        });
+        let timeline = Some(LoopTimeline::new_with_baseline(
             initial_start_frame,
             loop_start_frame,
             loop_end_frame,
             initial_loops_remaining,
-            failure: Arc::new(LoopSeekFailure {
-                input_frame: AtomicU64::new(u64::MAX),
-                media_frame: AtomicU64::new(0),
-            }),
-        });
+            loop_iterations.load(Ordering::Acquire),
+            0,
+            failure,
+        ));
 
-        if timeline.is_some() {
+        if loop_active {
             info!(
                 "AUDIO_LOOP_SOURCE_ARMED: file='{}', offset_frame={}, loop_start_frame={}, loop_end_frame={}, loop_count={}, source_rate={} Hz, channels={}",
                 file_label,
@@ -3519,6 +3877,17 @@ where
             timeline,
             file_label,
         }
+    }
+
+    fn apply_live_loop_update(&mut self, segment: &LoopTimelineSegment) {
+        self.loop_start_frame = segment.loop_start_frame;
+        self.loop_end_frame = segment.loop_end_frame;
+        self.loop_active = segment.loop_active;
+        self.loops_remaining
+            .store(segment.initial_loops_remaining, Ordering::Release);
+        self.loop_iterations
+            .store(segment.completed_loops_at_start, Ordering::Release);
+        self.timeline = Some(LoopTimeline::from_segment(segment.clone()));
     }
 
     fn initialize_decoder_position(&mut self) -> bool {
@@ -3592,12 +3961,16 @@ where
                 self.loop_iterations.fetch_add(1, Ordering::Relaxed);
             }
             Err(error) if error.source_intact() => {
-                if let Some(timeline) = &self.timeline {
-                    timeline
+                if let Some(segment) = self
+                    .timeline
+                    .as_ref()
+                    .and_then(|timeline| timeline.segments.back())
+                {
+                    segment
                         .failure
                         .media_frame
                         .store(self.media_frame_position, Ordering::Relaxed);
-                    timeline
+                    segment
                         .failure
                         .input_frame
                         .store(self.frames_emitted, Ordering::Release);
@@ -3610,12 +3983,16 @@ where
                 );
             }
             Err(error) => {
-                if let Some(timeline) = &self.timeline {
-                    timeline
+                if let Some(segment) = self
+                    .timeline
+                    .as_ref()
+                    .and_then(|timeline| timeline.segments.back())
+                {
+                    segment
                         .failure
                         .media_frame
                         .store(self.media_frame_position, Ordering::Relaxed);
-                    timeline
+                    segment
                         .failure
                         .input_frame
                         .store(self.frames_emitted, Ordering::Release);
@@ -3682,11 +4059,80 @@ where
     }
 
     fn total_duration(&self) -> Option<Duration> {
-        if self.timeline.is_some() {
+        if self.loop_active {
             None
         } else {
             self.source.total_duration()
         }
+    }
+}
+
+trait LiveLoopSource: Source<Item = f32> + Send {
+    fn apply_live_loop_update(&mut self, segment: &LoopTimelineSegment);
+    fn media_frame_position(&self) -> u64;
+    fn completed_loop_count(&self) -> u64;
+}
+
+impl<S> LiveLoopSource for LoopingSource<S>
+where
+    S: Source<Item = f32> + Send,
+{
+    fn apply_live_loop_update(&mut self, segment: &LoopTimelineSegment) {
+        LoopingSource::apply_live_loop_update(self, segment);
+    }
+
+    fn media_frame_position(&self) -> u64 {
+        self.media_frame_position
+    }
+
+    fn completed_loop_count(&self) -> u64 {
+        self.loop_iterations.load(Ordering::Acquire)
+    }
+}
+
+struct LiveLoopSourceBox(Box<dyn LiveLoopSource>);
+
+impl Iterator for LiveLoopSourceBox {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl Source for LiveLoopSourceBox {
+    fn current_span_len(&self) -> Option<usize> {
+        self.0.current_span_len()
+    }
+
+    fn channels(&self) -> std::num::NonZeroU16 {
+        self.0.channels()
+    }
+
+    fn sample_rate(&self) -> std::num::NonZeroU32 {
+        self.0.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.0.total_duration()
+    }
+}
+
+impl LiveLoopSource for LiveLoopSourceBox {
+    fn apply_live_loop_update(&mut self, segment: &LoopTimelineSegment) {
+        self.0.apply_live_loop_update(segment);
+    }
+
+    fn media_frame_position(&self) -> u64 {
+        self.0.media_frame_position()
+    }
+
+    fn completed_loop_count(&self) -> u64 {
+        self.0.completed_loop_count()
     }
 }
 
@@ -3713,7 +4159,9 @@ struct SpeedPitchSource<S> {
     output_hop_start_input_cursor: f64,
     output_hop_speed: f32,
     loop_timeline: Option<LoopTimeline>,
+    loop_timeline_linear: bool,
     producer_loop_remaining_state: Arc<AtomicI32>,
+    producer_loop_revision_state: Arc<AtomicU64>,
     output_hop_sample_index: u64,
     output_samples: VecDeque<f32>,
     input_frame: Vec<Complex<f32>>,
@@ -3773,16 +4221,23 @@ where
             })
             .collect();
         let bins = TIME_PITCH_FFT_SIZE;
+        let loop_timeline_linear = loop_timeline
+            .as_ref()
+            .map(LoopTimeline::is_initial_linear)
+            .unwrap_or(true);
         let initial_media_position = loop_timeline
             .as_ref()
             .map(|timeline| timeline.media_secs_at_input_frame(0.0, sample_rate))
             .unwrap_or_else(|| start_secs.max(0.0));
         atomic_store_f64(&position_state, initial_media_position);
+        let producer_loop_revision_state = Arc::new(AtomicU64::new(0));
         if let Some(timeline) = &loop_timeline {
             producer_loop_remaining_state.store(
                 timeline.loops_remaining_at_input_frame(0.0),
                 Ordering::Release,
             );
+            producer_loop_revision_state
+                .store(timeline.revision_at_input_frame(0.0), Ordering::Release);
         }
         let (
             settings_neutral,
@@ -3826,7 +4281,9 @@ where
             output_hop_start_input_cursor: 0.0,
             output_hop_speed: 1.0,
             loop_timeline,
+            loop_timeline_linear,
             producer_loop_remaining_state,
+            producer_loop_revision_state,
             output_hop_sample_index: 0,
             output_samples: VecDeque::with_capacity(TIME_PITCH_HOP * channels),
             input_frame: vec![Complex::new(0.0, 0.0); TIME_PITCH_FFT_SIZE],
@@ -3847,14 +4304,61 @@ where
     }
 
     fn media_position_at_input_frame(&self, input_frame: f64) -> f64 {
-        self.loop_timeline
-            .as_ref()
-            .map(|timeline| timeline.media_secs_at_input_frame(input_frame, self.sample_rate))
-            .unwrap_or_else(|| self.start_secs + input_frame.max(0.0) / self.sample_rate)
+        if !self.loop_timeline_linear {
+            if let Some(timeline) = &self.loop_timeline {
+                return timeline.media_secs_at_input_frame(input_frame, self.sample_rate);
+            }
+        }
+        self.start_secs + input_frame.max(0.0) / self.sample_rate
+    }
+
+    fn publish_position_at_input_frame(&self, input_frame: f64) {
+        atomic_store_f64(
+            &self.position_state,
+            self.media_position_at_input_frame(input_frame),
+        );
+        if !self.loop_timeline_linear {
+            if let Some(timeline) = &self.loop_timeline {
+                self.producer_loop_remaining_state.store(
+                    timeline.loops_remaining_at_input_frame(input_frame),
+                    Ordering::Release,
+                );
+                self.producer_loop_revision_state.store(
+                    timeline.revision_at_input_frame(input_frame),
+                    Ordering::Release,
+                );
+                return;
+            }
+        }
+        self.producer_loop_remaining_state
+            .store(0, Ordering::Release);
+        self.producer_loop_revision_state
+            .store(0, Ordering::Release);
     }
 
     fn available_end_frame(&self) -> u64 {
         self.input_start_frame + (self.input_samples.len() / self.channels) as u64
+    }
+
+    /// Returns the absolute decoder-input frame at the producer's current
+    /// position. In neutral passthrough mode `input_samples` stays empty, so
+    /// `available_end_frame()` does not advance; use the number of interleaved
+    /// samples already emitted by the passthrough path instead.
+    fn producer_input_anchor_frame(&self) -> u64 {
+        if self.passthrough {
+            self.input_start_frame
+                .saturating_add(self.passthrough_sample_index / (self.channels.max(1) as u64))
+        } else {
+            self.available_end_frame()
+        }
+    }
+
+    fn current_output_input_frame(&self) -> f64 {
+        if self.passthrough {
+            self.producer_input_anchor_frame() as f64
+        } else {
+            self.input_cursor
+        }
     }
 
     fn fill_input_until(&mut self, required_end_frame: u64) {
@@ -3913,6 +4417,104 @@ where
             }
             self.input_start_frame += 1;
         }
+        if let Some(timeline) = self.loop_timeline.as_mut() {
+            timeline.prune_before(self.input_start_frame);
+        }
+    }
+
+    fn apply_live_loop_update(&mut self, request: LoopUpdateRequest) -> LoopUpdateApplied
+    where
+        S: LiveLoopSource,
+    {
+        let input_anchor_frame = self.producer_input_anchor_frame();
+        // The decoder-side LoopingSource is authoritative at this boundary.
+        // Its counters exclude a wrap that is only predicted by a newly appended
+        // timeline segment but has not yet been consumed by the producer.
+        let media_anchor_frame = self.source.media_frame_position();
+        let previous_segment_was_infinite = self.loop_timeline.as_ref().is_some_and(|timeline| {
+            let segment = timeline.segment_at_input_frame(input_anchor_frame as f64);
+            segment.loop_enabled && segment.initial_loops_remaining == -1
+        });
+        // Infinite passes are intentionally unbounded and must not consume a
+        // later finite Count. Leaving Infinite mode (by setting a finite Count
+        // or disabling Loop) starts a new counting epoch. Finite-to-finite
+        // edits still preserve completed passes from the current epoch.
+        let completed_loops_at_anchor =
+            if previous_segment_was_infinite && (!request.enabled || request.count != -1) {
+                0
+            } else {
+                self.source.completed_loop_count()
+            };
+        let sample_rate = self.sample_rate.max(1.0).round().min(u32::MAX as f64) as u32;
+        let loop_start_frame = seconds_to_source_frame(request.start_secs, sample_rate);
+        let loop_end_frame = seconds_to_source_frame(request.end_secs, sample_rate);
+        let loop_enabled = request.enabled && loop_end_frame > loop_start_frame;
+        let loops_remaining = if !loop_enabled {
+            0
+        } else if request.count == -1 {
+            -1
+        } else {
+            request
+                .count
+                .max(1)
+                .saturating_sub(completed_loops_at_anchor.min(i32::MAX as u64) as i32)
+                .max(1)
+        };
+        let loop_active = loop_enabled && (loops_remaining == -1 || loops_remaining > 1);
+        let failure = Arc::new(LoopSeekFailure {
+            input_frame: AtomicU64::new(u64::MAX),
+            media_frame: AtomicU64::new(0),
+        });
+        let segment = LoopTimelineSegment {
+            input_start_frame: input_anchor_frame,
+            media_start_frame: media_anchor_frame,
+            loop_start_frame,
+            loop_end_frame,
+            loop_enabled,
+            loop_active,
+            initial_loops_remaining: loops_remaining,
+            completed_loops_at_start: completed_loops_at_anchor,
+            revision: request.revision,
+            failure,
+        };
+
+        self.source.apply_live_loop_update(&segment);
+        if let Some(timeline) = self.loop_timeline.as_mut() {
+            timeline.append_segment(segment);
+        } else {
+            let initial_failure = Arc::new(LoopSeekFailure {
+                input_frame: AtomicU64::new(u64::MAX),
+                media_frame: AtomicU64::new(0),
+            });
+            let mut timeline = LoopTimeline::new_with_baseline(
+                seconds_to_source_frame(self.start_secs, sample_rate),
+                0,
+                0,
+                0,
+                0,
+                0,
+                initial_failure,
+            );
+            timeline.append_segment(segment);
+            self.loop_timeline = Some(timeline);
+        }
+        self.loop_timeline_linear = self
+            .loop_timeline
+            .as_ref()
+            .map(LoopTimeline::is_initial_linear)
+            .unwrap_or(true);
+        // In passthrough mode `input_cursor` is not advanced; publish the
+        // actual next output frame so the newly appended segment does not
+        // temporarily rewind the producer position to the start of the file.
+        self.publish_position_at_input_frame(self.current_output_input_frame());
+
+        LoopUpdateApplied {
+            revision: request.revision,
+            enabled: loop_enabled,
+            start_secs: request.start_secs,
+            end_secs: request.end_secs,
+            count: if loop_enabled { request.count } else { 0 },
+        }
     }
 
     fn shift_overlap(&mut self) {
@@ -3947,7 +4549,7 @@ where
         let available_end = self.available_end_frame();
 
         if self.input_eof && available_end == 0 {
-            atomic_store_f64(&self.position_state, self.start_secs);
+            self.publish_position_at_input_frame(self.input_cursor);
             self.finished = true;
             return;
         }
@@ -4034,7 +4636,7 @@ where
         self.output_hop_start_input_cursor = self.input_cursor;
         self.output_hop_speed = effective_speed;
         self.output_hop_sample_index = 0;
-        atomic_store_f64(&self.position_state, media_time);
+        self.publish_position_at_input_frame(self.input_cursor);
 
         let forward = self.fft_forward.clone();
         let inverse = self.fft_inverse.clone();
@@ -4164,9 +4766,7 @@ where
                     self.flush_remaining = 0;
                     self.finished = false;
                     self.phase_initialized = false;
-                    let current_media_position =
-                        self.media_position_at_input_frame(self.input_cursor);
-                    atomic_store_f64(&self.position_state, current_media_position);
+                    self.publish_position_at_input_frame(self.input_cursor);
                     self.passthrough = false;
                 }
             }
@@ -4179,21 +4779,12 @@ where
                     {
                         let frame = self.passthrough_sample_index / self.channels as u64;
                         let input_frame = (frame + 1) as f64;
-                        let media_position = self.media_position_at_input_frame(input_frame);
-                        atomic_store_f64(&self.position_state, media_position);
-                        let loops_remaining = self
-                            .loop_timeline
-                            .as_ref()
-                            .map(|timeline| timeline.loops_remaining_at_input_frame(input_frame))
-                            .unwrap_or(0);
-                        self.producer_loop_remaining_state
-                            .store(loops_remaining, Ordering::Release);
+                        self.publish_position_at_input_frame(input_frame);
                     }
                     self.passthrough_sample_index = self.passthrough_sample_index.wrapping_add(1);
                 } else {
                     let frames = self.passthrough_sample_index / self.channels as u64;
-                    let media_position = self.media_position_at_input_frame(frames as f64);
-                    atomic_store_f64(&self.position_state, media_position);
+                    self.publish_position_at_input_frame(frames as f64);
                     self.finished = true;
                 }
                 return sample;
@@ -4212,22 +4803,12 @@ where
                 let frame_index = self.output_hop_sample_index / self.channels as u64;
                 let input_frame = self.output_hop_start_input_cursor
                     + (frame_index + 1) as f64 * self.output_hop_speed as f64;
-                let media_position = self.media_position_at_input_frame(input_frame);
-                atomic_store_f64(&self.position_state, media_position);
-                let loops_remaining = self
-                    .loop_timeline
-                    .as_ref()
-                    .map(|timeline| timeline.loops_remaining_at_input_frame(input_frame))
-                    .unwrap_or(0);
-                self.producer_loop_remaining_state
-                    .store(loops_remaining, Ordering::Release);
+                self.publish_position_at_input_frame(input_frame);
             }
             self.output_hop_sample_index = self.output_hop_sample_index.wrapping_add(1);
         }
         if self.finished && self.output_samples.is_empty() {
-            let final_position =
-                self.media_position_at_input_frame(self.available_end_frame() as f64);
-            atomic_store_f64(&self.position_state, final_position);
+            self.publish_position_at_input_frame(self.available_end_frame() as f64);
         }
         sample
     }
@@ -4321,9 +4902,11 @@ struct PcmPrefetchChunk {
     /// This preserves loop wraps and non-linear Time/Pitch movement inside a chunk.
     frame_end_positions: Vec<u64>,
     frame_loop_remaining: Vec<i32>,
+    frame_loop_revision: Vec<u64>,
     start_position_bits: u64,
     end_position_bits: u64,
     start_loop_remaining: i32,
+    start_loop_revision: u64,
     eof: bool,
 }
 
@@ -4388,6 +4971,17 @@ fn prefetch_chunk_frame_start_loop_remaining(chunk: &PcmPrefetchChunk, frame_ind
         .unwrap_or(chunk.start_loop_remaining)
 }
 
+fn prefetch_chunk_frame_start_loop_revision(chunk: &PcmPrefetchChunk, frame_index: usize) -> u64 {
+    if frame_index == 0 {
+        return chunk.start_loop_revision;
+    }
+    chunk
+        .frame_loop_revision
+        .get(frame_index - 1)
+        .copied()
+        .unwrap_or(chunk.start_loop_revision)
+}
+
 /// SPSC-style chunk prefetch: decoding and time/pitch processing run on a
 /// producer thread; the render thread only reads preallocated PCM chunks.
 struct PcmPrefetchSource {
@@ -4405,13 +4999,14 @@ struct PcmPrefetchSource {
     underrun_count: Arc<AtomicU64>,
     playback_elapsed_frames: Arc<AtomicU64>,
     render_loop_remaining_state: Arc<AtomicI32>,
+    render_loop_revision_state: Arc<AtomicU64>,
     /// Number of complete source frames that had to be replaced by silence.
     underrun_frame_count: Arc<AtomicU64>,
     /// Remaining channels in the current underrun-silence frame. This prevents
     /// a newly arrived chunk from being consumed halfway through an interleaved frame.
     underrun_silence_samples_remaining: usize,
     underrun_active: bool,
-    /// Render-side loop diagnostics. These are updated without logging or allocation.
+    /// Enables PCM capture/fingerprint work after a render-side Loop boundary.
     loop_diagnostics_enabled: bool,
     render_loop_iterations: Arc<AtomicU64>,
     render_loop_boundary_frame: Arc<AtomicU64>,
@@ -4605,7 +5200,7 @@ impl PcmPrefetchSource {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new<S>(
+    fn new<S, F>(
         mut source: S,
         producer_position_state: Arc<AtomicU64>,
         render_position_state: Arc<AtomicU64>,
@@ -4613,6 +5208,11 @@ impl PcmPrefetchSource {
         playback_elapsed_frames: Arc<AtomicU64>,
         producer_loop_remaining_state: Arc<AtomicI32>,
         render_loop_remaining_state: Arc<AtomicI32>,
+        producer_loop_revision_state: Arc<AtomicU64>,
+        render_loop_revision_state: Arc<AtomicU64>,
+        loop_update_mailbox: LoopUpdateMailbox,
+        loop_update_result_tx: Sender<LoopUpdateApplied>,
+        mut apply_loop_update: F,
         underrun_frame_count: Arc<AtomicU64>,
         loop_diagnostics_enabled: bool,
         render_loop_iterations: Arc<AtomicU64>,
@@ -4627,6 +5227,7 @@ impl PcmPrefetchSource {
     ) -> Option<Self>
     where
         S: Source<Item = f32> + Send + 'static,
+        F: FnMut(&mut S, LoopUpdateRequest) -> LoopUpdateApplied + Send + 'static,
     {
         // Initialize the retirement worker before the source can be dropped by
         // the native render callback.
@@ -4644,9 +5245,11 @@ impl PcmPrefetchSource {
                     samples: Vec::with_capacity(chunk_capacity),
                     frame_end_positions: Vec::with_capacity(PCM_PREFETCH_CHUNK_FRAMES),
                     frame_loop_remaining: Vec::with_capacity(PCM_PREFETCH_CHUNK_FRAMES),
+                    frame_loop_revision: Vec::with_capacity(PCM_PREFETCH_CHUNK_FRAMES),
                     start_position_bits: 0.0_f64.to_bits(),
                     end_position_bits: 0.0_f64.to_bits(),
                     start_loop_remaining: 0,
+                    start_loop_revision: 0,
                     eof: false,
                 })
                 .is_err()
@@ -4659,19 +5262,33 @@ impl PcmPrefetchSource {
         let producer_finished_thread = producer_finished.clone();
         let producer_position_state_thread = producer_position_state.clone();
         let producer_loop_remaining_state_thread = producer_loop_remaining_state.clone();
+        let producer_loop_revision_state_thread = producer_loop_revision_state.clone();
+        let loop_update_mailbox_thread = loop_update_mailbox.clone();
         // Keep the queue alive until the producer can drain it after the
         // consumer drops its receiver during Stop or natural completion.
         let ready_rx_guard = ready_rx.clone();
         let producer = thread::Builder::new()
             .name("tasq-pcm-prefetch".to_string())
             .spawn(move || {
-                while let Ok(mut chunk) = free_rx.recv() {
+                loop {
+                    let mut chunk = match free_rx.recv_timeout(Duration::from_millis(1)) {
+                        Ok(chunk) => chunk,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    };
+                    if let Some(request) = loop_update_mailbox_thread.take_latest() {
+                        let applied = apply_loop_update(&mut source, request);
+                        let _ = loop_update_result_tx.send(applied);
+                    }
                     chunk.samples.clear();
                     chunk.frame_end_positions.clear();
                     chunk.frame_loop_remaining.clear();
+                    chunk.frame_loop_revision.clear();
                     let start_position = atomic_load_f64(&producer_position_state_thread);
                     let start_loop_remaining =
                         producer_loop_remaining_state_thread.load(Ordering::Acquire);
+                    let start_loop_revision =
+                        producer_loop_revision_state_thread.load(Ordering::Acquire);
                     let mut eof = false;
                     for _ in 0..PCM_PREFETCH_CHUNK_FRAMES {
                         let mut frame_samples = 0usize;
@@ -4710,6 +5327,14 @@ impl PcmPrefetchSource {
                         chunk
                             .frame_loop_remaining
                             .push(producer_loop_remaining_state_thread.load(Ordering::Acquire));
+                        chunk
+                            .frame_loop_revision
+                            .push(producer_loop_revision_state_thread.load(Ordering::Acquire));
+
+                        if let Some(request) = loop_update_mailbox_thread.take_latest() {
+                            let applied = apply_loop_update(&mut source, request);
+                            let _ = loop_update_result_tx.send(applied);
+                        }
 
                         if frame_eof {
                             eof = true;
@@ -4720,6 +5345,7 @@ impl PcmPrefetchSource {
                     chunk.start_position_bits = start_position.to_bits();
                     chunk.end_position_bits = end_position.to_bits();
                     chunk.start_loop_remaining = start_loop_remaining;
+                    chunk.start_loop_revision = start_loop_revision;
                     chunk.eof = eof;
 
                     if !chunk.samples.is_empty() {
@@ -4796,6 +5422,7 @@ impl PcmPrefetchSource {
             underrun_count,
             playback_elapsed_frames,
             render_loop_remaining_state,
+            render_loop_revision_state,
             underrun_frame_count,
             underrun_silence_samples_remaining: 0,
             underrun_active: false,
@@ -4882,40 +5509,39 @@ impl Iterator for PcmPrefetchSource {
             .is_multiple_of(self.channels.get() as usize)
         {
             let frame_index = self.current_index / self.channels.get() as usize;
-            let (position, loop_remaining) = match self.current_chunk.as_ref() {
+            let (position, loop_remaining, loop_revision) = match self.current_chunk.as_ref() {
                 Some(chunk) => (
                     prefetch_chunk_frame_start_position(chunk, frame_index),
                     prefetch_chunk_frame_start_loop_remaining(chunk, frame_index),
+                    prefetch_chunk_frame_start_loop_revision(chunk, frame_index),
                 ),
                 None => return Some(0.0),
             };
-            if self.loop_diagnostics_enabled {
-                if let Some(previous_position) = self.last_render_media_position {
-                    // Playback speed is always positive. A backwards media-time
-                    // transition therefore marks a Loop wrap, not a producer event.
-                    if position + 1.0e-9 < previous_position {
-                        let source_elapsed_frame =
-                            self.playback_elapsed_frames.load(Ordering::Relaxed);
-                        self.render_loop_boundary_frame
-                            .store(source_elapsed_frame, Ordering::Release);
-                        self.render_loop_boundary_position_bits
-                            .store(position.to_bits(), Ordering::Release);
+            if let Some(previous_position) = self.last_render_media_position {
+                // Playback speed is always positive. A backwards media-time
+                // transition therefore marks a Loop wrap, not a producer event.
+                if position + 1.0e-9 < previous_position {
+                    let source_elapsed_frame = self.playback_elapsed_frames.load(Ordering::Relaxed);
+                    self.render_loop_boundary_frame
+                        .store(source_elapsed_frame, Ordering::Release);
+                    self.render_loop_boundary_position_bits
+                        .store(position.to_bits(), Ordering::Release);
+                    // Publish the iteration only after its boundary metadata
+                    // is visible to the worker thread.
+                    let iteration = self.render_loop_iterations.fetch_add(1, Ordering::AcqRel) + 1;
+                    let endpoint_render_frame = self
+                        .endpoint_frame_clock
+                        .as_ref()
+                        .map(|clock| clock.load(Ordering::Relaxed))
+                        .unwrap_or(u64::MAX);
+                    self.render_loop_boundary_endpoint_frame
+                        .store(endpoint_render_frame, Ordering::Release);
+                    if self.loop_diagnostics_enabled {
                         let source_media_frame = if position.is_finite() && position > 0.0 {
                             (position * f64::from(self.sample_rate.get())).round() as u64
                         } else {
                             0
                         };
-                        let endpoint_render_frame = self
-                            .endpoint_frame_clock
-                            .as_ref()
-                            .map(|clock| clock.load(Ordering::Relaxed))
-                            .unwrap_or(u64::MAX);
-                        self.render_loop_boundary_endpoint_frame
-                            .store(endpoint_render_frame, Ordering::Release);
-                        // Publish the iteration only after its boundary metadata
-                        // is visible to the worker thread.
-                        let iteration =
-                            self.render_loop_iterations.fetch_add(1, Ordering::AcqRel) + 1;
                         self.begin_loop_pcm_capture(
                             iteration,
                             source_elapsed_frame,
@@ -4932,11 +5558,13 @@ impl Iterator for PcmPrefetchSource {
                         self.loop_fingerprint_iteration = iteration;
                     }
                 }
-                self.last_render_media_position = Some(position);
             }
+            self.last_render_media_position = Some(position);
             atomic_store_f64(&self.render_position_state, position);
             self.render_loop_remaining_state
                 .store(loop_remaining, Ordering::Release);
+            self.render_loop_revision_state
+                .store(loop_revision, Ordering::Release);
         }
 
         let sample = self
@@ -4992,9 +5620,18 @@ impl Iterator for PcmPrefetchSource {
                         .unwrap_or(completed.start_loop_remaining),
                     Ordering::Release,
                 );
+                self.render_loop_revision_state.store(
+                    completed
+                        .frame_loop_revision
+                        .last()
+                        .copied()
+                        .unwrap_or(completed.start_loop_revision),
+                    Ordering::Release,
+                );
                 completed.samples.clear();
                 completed.frame_end_positions.clear();
                 completed.frame_loop_remaining.clear();
+                completed.frame_loop_revision.clear();
                 self.current_index = 0;
                 if eof {
                     self.consumer_finished = true;
@@ -5819,12 +6456,12 @@ where
 /// The original channel layout and sample rate are captured before the source
 /// is moved into the shared preparation pipeline.
 struct DecodedCueSource {
-    source: Box<dyn Source<Item = f32> + Send>,
+    source: LiveLoopSourceBox,
     source_channels: usize,
     source_sample_rate: u32,
     loop_timeline: Option<LoopTimeline>,
     producer_loop_remaining_state: Arc<AtomicI32>,
-    loop_source_active: bool,
+    loop_source_wrapped: bool,
 }
 
 /// A Cue source after decoding, looping, time/pitch processing, PCM prefetch,
@@ -5837,6 +6474,7 @@ struct PreparedCueSource {
     source: VolumeAutomationSource<PcmPrefetchSource>,
     source_channels: usize,
     source_sample_rate: u32,
+    loop_update_control: LoopUpdateControl,
 }
 
 /// State and control channels required while a Cue source is prepared.
@@ -5883,42 +6521,43 @@ fn open_cue_decoder_source(
     let source_sample_rate = decoder.sample_rate().get();
     let loop_count_at_start = loops_remaining.load(Ordering::Acquire);
     let producer_initial_remaining = if loop_enabled && loop_end_secs > loop_start_secs {
-        loop_count_at_start
+        if loop_count_at_start == -1 {
+            -1
+        } else {
+            loop_count_at_start.max(1)
+        }
     } else {
         0
     };
+    loops_remaining.store(producer_initial_remaining, Ordering::Release);
     let producer_loop_remaining_state = Arc::new(AtomicI32::new(producer_initial_remaining));
-    let loop_source_active = loop_enabled
-        && loop_end_secs > loop_start_secs
-        && (loop_count_at_start == -1 || loop_count_at_start > 1);
-    let (source, loop_timeline): (Box<dyn Source<Item = f32> + Send>, Option<LoopTimeline>) =
-        if loop_source_active {
-            let looping = LoopingSource::new(
-                decoder,
-                offset_secs.max(0.0),
-                loop_start_secs,
-                loop_end_secs,
-                true,
-                loops_remaining,
-                loop_iterations,
-                file_path.display().to_string(),
-            );
-            let timeline = looping.timeline.clone();
-            (Box::new(looping), timeline)
-        } else {
-            (
-                Box::new(decoder.skip_duration(Duration::from_secs_f64(offset_secs.max(0.0)))),
-                None,
-            )
-        };
+    let looping_enabled = loop_enabled && loop_end_secs > loop_start_secs;
+    let looping = LoopingSource::new(
+        decoder,
+        offset_secs.max(0.0),
+        loop_start_secs,
+        loop_end_secs,
+        looping_enabled,
+        loops_remaining,
+        loop_iterations,
+        file_path.display().to_string(),
+    );
+    let loop_timeline = looping
+        .timeline
+        .clone()
+        .expect("LoopingSource always initializes its timeline");
+    let source = LiveLoopSourceBox(Box::new(looping));
+    // Keep diagnostics armed even when Loop is currently disabled: a live edit
+    // can enable it without replacing the PCM prefetch source.
+    let loop_source_wrapped = true;
 
     Some(DecodedCueSource {
         source,
         source_channels,
         source_sample_rate,
-        loop_timeline,
+        loop_timeline: Some(loop_timeline),
         producer_loop_remaining_state,
-        loop_source_active,
+        loop_source_wrapped,
     })
 }
 
@@ -5937,7 +6576,7 @@ fn prepare_cue_source_pipeline(
         source_sample_rate,
         loop_timeline,
         producer_loop_remaining_state,
-        loop_source_active,
+        loop_source_wrapped,
     } = decoded;
     let CueSourcePreparationContext {
         offset_secs,
@@ -5971,6 +6610,10 @@ fn prepare_cue_source_pipeline(
         loop_timeline,
         producer_loop_remaining_state.clone(),
     );
+    let producer_loop_revision_state = transformed.producer_loop_revision_state.clone();
+    let render_loop_revision_state = Arc::new(AtomicU64::new(0));
+    let loop_update_mailbox = LoopUpdateMailbox::new();
+    let (loop_update_result_tx, loop_update_result_rx) = unbounded();
     let prefetched = PcmPrefetchSource::new(
         transformed,
         producer_position_state,
@@ -5979,8 +6622,15 @@ fn prepare_cue_source_pipeline(
         playback_elapsed_frames,
         producer_loop_remaining_state,
         render_loop_remaining_state,
+        producer_loop_revision_state,
+        render_loop_revision_state.clone(),
+        loop_update_mailbox.clone(),
+        loop_update_result_tx,
+        |source: &mut SpeedPitchSource<LiveLoopSourceBox>, request| {
+            source.apply_live_loop_update(request)
+        },
         prefetch_underrun_frame_count,
-        loop_source_active,
+        loop_source_wrapped,
         render_loop_iterations,
         render_loop_boundary_frame,
         render_loop_boundary_position_bits,
@@ -6004,6 +6654,13 @@ fn prepare_cue_source_pipeline(
         source: automated,
         source_channels,
         source_sample_rate,
+        loop_update_control: LoopUpdateControl {
+            mailbox: loop_update_mailbox,
+            result_rx: loop_update_result_rx,
+            render_revision_state: render_loop_revision_state,
+            next_revision: 0,
+            pending_updates: VecDeque::new(),
+        },
     })
 }
 
@@ -6013,6 +6670,7 @@ fn open_sink_at(
     file_path: &PathBuf,
     offset_secs: f64,
     initial_vol: f32,
+    initially_paused: bool,
     loop_enabled: bool,
     loop_start_secs: f64,
     loop_end_secs: f64,
@@ -6046,7 +6704,7 @@ fn open_sink_at(
     start_frame_gate: Option<Arc<AtomicU64>>,
     sample_frame_clock: Option<Arc<AtomicU64>>,
     start_frame_observed: Option<Arc<AtomicU64>>,
-) -> Option<(rodio::Player, u32)> {
+) -> Option<(rodio::Player, u32, LoopUpdateControl)> {
     let decoded = open_cue_decoder_source(
         file_path,
         offset_secs,
@@ -6089,6 +6747,8 @@ fn open_sink_at(
             pump_during_prefetch,
         },
     )?;
+    let source_sample_rate = prepared.source_sample_rate;
+    let loop_update_control = prepared.loop_update_control;
     let routed = ChannelRouter::new_with_profile(
         prepared.source,
         routes,
@@ -6110,6 +6770,9 @@ fn open_sink_at(
     // mixer adapter, preventing an initial mono/512-sample bootstrap.
     let (player, queue_source) = rodio::Player::new();
     player.set_volume(initial_vol);
+    if initially_paused {
+        player.pause();
+    }
     if let Some((start_frame_gate, sample_frame_clock)) = start_frame_gate.zip(sample_frame_clock) {
         let scheduled = SampleScheduledSource::new(
             endpoint_source,
@@ -6125,8 +6788,10 @@ fn open_sink_at(
     mixer.add(FrameAlignedPlayerQueue {
         inner: queue_source,
     });
-    player.play();
-    Some((player, prepared.source_sample_rate))
+    if !initially_paused {
+        player.play();
+    }
+    Some((player, source_sample_rate, loop_update_control))
 }
 
 /// Builds a production Sparse Cue payload from the same prepared decoder,
@@ -6140,6 +6805,7 @@ fn open_sparse_sink_at(
     file_path: &PathBuf,
     offset_secs: f64,
     initial_vol: f32,
+    initially_paused: bool,
     loop_enabled: bool,
     loop_start_secs: f64,
     loop_end_secs: f64,
@@ -6171,7 +6837,7 @@ fn open_sparse_sink_at(
     start_frame_gate: Option<Arc<AtomicU64>>,
     sample_frame_clock: Option<Arc<AtomicU64>>,
     start_frame_observed: Option<Arc<AtomicU64>>,
-) -> Option<(CuePlaybackSink, u32)> {
+) -> Option<(CuePlaybackSink, u32, LoopUpdateControl)> {
     let decoded = open_cue_decoder_source(
         file_path,
         offset_secs,
@@ -6207,6 +6873,8 @@ fn open_sparse_sink_at(
         },
     )?;
 
+    let source_sample_rate = prepared.source_sample_rate;
+    let loop_update_control = prepared.loop_update_control;
     let source_channels = std::num::NonZeroU16::new(prepared.source_channels as u16)?;
     let endpoint_rate = std::num::NonZeroU32::new(output_sample_rate.max(1))?;
     let resampled =
@@ -6226,6 +6894,9 @@ fn open_sparse_sink_at(
         Box::new(StopFadeSource::new(scheduled, stop_fade));
     let control = sparse_runtime_control::SparseCueControlHandle::new();
     control.set_volume(initial_vol);
+    if initially_paused {
+        control.pause();
+    }
     let payload = sparse_runtime_bridge::SparseRuntimeEndpointControl::prepare_payload(
         source,
         source_channels.get() as usize,
@@ -6244,7 +6915,8 @@ fn open_sparse_sink_at(
 
     Some((
         CuePlaybackSink::Sparse { control, key },
-        prepared.source_sample_rate,
+        source_sample_rate,
+        loop_update_control,
     ))
 }
 
@@ -6704,10 +7376,120 @@ fn player_output_is_globally_paused(
 }
 
 #[inline]
+fn player_is_individually_paused(player: &ActivePlayer) -> bool {
+    player.paused_at.is_some() || player.sink.is_paused()
+}
+
+#[inline]
 fn player_is_paused(streams: &HashMap<String, DeviceOutput>, player: &ActivePlayer) -> bool {
-    player.paused_at.is_some()
-        || player.sink.is_paused()
-        || player_output_is_globally_paused(streams, player)
+    player_is_individually_paused(player) || player_output_is_globally_paused(streams, player)
+}
+
+/// Pause All is meaningful only when an endpoint currently owns live Cue
+/// sources. This avoids leaving an invisible endpoint-wide pause behind when
+/// the operator presses Pause All with nothing playing.
+#[inline]
+fn set_transport_gate_for_pause_all(gate: &AtomicBool, active_cues: usize) -> bool {
+    let should_pause = active_cues > 0;
+    gate.store(should_pause, Ordering::Release);
+    should_pause
+}
+
+/// Convert an endpoint-wide Pause All into per-Cue pauses before allowing a
+/// newly prepared Cue to render. The callback runs while the endpoint gate is
+/// still closed, so no previously playing Cue can leak a frame during the
+/// transition.
+#[inline]
+fn release_transport_gate_after_pausing_existing<F>(gate: &AtomicBool, pause_existing: F) -> bool
+where
+    F: FnOnce(),
+{
+    if !gate.load(Ordering::Acquire) {
+        return false;
+    }
+    pause_existing();
+    gate.store(false, Ordering::Release);
+    true
+}
+
+/// A per-Cue Stop may leave an endpoint gate with no remaining live Cue. Clear
+/// that stale gate so a later GO cannot inherit an old Pause All state.
+fn release_idle_transport_gates(
+    streams: &mut HashMap<String, DeviceOutput>,
+    players: &[ActivePlayer],
+) {
+    for (device_name, output) in streams.iter_mut() {
+        let has_live_cues = players.iter().any(|player| {
+            player.output_device.as_str() == device_name.as_str() && !player.stopping
+        });
+        if !has_live_cues {
+            if let Some(gate) = &output.transport_paused {
+                gate.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Stop All always clears endpoint-wide pause state after all sources have
+/// been marked for stop. Active stop fades can then finish rendering; sources
+/// already paused are completed without rendering by the stop handlers.
+fn release_all_transport_gates(streams: &mut HashMap<String, DeviceOutput>) {
+    for output in streams.values_mut() {
+        if let Some(gate) = &output.transport_paused {
+            gate.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// If a new Cue is being added while Pause All is active, preserve the old
+/// Cues' paused state individually, then release only this endpoint's shared
+/// gate. The new Cue is not in `players` yet and therefore remains unpaused.
+fn pause_existing_endpoint_cues_for_new_play(
+    device_name: &str,
+    streams: &mut HashMap<String, DeviceOutput>,
+    players: &mut [ActivePlayer],
+) -> usize {
+    let Some(gate) = streams
+        .get(device_name)
+        .and_then(|output| output.transport_paused.clone())
+    else {
+        return 0;
+    };
+
+    let mut paused_cues = 0usize;
+    let released = release_transport_gate_after_pausing_existing(&gate, || {
+        for player in players
+            .iter_mut()
+            .filter(|player| player.output_device.as_str() == device_name && !player.stopping)
+        {
+            if player_is_individually_paused(player) {
+                continue;
+            }
+            let position = player.current_pos();
+            player.sink.pause();
+            player.paused_at = Some(position);
+            paused_cues += 1;
+        }
+    });
+
+    if released {
+        info!(
+            "AUDIO_TRANSPORT_PAUSE_ALL_CONVERTED: endpoint='{}', individually_paused_cues={}",
+            device_name, paused_cues
+        );
+    }
+    paused_cues
+}
+
+/// Restore a newly prepared, initially paused sink after Seek.
+/// Endpoint-wide Pause All is deliberately independent and is never released here.
+#[inline]
+fn restore_seek_sink_transport(sink: &CuePlaybackSink, was_individually_paused: bool) {
+    if was_individually_paused {
+        sink.pause();
+    } else {
+        sink.play();
+    }
 }
 
 /// Queues Sparse slot retirement from the Worker control thread. A full
@@ -8084,6 +8866,7 @@ fn audio_worker_loop(
                             generation: player.generation,
                             position_secs: player.current_pos(),
                             state: CueState::Stopped,
+                            loop_repeats_remaining: None,
                         });
                         player.sink.stop();
                     }
@@ -8105,6 +8888,7 @@ fn audio_worker_loop(
                             generation: player.generation,
                             position_secs: player.current_pos(),
                             state: CueState::Stopped,
+                            loop_repeats_remaining: None,
                         });
                         player.sink.stop();
                     }
@@ -8184,6 +8968,7 @@ fn audio_worker_loop(
                                 generation: player.generation,
                                 position_secs: player.current_pos(),
                                 state: CueState::Stopped,
+                                loop_repeats_remaining: None,
                             });
                             player.sink.stop();
                         }
@@ -8206,6 +8991,7 @@ fn audio_worker_loop(
                                     generation: player.generation,
                                     position_secs: player.current_pos(),
                                     state: CueState::Stopped,
+                                    loop_repeats_remaining: None,
                                 });
                                 player.sink.stop();
                                 if request_sparse_player_retirement(&mut streams, player) {
@@ -8384,6 +9170,7 @@ fn audio_worker_loop(
                     generation: player.generation,
                     position_secs: player.current_pos(),
                     state: CueState::Error(message.clone()),
+                    loop_repeats_remaining: None,
                 });
                 player.sink.stop();
             }
@@ -8456,6 +9243,8 @@ fn audio_worker_loop(
                 continue;
             }
 
+            player.apply_rendered_loop_updates();
+
             let prefetch_underruns = player.prefetch_underrun_count.load(Ordering::Relaxed);
             let prefetch_underrun_frames =
                 player.prefetch_underrun_frame_count.load(Ordering::Relaxed);
@@ -8490,6 +9279,7 @@ fn audio_worker_loop(
                     generation: player.generation,
                     position_secs: player.current_pos(),
                     state: CueState::Paused,
+                    loop_repeats_remaining: player.loop_repeats_remaining(),
                 });
                 continue;
             }
@@ -8664,7 +9454,16 @@ fn audio_worker_loop(
                     .store(capture_iteration, Ordering::Release);
             }
 
-            if (player.end_secs > 0.0 && pos >= player.end_secs) || player.sink.empty() {
+            let loops_remaining = player.render_loop_remaining_state.load(Ordering::Acquire);
+            if cue_end_should_stop(
+                pos,
+                player.end_secs,
+                player.loop_enabled,
+                loops_remaining,
+                player.loop_start,
+                player.loop_end,
+            ) || player.sink.empty()
+            {
                 player.sink.stop();
                 if request_sparse_player_retirement(&mut streams, player) {
                     finished_ids.push((player.id, player.generation));
@@ -8672,27 +9471,21 @@ fn audio_worker_loop(
                 continue;
             }
 
-            let fade_in_elapsed_secs = if player.loop_runtime_active {
-                playback_fade_elapsed_secs(
-                    true,
-                    player.playback_elapsed_frames.load(Ordering::Relaxed),
-                    rendered_loops,
-                    player.render_loop_boundary_frame.load(Ordering::Acquire),
-                    player.source_sample_rate,
-                )
-            } else {
-                (pos - player.start_secs).max(0.0)
-            };
+            let fade_in_elapsed_frames = player
+                .playback_elapsed_frames
+                .load(Ordering::Relaxed)
+                .saturating_sub(player.fade_in_start_elapsed_frame);
+            let fade_in_elapsed_secs =
+                playback_fade_elapsed_secs(fade_in_elapsed_frames, player.source_sample_rate);
 
-            let loops_remaining = player.render_loop_remaining_state.load(Ordering::Acquire);
-            let fade_out_boundary = playback_fade_out_boundary_secs(
+            let fade_out_remaining_secs = playback_fade_out_remaining_secs(
                 player.loop_runtime_active,
                 loops_remaining,
+                pos,
                 player.end_secs,
+                player.loop_start,
                 player.loop_end,
             );
-            let fade_out_remaining_secs =
-                fade_out_boundary.map(|boundary_secs| (boundary_secs - pos).max(0.0));
 
             let (fade_in_gain, fade_out_gain) = playback_fade_gains(
                 fade_in_elapsed_secs,
@@ -8726,6 +9519,7 @@ fn audio_worker_loop(
                             generation: player.generation,
                             position_secs: pos,
                             state: CueState::Stopped,
+                            loop_repeats_remaining: None,
                         });
                         continue;
                     }
@@ -8745,6 +9539,7 @@ fn audio_worker_loop(
                         generation: player.generation,
                         position_secs: pos,
                         state,
+                        loop_repeats_remaining: player.loop_repeats_remaining(),
                     });
                     continue;
                 }
@@ -8757,6 +9552,7 @@ fn audio_worker_loop(
                 generation: player.generation,
                 position_secs: pos,
                 state,
+                loop_repeats_remaining: player.loop_repeats_remaining(),
             });
         }
 
@@ -8771,6 +9567,7 @@ fn audio_worker_loop(
                 generation,
                 position_secs: 0.0,
                 state: CueState::Stopped,
+                loop_repeats_remaining: None,
             });
         }
 
@@ -8805,6 +9602,11 @@ fn audio_worker_loop(
                 pending.requested_at,
             );
         }
+
+        // Do not retain an endpoint-wide Pause All gate after its final live
+        // Cue has stopped or naturally completed. This also covers a worker
+        // that loses its last Cue without receiving an explicit Stop All.
+        release_idle_transport_gates(&mut streams, &players);
 
         #[cfg(target_os = "windows")]
         pump_directsound_queues(&mut streams);
@@ -9014,6 +9816,9 @@ fn handle_play_batch(
 
     // For Sparse batches, existing generations remain untouched until the
     // render thread confirms every Add and publishes the shared start gate.
+    // Convert Pause All only after every staged Cue has been prepared and the
+    // batch has been accepted; a failed/partial batch must not resume old Cues.
+    pause_existing_endpoint_cues_for_new_play(default_device_name, streams, players);
     players.append(&mut staged_players);
 
     info!(
@@ -9263,30 +10068,42 @@ fn handle_command(
                 } else {
                     f64::MAX
                 });
+            // Cue Start/End and Loop Start/End are independent regions.
+            // Cue End is enforced by the render-side completion rule, not by
+            // truncating the Loop source itself.
             let effective_loop_end = if loop_end > loop_start {
-                loop_end.min(effective_end)
+                loop_end
             } else {
                 effective_end
             };
-            let loop_runtime_active = loop_enabled
-                && effective_loop_end > loop_start
-                && (loop_count == -1 || loop_count > 1);
-            let fade_duration_limit_secs = playback_fade_duration_limit_secs(
-                start_secs,
-                effective_end,
-                loop_runtime_active,
-                loop_start,
-                effective_loop_end,
-            );
-            let mut effective_fade_in_secs =
-                sanitize_playback_fade_duration(fade_in_secs).min(fade_duration_limit_secs);
+            let loop_region_valid = loop_enabled && effective_loop_end > loop_start;
+            let initial_loop_wrap = loop_region_valid
+                && (loop_count == -1 || loop_count > 1)
+                && start_secs >= effective_loop_end;
+            let initial_loop_remaining = if !loop_region_valid {
+                0
+            } else if loop_count == -1 {
+                -1
+            } else {
+                loop_count
+                    .max(1)
+                    .saturating_sub(if initial_loop_wrap { 1 } else { 0 })
+                    .max(1)
+            };
+            let loop_runtime_active =
+                loop_region_valid && (initial_loop_remaining == -1 || initial_loop_remaining > 1);
+            let fade_duration_limit_secs =
+                playback_fade_duration_limit_secs(start_secs, effective_end);
+            let mut requested_fade_in_secs = sanitize_playback_fade_duration(fade_in_secs);
+            let requested_fade_out_secs = sanitize_playback_fade_duration(fade_out_secs);
+            let mut effective_fade_in_secs = requested_fade_in_secs.min(fade_duration_limit_secs);
             if replacing_existing && effective_fade_in_secs > 0.0 {
                 effective_fade_in_secs = effective_fade_in_secs
                     .max(0.02)
                     .min(fade_duration_limit_secs);
+                requested_fade_in_secs = effective_fade_in_secs;
             }
-            let fade_out_secs =
-                sanitize_playback_fade_duration(fade_out_secs).min(fade_duration_limit_secs);
+            let fade_out_secs = requested_fade_out_secs.min(fade_duration_limit_secs);
 
             let uses_global_default = output_device.is_none();
             let device_name = output_device.unwrap_or_else(|| default_device_name.to_string());
@@ -9350,20 +10167,20 @@ fn handle_command(
             let prefetch_underrun_frame_count = Arc::new(AtomicU64::new(0));
             let loops_remaining_state = Arc::new(AtomicI32::new(loop_count));
             let loop_iterations = Arc::new(AtomicU64::new(0));
-            let render_loop_iterations = Arc::new(AtomicU64::new(0));
+            let render_loop_iterations = Arc::new(AtomicU64::new(u64::from(initial_loop_wrap)));
             let render_loop_boundary_frame = Arc::new(AtomicU64::new(0));
             let render_loop_boundary_position_bits =
-                Arc::new(AtomicU64::new(start_secs.max(0.0).to_bits()));
+                Arc::new(AtomicU64::new(if initial_loop_wrap {
+                    loop_start.to_bits()
+                } else {
+                    start_secs.max(0.0).to_bits()
+                }));
             let render_loop_boundary_endpoint_frame = Arc::new(AtomicU64::new(u64::MAX));
             let loop_pcm_capture = Arc::new(LoopPcmCapture::new());
             let render_loop_fingerprint = Arc::new(AtomicU64::new(0));
             let render_loop_fingerprint_iteration = Arc::new(AtomicU64::new(0));
             let playback_elapsed_frames = Arc::new(AtomicU64::new(0));
-            let render_loop_remaining_state = Arc::new(AtomicI32::new(if loop_runtime_active {
-                loop_count
-            } else {
-                0
-            }));
+            let render_loop_remaining_state = Arc::new(AtomicI32::new(initial_loop_remaining));
             let stop_fade = StopFadeControl::new();
             let sparse_key = sparse_runtime_contract::CueKey {
                 id: sparse_runtime_contract::CueId(Uuid::new_v4().as_u128()),
@@ -9388,6 +10205,7 @@ fn handle_command(
                     &file,
                     start_secs,
                     initial_volume,
+                    false,
                     loop_enabled,
                     loop_start,
                     effective_loop_end,
@@ -9436,6 +10254,7 @@ fn handle_command(
                         generation,
                         position_secs: start_secs,
                         state: CueState::Error(message),
+                        loop_repeats_remaining: None,
                     });
                     return;
                 }
@@ -9452,6 +10271,7 @@ fn handle_command(
                             generation,
                             position_secs: start_secs,
                             state: CueState::Error(message),
+                            loop_repeats_remaining: None,
                         });
                         return;
                     }
@@ -9466,6 +10286,7 @@ fn handle_command(
                     &file,
                     start_secs,
                     initial_volume,
+                    false,
                     loop_enabled,
                     loop_start,
                     effective_loop_end,
@@ -9501,9 +10322,10 @@ fn handle_command(
                     start_frame_observed.clone(),
                 );
                 drop(pump_during_prefetch);
-                legacy_result.map(|(sink, rate)| (CuePlaybackSink::Legacy(sink), rate))
+                legacy_result
+                    .map(|(sink, rate, control)| (CuePlaybackSink::Legacy(sink), rate, control))
             };
-            let Some((sink, source_sample_rate)) = sink_result else {
+            let Some((sink, source_sample_rate, loop_update_control)) = sink_result else {
                 warn!("Cannot open audio file for playback: {:?}", file);
                 return;
             };
@@ -9513,6 +10335,12 @@ fn handle_command(
                 prepare_started.elapsed().as_secs_f64() * 1000.0,
                 device_name
             );
+
+            // PlayBatch stages all of its Cues behind a shared launch gate and
+            // performs this transition only after the complete batch commits.
+            if scheduled_start_gate.is_none() {
+                pause_existing_endpoint_cues_for_new_play(&device_name, streams, players);
+            }
 
             players.push(ActivePlayer {
                 id,
@@ -9539,6 +10367,8 @@ fn handle_command(
                 automation_update_rx,
                 fade_in_secs: effective_fade_in_secs,
                 fade_out_secs,
+                requested_fade_in_secs,
+                requested_fade_out_secs,
                 fade_duration_limit_secs,
                 fade_curve,
                 custom_fade_points,
@@ -9554,10 +10384,26 @@ fn handle_command(
                 loop_runtime_active,
                 loop_start,
                 loop_end: effective_loop_end,
+                requested_loop_config: LoopConfigSnapshot {
+                    enabled: loop_enabled,
+                    start_secs: loop_start,
+                    end_secs: effective_loop_end,
+                    count: loop_count,
+                },
+                loop_update_control,
                 loops_remaining: loops_remaining_state,
                 loop_iterations,
                 last_reported_loop_iterations: 0,
                 render_loop_iterations,
+                applied_loop_count: if loop_region_valid {
+                    if loop_count == -1 {
+                        -1
+                    } else {
+                        loop_count.max(1)
+                    }
+                } else {
+                    0
+                },
                 last_reported_render_loop_iterations: 0,
                 render_loop_boundary_frame,
                 render_loop_boundary_position_bits,
@@ -9568,6 +10414,7 @@ fn handle_command(
                 loop_pcm_capture,
                 last_reported_loop_pcm_capture_iteration: 0,
                 playback_elapsed_frames,
+                fade_in_start_elapsed_frame: 0,
                 render_loop_remaining_state,
                 source_sample_rate,
                 paused_at: None,
@@ -9593,6 +10440,7 @@ fn handle_command(
                     generation: player.generation,
                     position_secs: player.current_pos(),
                     state: CueState::Stopped,
+                    loop_repeats_remaining: None,
                 });
                 player.stopping = true;
                 if player_is_paused(streams, player) {
@@ -9604,6 +10452,7 @@ fn handle_command(
                     player.stop_fade.request();
                 }
             }
+            release_idle_transport_gates(streams, players);
         }
 
         AudioCommand::StopTimed {
@@ -9622,6 +10471,7 @@ fn handle_command(
                         generation: player.generation,
                         position_secs: player.current_pos(),
                         state: CueState::Stopped,
+                        loop_repeats_remaining: None,
                     });
                     player.stopping = true;
                     if player_is_paused(streams, player) {
@@ -9641,6 +10491,7 @@ fn handle_command(
                 "STOP_LATENCY: request_id={}, cue_id={}, stage=stop_fade_requested, request_to_engine_us={}, matching_players={}, fade_ms={:.2}",
                 request_id, id, elapsed_us, matching_players, STOP_DECLICK_FADE_MS
             );
+            release_idle_transport_gates(streams, players);
         }
 
         AudioCommand::StopAllTimed {
@@ -9657,6 +10508,7 @@ fn handle_command(
                         generation: player.generation,
                         position_secs: player.current_pos(),
                         state: CueState::Stopped,
+                        loop_repeats_remaining: None,
                     });
                     player.stopping = true;
                     if player_is_paused(streams, player) {
@@ -9672,6 +10524,7 @@ fn handle_command(
                     requested_at,
                 });
             }
+            release_all_transport_gates(streams);
             info!(
                 "STOP_LATENCY: request_id={}, scope=all, stage=stop_fade_requested, request_to_engine_us={}, matching_players={}, fade_ms={:.2}",
                 request_id, elapsed_us, stopped, STOP_DECLICK_FADE_MS
@@ -9688,6 +10541,7 @@ fn handle_command(
                     generation: player.generation,
                     position_secs: player.current_pos(),
                     state: CueState::Stopped,
+                    loop_repeats_remaining: None,
                 });
                 player.stopping = true;
                 if player_is_paused(streams, player) {
@@ -9697,6 +10551,7 @@ fn handle_command(
                     player.stop_fade.request();
                 }
             }
+            release_all_transport_gates(streams);
         }
 
         AudioCommand::Pause(id) => {
@@ -9717,6 +10572,7 @@ fn handle_command(
                 .rev()
                 .find(|player| player.id == id && !player.stopping)
             {
+                player.apply_rendered_loop_updates();
                 let min_position = player.start_secs.max(0.0);
                 let max_position = if player.end_secs > 0.0 {
                     (player.end_secs - 0.01).max(min_position)
@@ -9724,6 +10580,7 @@ fn handle_command(
                     f64::MAX
                 };
                 let position = position_secs.clamp(min_position, max_position);
+                let was_individually_paused = player_is_individually_paused(player);
                 let was_sparse_sink = player.sink.sparse_key().is_some();
                 // Retire the previous Sparse source before adding the new
                 // seek-position source. Runtime Cue IDs are unique per source
@@ -9757,9 +10614,56 @@ fn handle_command(
                 // Use the loop count at the audible render position, not the
                 // producer's read-ahead count, which can be up to the prefetch
                 // queue ahead of what the operator has actually heard.
-                let loops_remaining_for_seek = Arc::new(AtomicI32::new(
-                    player.render_loop_remaining_state.load(Ordering::Acquire),
-                ));
+                let requested_loop = player.requested_loop_config;
+                let loop_enabled_for_seek =
+                    requested_loop.enabled && requested_loop.end_secs > requested_loop.start_secs;
+                let rendered_loops_remaining =
+                    player.render_loop_remaining_state.load(Ordering::Acquire);
+                let completed_loops = if loop_enabled_for_seek {
+                    completed_loop_passes_from_render_state(
+                        player.applied_loop_count,
+                        rendered_loops_remaining,
+                    )
+                } else {
+                    0
+                };
+                let loops_remaining_at_seek = if !loop_enabled_for_seek {
+                    0
+                } else if requested_loop.count == -1 {
+                    -1
+                } else {
+                    requested_loop
+                        .count
+                        .max(1)
+                        .saturating_sub(completed_loops.min(i32::MAX as u64) as i32)
+                        .max(1)
+                };
+                let initial_loop_wrap = loop_enabled_for_seek
+                    && (loops_remaining_at_seek == -1 || loops_remaining_at_seek > 1)
+                    && position >= requested_loop.end_secs;
+                let remaining_after_initial_boundary =
+                    if initial_loop_wrap && loops_remaining_at_seek != -1 {
+                        loops_remaining_at_seek - 1
+                    } else {
+                        loops_remaining_at_seek
+                    };
+                let loops_remaining_for_seek = Arc::new(AtomicI32::new(loops_remaining_at_seek));
+                let render_loop_remaining_for_seek =
+                    Arc::new(AtomicI32::new(remaining_after_initial_boundary));
+                let loop_iterations_for_seek = Arc::new(AtomicU64::new(completed_loops));
+                if initial_loop_wrap {
+                    player.render_loop_iterations.fetch_add(1, Ordering::AcqRel);
+                    player.render_loop_boundary_frame.store(
+                        player.playback_elapsed_frames.load(Ordering::Acquire),
+                        Ordering::Release,
+                    );
+                    player
+                        .render_loop_boundary_position_bits
+                        .store(requested_loop.start_secs.to_bits(), Ordering::Release);
+                }
+                // Keep elapsed playback time and audible loop history intact. Fade In
+                // continues unless the seek target is already beyond Loop End, in which
+                // case the new source performs an immediate wrap into a new pass.
                 let new_sparse_key = sparse_runtime_contract::CueKey {
                     id: sparse_runtime_contract::CueId(Uuid::new_v4().as_u128()),
                     generation: player.generation,
@@ -9775,13 +10679,14 @@ fn handle_command(
                         &player.file,
                         position,
                         player.current_volume,
-                        player.loop_enabled,
-                        player.loop_start,
-                        player.loop_end,
+                        true,
+                        loop_enabled_for_seek,
+                        requested_loop.start_secs,
+                        requested_loop.end_secs,
                         loops_remaining_for_seek.clone(),
-                        player.loop_iterations.clone(),
+                        loop_iterations_for_seek.clone(),
                         player.playback_elapsed_frames.clone(),
-                        player.render_loop_remaining_state.clone(),
+                        render_loop_remaining_for_seek.clone(),
                         stop_fade.clone(),
                         player.output_channels,
                         player.output_sample_rate,
@@ -9822,13 +10727,14 @@ fn handle_command(
                         &player.file,
                         position,
                         player.current_volume,
-                        player.loop_enabled,
-                        player.loop_start,
-                        player.loop_end,
+                        true,
+                        loop_enabled_for_seek,
+                        requested_loop.start_secs,
+                        requested_loop.end_secs,
                         loops_remaining_for_seek.clone(),
-                        player.loop_iterations.clone(),
+                        loop_iterations_for_seek.clone(),
                         player.playback_elapsed_frames.clone(),
-                        player.render_loop_remaining_state.clone(),
+                        render_loop_remaining_for_seek.clone(),
                         stop_fade.clone(),
                         player.output_channels,
                         player.output_sample_rate,
@@ -9857,18 +10763,43 @@ fn handle_command(
                         None,
                     );
                     drop(pump_during_prefetch);
-                    legacy_result.map(|(sink, rate)| (CuePlaybackSink::Legacy(sink), rate))
+                    legacy_result
+                        .map(|(sink, rate, control)| (CuePlaybackSink::Legacy(sink), rate, control))
                 };
-                if let Some((new_sink, source_sample_rate)) = new_sink_result {
-                    new_sink.pause();
+                if let Some((new_sink, source_sample_rate, loop_update_control)) = new_sink_result {
                     player.sink = new_sink;
                     player.loops_remaining = loops_remaining_for_seek;
+                    player.loop_iterations = loop_iterations_for_seek;
+                    player.last_reported_loop_iterations = completed_loops;
+                    player.render_loop_remaining_state = render_loop_remaining_for_seek;
+                    player.loop_update_control = loop_update_control;
+                    player.loop_enabled = loop_enabled_for_seek;
+                    player.applied_loop_count = if loop_enabled_for_seek {
+                        requested_loop.count
+                    } else {
+                        0
+                    };
+                    player.loop_start = requested_loop.start_secs;
+                    player.loop_end = requested_loop.end_secs;
+                    player.loop_runtime_active = loop_enabled_for_seek
+                        && (remaining_after_initial_boundary == -1
+                            || remaining_after_initial_boundary > 1);
+                    player.fade_duration_limit_secs =
+                        playback_fade_duration_limit_secs(player.start_secs, player.end_secs);
+                    player.fade_in_secs = player
+                        .requested_fade_in_secs
+                        .min(player.fade_duration_limit_secs);
+                    player.fade_out_secs = player
+                        .requested_fade_out_secs
+                        .min(player.fade_duration_limit_secs);
                     player.source_sample_rate = source_sample_rate;
                     player.stop_fade = stop_fade;
                     player.stopping = false;
                     player.pending_stop_completions.clear();
-                    player.paused_at = Some(position);
-                    player.dynamic_fade = None;
+                    player.paused_at = was_individually_paused.then_some(position);
+                    // Publish the requested playhead before a playing sink is released.
+                    atomic_store_f64(&player.position_state, position);
+                    restore_seek_sink_transport(&player.sink, was_individually_paused);
                 } else if was_sparse_sink {
                     let message = format!(
                         "Sparse Runtime: could not prepare Cue {} at {:.3}s during Seek",
@@ -9881,10 +10812,103 @@ fn handle_command(
                         generation: player.generation,
                         position_secs: position,
                         state: CueState::Error(message),
+                        loop_repeats_remaining: None,
                     });
                 } else {
                     warn!("Could not seek audio cue {} to {:.3}s", id, position);
                 }
+            }
+        }
+
+        AudioCommand::SetCueRegion {
+            id,
+            start_secs,
+            end_secs,
+            seek_to_start,
+        } => {
+            let seek_target = if let Some(player) = players
+                .iter_mut()
+                .rev()
+                .find(|player| player.id == id && !player.stopping)
+            {
+                player.apply_rendered_loop_updates();
+                let current_position = player.current_pos();
+                let new_end_secs = if end_secs.is_finite() && end_secs > 0.0 {
+                    end_secs
+                } else {
+                    0.0
+                };
+                let mut new_start_secs = if start_secs.is_finite() {
+                    start_secs.max(0.0)
+                } else {
+                    player.start_secs
+                };
+                if new_end_secs > 0.0 {
+                    new_start_secs = new_start_secs.min(new_end_secs);
+                }
+
+                let start_moved_ahead = cue_region_update_requires_seek(
+                    seek_to_start,
+                    new_start_secs,
+                    current_position,
+                );
+                let previous_start_secs = player.start_secs;
+                let previous_end_secs = player.end_secs;
+
+                player.start_secs = new_start_secs;
+                player.end_secs = new_end_secs;
+                player.fade_duration_limit_secs =
+                    playback_fade_duration_limit_secs(new_start_secs, new_end_secs);
+                player.fade_in_secs = player
+                    .requested_fade_in_secs
+                    .min(player.fade_duration_limit_secs);
+                player.fade_out_secs = player
+                    .requested_fade_out_secs
+                    .min(player.fade_duration_limit_secs);
+
+                let seek_target = if start_moved_ahead {
+                    // Start moved beyond the audible playhead. Reposition using
+                    // the existing Seek path, but begin a fresh Fade In epoch.
+                    player.fade_in_start_elapsed_frame =
+                        player.playback_elapsed_frames.load(Ordering::Acquire);
+                    Some(new_start_secs)
+                } else {
+                    None
+                };
+
+                info!(
+                    "AUDIO_CUE_REGION_UPDATED: cue_id={}, start={:.6}->{:.6}, end={:.6}->{:.6}, seek_requested={}, seek_to={:?}",
+                    id,
+                    previous_start_secs,
+                    new_start_secs,
+                    previous_end_secs,
+                    new_end_secs,
+                    seek_to_start,
+                    seek_target
+                );
+                seek_target
+            } else {
+                None
+            };
+
+            if let Some(position_secs) = seek_target {
+                handle_command(
+                    AudioCommand::Seek { id, position_secs },
+                    backend,
+                    playback_engine,
+                    players,
+                    streams,
+                    context,
+                    default_device_name,
+                    output_settings_by_device,
+                    output_peak_meter,
+                    performance,
+                    test_generation,
+                    pos_tx,
+                    scheduled_start_gate.clone(),
+                    launch_transaction_id,
+                    retired_automation_points_tx,
+                );
             }
         }
 
@@ -9893,26 +10917,33 @@ fn handle_command(
             // boundary. Do not call Sink::pause() sequentially for those Cue:
             // the native callback could run between calls and create phase drift.
             for (device_name, output) in streams.iter_mut() {
-                if let Some(gate) = &output.transport_paused {
-                    let frame = output.sample_frame_clock.load(Ordering::Acquire);
-                    gate.store(true, Ordering::Release);
+                let Some(gate) = &output.transport_paused else {
+                    continue;
+                };
+                let active_cues = players
+                    .iter()
+                    .filter(|player| {
+                        player.output_device.as_str() == device_name.as_str() && !player.stopping
+                    })
+                    .count();
+                let paused = set_transport_gate_for_pause_all(gate, active_cues);
+                let frame = output.sample_frame_clock.load(Ordering::Acquire);
+                if paused {
                     info!(
                         "AUDIO_TRANSPORT_PAUSE_ALL: endpoint='{}', endpoint_frame={}, active_cues={}",
-                        device_name,
-                        frame,
-                        players
-                            .iter()
-                            .filter(
-                                |player| player.output_device.as_str() == device_name.as_str()
-                                    && !player.stopping
-                            )
-                            .count()
+                        device_name, frame, active_cues
+                    );
+                } else {
+                    info!(
+                        "AUDIO_TRANSPORT_PAUSE_ALL_SKIPPED: endpoint='{}', endpoint_frame={}, active_cues=0",
+                        device_name, frame
                     );
                 }
             }
 
             // DirectSound uses a queued-output path without a CPAL callback
-            // gate. Keep its existing per-Sink pause behavior for now.
+            // gate. Keep its existing per-Sink pause behavior. CPAL Cues are
+            // skipped only while their endpoint gate is actually closed.
             for player in players.iter_mut().filter(|player| !player.stopping) {
                 if player_output_is_globally_paused(streams, player) {
                     continue;
@@ -10060,12 +11091,44 @@ fn handle_command(
                 // The render loop evaluates the new envelopes against the
                 // current playhead on its next tick. No gain snapshot or rebase
                 // is needed: the active position is the source of truth.
-                player.fade_in_secs = sanitize_playback_fade_duration(fade_in_secs)
+                player.requested_fade_in_secs = sanitize_playback_fade_duration(fade_in_secs);
+                player.requested_fade_out_secs = sanitize_playback_fade_duration(fade_out_secs);
+                player.fade_in_secs = player
+                    .requested_fade_in_secs
                     .min(player.fade_duration_limit_secs);
-                player.fade_out_secs = sanitize_playback_fade_duration(fade_out_secs)
+                player.fade_out_secs = player
+                    .requested_fade_out_secs
                     .min(player.fade_duration_limit_secs);
                 player.fade_curve = fade_curve;
                 player.custom_fade_points = custom_fade_points;
+            }
+        }
+
+        AudioCommand::SetLoop {
+            id,
+            enabled,
+            start_secs,
+            end_secs,
+            count,
+        } => {
+            if let Some(player) = players
+                .iter_mut()
+                .rev()
+                .find(|player| player.id == id && !player.stopping)
+            {
+                let start_secs = start_secs.max(0.0);
+                let end_secs = end_secs.max(0.0);
+                let config = LoopConfigSnapshot {
+                    enabled: enabled && end_secs > start_secs,
+                    start_secs,
+                    end_secs,
+                    count: if count == -1 { -1 } else { count.max(1) },
+                };
+                player.requested_loop_config = config;
+                // The producer appends the new Loop timeline at the end of its
+                // already-decoded input buffer. Existing PCM remains valid and
+                // the render side switches Fade/count state at that segment.
+                player.loop_update_control.submit(config);
             }
         }
 
@@ -10388,72 +11451,249 @@ mod playback_fade_envelope_tests {
     }
 
     #[test]
-    fn loop_fade_in_elapsed_restarts_at_each_rendered_boundary() {
-        let before_wrap = playback_fade_elapsed_secs(true, 480_000, 0, 0, 48_000);
-        let after_wrap = playback_fade_elapsed_secs(true, 490_000, 1, 480_000, 48_000);
+    fn fade_in_elapsed_is_monotonic_across_loop_boundaries() {
+        let before_wrap = playback_fade_elapsed_secs(480_000, 48_000);
+        let after_wrap = playback_fade_elapsed_secs(490_000, 48_000);
         assert!((before_wrap - 10.0).abs() < 0.0001);
-        assert!((after_wrap - (10_000.0 / 48_000.0)).abs() < 0.0001);
+        assert!((after_wrap - (490_000.0 / 48_000.0)).abs() < 0.0001);
+        assert!(after_wrap > before_wrap);
     }
 
     #[test]
-    fn playback_fade_out_runs_at_every_infinite_loop_boundary() {
+    fn infinite_loop_has_no_automatic_cue_end_for_playback_fade_out() {
         assert_eq!(
-            playback_fade_out_boundary_secs(true, -1, 20.0, 20.0),
-            Some(20.0)
+            playback_fade_out_remaining_secs(true, -1, 10.0, 20.0, 5.0, 20.0),
+            None
         );
+        // Even when Cue End coincides with Loop End, an infinite Loop has no
+        // final pass at which the Cue-level Fade Out can complete.
         assert_eq!(
-            playback_fade_out_boundary_secs(true, 3, 20.0, 20.0),
-            Some(20.0)
-        );
-        assert_eq!(
-            playback_fade_out_boundary_secs(true, 2, 20.0, 20.0),
-            Some(20.0)
-        );
-    }
-
-    #[test]
-    fn final_finite_loop_pass_includes_a_tail_after_the_loop_region() {
-        assert_eq!(
-            playback_fade_out_boundary_secs(true, 2, 30.0, 20.0),
-            Some(20.0)
-        );
-        assert_eq!(
-            playback_fade_out_boundary_secs(true, 1, 30.0, 20.0),
-            Some(30.0)
+            playback_fade_out_remaining_secs(true, -1, 19.0, 20.0, 5.0, 20.0),
+            None
         );
     }
 
     #[test]
-    fn playback_fade_out_uses_earlier_explicit_end_before_loop_end() {
+    fn finite_loop_fade_out_counts_all_remaining_passes_and_final_tail() {
+        let before_wrap = playback_fade_out_remaining_secs(true, 3, 19.9, 30.0, 5.0, 20.0).unwrap();
+        let after_wrap = playback_fade_out_remaining_secs(true, 2, 5.0, 30.0, 5.0, 20.0).unwrap();
+        let final_pass = playback_fade_out_remaining_secs(false, 1, 5.0, 30.0, 5.0, 20.0).unwrap();
+
+        assert!((before_wrap - 40.1).abs() < 0.0001);
+        assert!((after_wrap - 40.0).abs() < 0.0001);
+        assert!((final_pass - 25.0).abs() < 0.0001);
+        assert!((before_wrap - after_wrap - 0.1).abs() < 0.0001);
+    }
+
+    #[test]
+    fn finite_loop_fade_out_is_continuous_when_loop_end_is_cue_end() {
+        let before_wrap = playback_fade_out_remaining_secs(true, 3, 19.9, 20.0, 5.0, 20.0).unwrap();
+        let after_wrap = playback_fade_out_remaining_secs(true, 2, 5.0, 20.0, 5.0, 20.0).unwrap();
+        assert!((before_wrap - 30.1).abs() < 0.0001);
+        assert!((after_wrap - 30.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn finite_loop_fade_out_shortens_only_the_final_pass_at_cue_end() {
+        let first_pass = playback_fade_out_remaining_secs(true, 3, 19.9, 12.0, 5.0, 20.0).unwrap();
+        let second_pass = playback_fade_out_remaining_secs(true, 2, 5.0, 12.0, 5.0, 20.0).unwrap();
+        let final_pass = playback_fade_out_remaining_secs(true, 1, 11.9, 12.0, 5.0, 20.0).unwrap();
+
+        assert!((first_pass - 22.1).abs() < 0.0001);
+        assert!((second_pass - 22.0).abs() < 0.0001);
+        assert!((final_pass - 0.1).abs() < 0.0001);
+    }
+
+    #[test]
+    fn cue_end_inside_loop_stops_only_on_the_final_finite_pass() {
+        assert!(!cue_end_should_stop(12.0, 12.0, true, 3, 5.0, 20.0));
+        assert!(!cue_end_should_stop(12.0, 12.0, true, 2, 5.0, 20.0));
+        assert!(cue_end_should_stop(12.0, 12.0, true, 1, 5.0, 20.0));
+    }
+
+    #[test]
+    fn cue_end_inside_infinite_loop_does_not_stop_automatically() {
+        assert!(!cue_end_should_stop(12.0, 12.0, true, -1, 5.0, 20.0));
         assert_eq!(
-            playback_fade_out_boundary_secs(true, -1, 10.0, 20.0),
-            Some(10.0)
+            playback_fade_out_remaining_secs(true, -1, 11.0, 12.0, 5.0, 20.0),
+            None
         );
+    }
+
+    #[test]
+    fn cue_end_before_loop_start_is_not_deferred_by_loop() {
+        assert!(cue_end_should_stop(4.0, 4.0, true, 3, 5.0, 20.0));
+        assert_eq!(
+            playback_fade_out_remaining_secs(true, -1, 3.0, 4.0, 5.0, 20.0),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn cue_end_at_loop_end_waits_for_the_final_pass() {
+        assert!(!cue_end_should_stop(20.0, 20.0, true, 2, 5.0, 20.0));
+        assert!(cue_end_should_stop(20.0, 20.0, true, 1, 5.0, 20.0));
+    }
+
+    #[test]
+    fn seek_preserves_rendered_remaining_count_after_infinite_to_finite_change() {
+        assert_eq!(completed_loop_passes_from_render_state(-1, -1), 0);
+        assert_eq!(completed_loop_passes_from_render_state(10, 10), 0);
+        assert_eq!(completed_loop_passes_from_render_state(10, 7), 3);
+        assert_eq!(completed_loop_passes_from_render_state(10, 1), 9);
+        assert_eq!(completed_loop_passes_from_render_state(0, 0), 0);
+    }
+
+    #[test]
+    fn cue_start_only_seeks_when_moved_ahead_of_the_audible_playhead() {
+        assert!(cue_start_requires_seek(10.0, 9.0));
+        assert!(!cue_start_requires_seek(10.0, 10.0));
+        assert!(!cue_start_requires_seek(9.0, 10.0));
+        assert!(!cue_start_requires_seek(f64::NAN, 10.0));
+    }
+
+    #[test]
+    fn live_start_drag_defers_seek_until_the_edit_is_committed() {
+        assert!(!cue_region_update_requires_seek(false, 12.0, 5.0));
+        assert!(cue_region_update_requires_seek(true, 12.0, 5.0));
+        assert!(!cue_region_update_requires_seek(true, 4.0, 5.0));
     }
 
     #[test]
     fn playback_fade_out_without_loop_uses_cue_end() {
         assert_eq!(
-            playback_fade_out_boundary_secs(false, 0, 20.0, 20.0),
-            Some(20.0)
+            playback_fade_out_remaining_secs(false, 0, 15.0, 20.0, 5.0, 20.0),
+            Some(5.0)
         );
-        assert_eq!(playback_fade_out_boundary_secs(false, 0, 0.0, 20.0), None);
+        assert_eq!(
+            playback_fade_out_remaining_secs(false, 0, 15.0, 0.0, 5.0, 20.0),
+            None
+        );
     }
 
     #[test]
-    fn playback_fade_duration_is_limited_to_the_shortest_loop_pass() {
-        assert!(
-            (playback_fade_duration_limit_secs(0.0, 20.0, false, 0.0, 20.0) - 20.0).abs() < 0.0001
+    fn playback_fade_duration_is_limited_only_by_cue_span() {
+        assert!((playback_fade_duration_limit_secs(0.0, 20.0) - 20.0).abs() < 0.0001);
+        assert!((playback_fade_duration_limit_secs(10.0, 20.0) - 10.0).abs() < 0.0001);
+        assert!((playback_fade_duration_limit_secs(0.0, 0.0) - 60.0).abs() < 0.0001);
+    }
+}
+
+#[cfg(test)]
+mod seek_transport_tests {
+    use super::*;
+
+    fn sparse_sink_paused() -> CuePlaybackSink {
+        let control = sparse_runtime_control::SparseCueControlHandle::new();
+        control.pause();
+        CuePlaybackSink::Sparse {
+            control,
+            key: sparse_runtime_contract::CueKey {
+                id: sparse_runtime_contract::CueId(1),
+                generation: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn legacy_seek_resumes_a_previously_playing_cue() {
+        let (player, _queue_source) = rodio::Player::new();
+        player.pause(); // Seek sinks are prepared paused until state is restored.
+        let sink = CuePlaybackSink::Legacy(player);
+
+        restore_seek_sink_transport(&sink, false);
+
+        assert!(!sink.is_paused());
+    }
+
+    #[test]
+    fn legacy_seek_keeps_a_previously_paused_cue_paused() {
+        let (player, _queue_source) = rodio::Player::new();
+        player.pause();
+        let sink = CuePlaybackSink::Legacy(player);
+
+        restore_seek_sink_transport(&sink, true);
+
+        assert!(sink.is_paused());
+    }
+
+    #[test]
+    fn sparse_seek_resumes_a_previously_playing_cue() {
+        let sink = sparse_sink_paused();
+
+        restore_seek_sink_transport(&sink, false);
+
+        assert!(!sink.is_paused());
+    }
+
+    #[test]
+    fn sparse_seek_keeps_a_previously_paused_cue_paused() {
+        let sink = sparse_sink_paused();
+
+        restore_seek_sink_transport(&sink, true);
+
+        assert!(sink.is_paused());
+    }
+
+    #[test]
+    fn pause_all_does_not_close_an_endpoint_gate_without_active_cues() {
+        let gate = AtomicBool::new(false);
+
+        assert!(!set_transport_gate_for_pause_all(&gate, 0));
+        assert!(!gate.load(Ordering::Acquire));
+
+        assert!(set_transport_gate_for_pause_all(&gate, 1));
+        assert!(gate.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_new_cue_releases_pause_all_only_after_existing_cues_are_paused() {
+        let gate = AtomicBool::new(true);
+        let existing_cue_paused = AtomicBool::new(false);
+
+        let released = release_transport_gate_after_pausing_existing(&gate, || {
+            assert!(gate.load(Ordering::Acquire));
+            existing_cue_paused.store(true, Ordering::Release);
+        });
+
+        assert!(released);
+        assert!(existing_cue_paused.load(Ordering::Acquire));
+        assert!(!gate.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn releasing_a_gate_for_a_new_cue_is_a_noop_when_pause_all_is_not_active() {
+        let gate = AtomicBool::new(false);
+        let pause_callback_called = AtomicBool::new(false);
+
+        let released = release_transport_gate_after_pausing_existing(&gate, || {
+            pause_callback_called.store(true, Ordering::Release);
+        });
+
+        assert!(!released);
+        assert!(!pause_callback_called.load(Ordering::Acquire));
+        assert!(!gate.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn resuming_a_seeked_cue_does_not_release_the_endpoint_pause_all_gate() {
+        use rodio::buffer::SamplesBuffer;
+        use std::num::{NonZeroU16, NonZeroU32};
+
+        let endpoint_paused = Arc::new(AtomicBool::new(true));
+        let source = SamplesBuffer::new(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU32::new(48_000).unwrap(),
+            vec![0.25_f32, 0.5],
         );
-        assert!(
-            (playback_fade_duration_limit_secs(0.0, 20.0, true, 0.0, 20.0) - 20.0).abs() < 0.0001
-        );
-        assert!(
-            (playback_fade_duration_limit_secs(0.0, 20.0, true, 5.0, 20.0) - 15.0).abs() < 0.0001
-        );
-        assert!(
-            (playback_fade_duration_limit_secs(10.0, 20.0, true, 5.0, 20.0) - 10.0).abs() < 0.0001
-        );
+        let mut endpoint_source = OutputTransportGateSource::new(source, endpoint_paused.clone());
+        let sink = sparse_sink_paused();
+
+        restore_seek_sink_transport(&sink, false);
+
+        assert!(!sink.is_paused());
+        assert_eq!(endpoint_source.next(), Some(0.0));
+        assert!(endpoint_paused.load(Ordering::Acquire));
     }
 }
 
@@ -10468,13 +11708,29 @@ mod channel_router_tests {
     {
         let source_channels = source.channels().get() as usize;
         let source_sample_rate = source.sample_rate().get();
+        let loops_remaining = Arc::new(AtomicI32::new(0));
+        let loop_iterations = Arc::new(AtomicU64::new(0));
+        let looping = LoopingSource::new(
+            source,
+            0.0,
+            0.0,
+            0.0,
+            false,
+            loops_remaining,
+            loop_iterations,
+            "test source".to_string(),
+        );
+        let loop_timeline = looping
+            .timeline
+            .clone()
+            .expect("LoopingSource always initializes its timeline");
         let decoded = DecodedCueSource {
-            source: Box::new(source),
+            source: LiveLoopSourceBox(Box::new(looping)),
             source_channels,
             source_sample_rate,
-            loop_timeline: None,
+            loop_timeline: Some(loop_timeline),
             producer_loop_remaining_state: Arc::new(AtomicI32::new(0)),
-            loop_source_active: false,
+            loop_source_wrapped: true,
         };
         let (_automation_updates_tx, automation_updates) = unbounded();
         let (retired_automation_points_tx, retired_automation_points_rx) = unbounded();
@@ -10701,6 +11957,20 @@ mod channel_router_tests {
             Arc::new(AtomicI32::new(0)),
             Arc::new(AtomicI32::new(0)),
             Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            LoopUpdateMailbox::new(),
+            {
+                let (result_tx, _result_rx) = unbounded();
+                result_tx
+            },
+            |_, request| LoopUpdateApplied {
+                revision: request.revision,
+                enabled: request.enabled,
+                start_secs: request.start_secs,
+                end_secs: request.end_secs,
+                count: request.count,
+            },
+            Arc::new(AtomicU64::new(0)),
             false,
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
@@ -10745,6 +12015,7 @@ mod channel_router_tests {
             underrun_count: underruns.clone(),
             playback_elapsed_frames: playback_elapsed_frames.clone(),
             render_loop_remaining_state: Arc::new(AtomicI32::new(-1)),
+            render_loop_revision_state: Arc::new(AtomicU64::new(0)),
             underrun_frame_count: underrun_frames.clone(),
             underrun_silence_samples_remaining: 0,
             underrun_active: false,
@@ -10780,9 +12051,11 @@ mod channel_router_tests {
                 samples: vec![0.25, -0.25],
                 frame_end_positions: vec![1.0_f64.to_bits()],
                 frame_loop_remaining: vec![-1],
+                frame_loop_revision: vec![0],
                 start_position_bits: 0.0_f64.to_bits(),
                 end_position_bits: 1.0_f64.to_bits(),
                 start_loop_remaining: -1,
+                start_loop_revision: 0,
                 eof: true,
             })
             .is_ok());
@@ -10806,9 +12079,11 @@ mod channel_router_tests {
                 samples: vec![0.1, -0.1],
                 frame_end_positions: vec![10.0_f64.to_bits()],
                 frame_loop_remaining: vec![-1],
+                frame_loop_revision: vec![0],
                 start_position_bits: 9.9_f64.to_bits(),
                 end_position_bits: 10.0_f64.to_bits(),
                 start_loop_remaining: -1,
+                start_loop_revision: 0,
                 eof: false,
             })
             .is_ok());
@@ -10823,10 +12098,12 @@ mod channel_router_tests {
                 samples: loop_samples.clone(),
                 frame_end_positions: loop_frame_end_positions,
                 frame_loop_remaining: vec![-1; PCM_LOOP_FINGERPRINT_FRAMES],
+                frame_loop_revision: vec![0; PCM_LOOP_FINGERPRINT_FRAMES],
                 start_position_bits: 5.0_f64.to_bits(),
                 end_position_bits: (5.0_f64 + PCM_LOOP_FINGERPRINT_FRAMES as f64 / 48_000.0)
                     .to_bits(),
                 start_loop_remaining: -1,
+                start_loop_revision: 0,
                 eof: false,
             })
             .is_ok());
@@ -10853,6 +12130,7 @@ mod channel_router_tests {
             underrun_count: Arc::new(AtomicU64::new(0)),
             playback_elapsed_frames: playback_elapsed_frames.clone(),
             render_loop_remaining_state: Arc::new(AtomicI32::new(-1)),
+            render_loop_revision_state: Arc::new(AtomicU64::new(0)),
             underrun_frame_count: Arc::new(AtomicU64::new(0)),
             underrun_silence_samples_remaining: 0,
             underrun_active: false,
@@ -12104,6 +13382,516 @@ mod time_pitch_tests {
         assert!((atomic_load_f64(&position) - expected_position).abs() < 1e-9);
     }
 
+    struct SeekableTestSource {
+        samples: Vec<f32>,
+        position: usize,
+    }
+
+    impl Iterator for SeekableTestSource {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let sample = self.samples.get(self.position).copied()?;
+            self.position += 1;
+            Some(sample)
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            let remaining = self.samples.len().saturating_sub(self.position);
+            (remaining, Some(remaining))
+        }
+    }
+
+    impl Source for SeekableTestSource {
+        fn current_span_len(&self) -> Option<usize> {
+            Some(self.samples.len().saturating_sub(self.position))
+        }
+
+        fn channels(&self) -> std::num::NonZeroU16 {
+            std::num::NonZeroU16::new(1).unwrap()
+        }
+
+        fn sample_rate(&self) -> std::num::NonZeroU32 {
+            std::num::NonZeroU32::new(1).unwrap()
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            Some(Duration::from_secs(self.samples.len() as u64))
+        }
+
+        fn try_seek(&mut self, position: Duration) -> Result<(), rodio::source::SeekError> {
+            self.position = (position.as_secs_f64().round() as usize).min(self.samples.len());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn looping_source_emits_first_sample_from_custom_start_without_emitting_zero_origin() {
+        let loops_remaining = Arc::new(AtomicI32::new(2));
+        let loop_iterations = Arc::new(AtomicU64::new(0));
+        let source = SeekableTestSource {
+            samples: (0..12).map(|sample| sample as f32).collect(),
+            position: 0,
+        };
+        let mut looping = LoopingSource::new(
+            source,
+            5.0,
+            2.0,
+            10.0,
+            true,
+            loops_remaining,
+            loop_iterations,
+            "custom-start-initial-offset-test".to_string(),
+        );
+
+        assert_eq!(looping.next(), Some(5.0));
+        assert_eq!(looping.media_frame_position(), 6);
+    }
+
+    #[test]
+    fn live_loop_update_wraps_immediately_when_new_end_is_behind_decoder_position() {
+        let loops_remaining = Arc::new(AtomicI32::new(0));
+        let loop_iterations = Arc::new(AtomicU64::new(0));
+        let source = SeekableTestSource {
+            samples: (0..40).map(|sample| sample as f32).collect(),
+            position: 0,
+        };
+        let mut looping = LoopingSource::new(
+            source,
+            0.0,
+            0.0,
+            0.0,
+            false,
+            loops_remaining.clone(),
+            loop_iterations.clone(),
+            "live-loop-immediate-wrap-test".to_string(),
+        );
+        for _ in 0..25 {
+            let _ = looping.next().expect("source sample");
+        }
+        assert_eq!(looping.media_frame_position(), 25);
+
+        looping.apply_live_loop_update(&LoopTimelineSegment {
+            input_start_frame: 25,
+            media_start_frame: 25,
+            loop_start_frame: 5,
+            loop_end_frame: 20,
+            loop_enabled: true,
+            loop_active: true,
+            initial_loops_remaining: 5,
+            completed_loops_at_start: 0,
+            revision: 1,
+            failure: Arc::new(LoopSeekFailure {
+                input_frame: AtomicU64::new(u64::MAX),
+                media_frame: AtomicU64::new(0),
+            }),
+        });
+
+        assert_eq!(looping.next(), Some(5.0));
+        assert_eq!(loop_iterations.load(Ordering::Acquire), 1);
+        assert_eq!(loops_remaining.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn superseded_unconsumed_loop_wrap_does_not_consume_a_repeat() {
+        let loops_remaining = Arc::new(AtomicI32::new(0));
+        let loop_iterations = Arc::new(AtomicU64::new(0));
+        let source = SeekableTestSource {
+            samples: (0..40).map(|sample| sample as f32).collect(),
+            position: 0,
+        };
+        let mut looping = LoopingSource::new(
+            source,
+            0.0,
+            0.0,
+            0.0,
+            false,
+            loops_remaining.clone(),
+            loop_iterations.clone(),
+            "superseded-loop-test".to_string(),
+        );
+        for _ in 0..25 {
+            let _ = looping.next().expect("source sample");
+        }
+        assert_eq!(looping.media_frame_position(), 25);
+        assert_eq!(looping.completed_loop_count(), 0);
+
+        let first_edit = LoopTimelineSegment {
+            input_start_frame: 25,
+            media_start_frame: 25,
+            loop_start_frame: 5,
+            loop_end_frame: 20,
+            loop_enabled: true,
+            loop_active: true,
+            initial_loops_remaining: 5,
+            completed_loops_at_start: 0,
+            revision: 1,
+            failure: Arc::new(LoopSeekFailure {
+                input_frame: AtomicU64::new(u64::MAX),
+                media_frame: AtomicU64::new(0),
+            }),
+        };
+        looping.apply_live_loop_update(&first_edit);
+        assert_eq!(looping.completed_loop_count(), 0);
+
+        let second_edit = LoopTimelineSegment {
+            input_start_frame: 25,
+            media_start_frame: looping.media_frame_position(),
+            loop_start_frame: 5,
+            loop_end_frame: 30,
+            loop_enabled: true,
+            loop_active: true,
+            initial_loops_remaining: 5,
+            completed_loops_at_start: looping.completed_loop_count(),
+            revision: 2,
+            failure: Arc::new(LoopSeekFailure {
+                input_frame: AtomicU64::new(u64::MAX),
+                media_frame: AtomicU64::new(0),
+            }),
+        };
+        looping.apply_live_loop_update(&second_edit);
+
+        assert_eq!(looping.next(), Some(25.0));
+        assert_eq!(loop_iterations.load(Ordering::Acquire), 0);
+        assert_eq!(loops_remaining.load(Ordering::Acquire), 5);
+    }
+
+    #[test]
+    fn speed_pitch_live_loop_update_anchors_at_the_decoder_producer_position() {
+        let loops_remaining = Arc::new(AtomicI32::new(5));
+        let loop_iterations = Arc::new(AtomicU64::new(0));
+        let source = SeekableTestSource {
+            samples: (0..20).map(|sample| sample as f32).collect(),
+            position: 0,
+        };
+        let looping = LoopingSource::new(
+            source,
+            0.0,
+            2.0,
+            8.0,
+            true,
+            loops_remaining,
+            loop_iterations,
+            "speed-pitch-live-loop-test".to_string(),
+        );
+        let initial_timeline = looping.timeline.clone();
+        let position_state = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
+        let producer_remaining = Arc::new(AtomicI32::new(5));
+        let mut source = SpeedPitchSource::new_with_loop(
+            LiveLoopSourceBox(Box::new(looping)),
+            0.0,
+            Arc::new(RwLock::new(TimePitchSettings {
+                speed: 1.25,
+                ..TimePitchSettings::default()
+            })),
+            position_state,
+            initial_timeline,
+            producer_remaining.clone(),
+        );
+        source.fill_input_until(4);
+        assert_eq!(source.available_end_frame(), 4);
+
+        let applied = source.apply_live_loop_update(LoopUpdateRequest {
+            revision: 1,
+            enabled: true,
+            start_secs: 1.0,
+            end_secs: 6.0,
+            count: 5,
+        });
+
+        assert_eq!(applied.revision, 1);
+        assert_eq!(
+            source
+                .loop_timeline
+                .as_ref()
+                .unwrap()
+                .media_frame_at_input_frame(3.0),
+            3.0
+        );
+        assert_eq!(
+            source
+                .loop_timeline
+                .as_ref()
+                .unwrap()
+                .media_frame_at_input_frame(4.0),
+            4.0
+        );
+        assert_eq!(
+            source
+                .loop_timeline
+                .as_ref()
+                .unwrap()
+                .media_frame_at_input_frame(6.0),
+            1.0
+        );
+        assert_eq!(
+            source
+                .loop_timeline
+                .as_ref()
+                .unwrap()
+                .loops_remaining_at_input_frame(6.0),
+            4
+        );
+        assert_eq!(producer_remaining.load(Ordering::Acquire), 5);
+    }
+
+    #[test]
+    fn live_loop_update_in_passthrough_mode_anchors_after_emitted_frames() {
+        let loops_remaining = Arc::new(AtomicI32::new(5));
+        let loop_iterations = Arc::new(AtomicU64::new(0));
+        let looping = LoopingSource::new(
+            SeekableSamplesSource {
+                samples: (0..80).map(|sample| sample as f32).collect(),
+                position: 0,
+                channels: std::num::NonZeroU16::new(2).unwrap(),
+                sample_rate: std::num::NonZeroU32::new(1).unwrap(),
+            },
+            0.0,
+            0.0,
+            15.0,
+            true,
+            loops_remaining.clone(),
+            loop_iterations.clone(),
+            "passthrough-live-loop-anchor-test".to_string(),
+        );
+        let initial_timeline = looping.timeline.clone();
+        let position_state = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
+        let producer_remaining = Arc::new(AtomicI32::new(5));
+        let mut source = SpeedPitchSource::new_with_loop(
+            LiveLoopSourceBox(Box::new(looping)),
+            0.0,
+            Arc::new(RwLock::new(TimePitchSettings::default())),
+            position_state.clone(),
+            initial_timeline,
+            producer_remaining.clone(),
+        );
+
+        assert!(source.passthrough);
+        for expected in 0..20 {
+            assert_eq!(source.next(), Some(expected as f32));
+        }
+        assert_eq!(source.passthrough_sample_index, 20);
+        assert_eq!(source.source.media_frame_position(), 10);
+        // The passthrough path does not populate input_samples.
+        assert_eq!(source.available_end_frame(), 0);
+
+        source.apply_live_loop_update(LoopUpdateRequest {
+            revision: 1,
+            enabled: true,
+            start_secs: 5.0,
+            end_secs: 20.0,
+            count: 3,
+        });
+
+        let timeline = source.loop_timeline.as_ref().expect("loop timeline");
+        assert_eq!(timeline.segments.len(), 2);
+        assert_eq!(timeline.segments.back().unwrap().input_start_frame, 10);
+        assert_eq!(timeline.segments.back().unwrap().media_start_frame, 10);
+        assert_eq!(atomic_load_f64(&position_state), 10.0);
+        assert_eq!(producer_remaining.load(Ordering::Acquire), 3);
+        assert_eq!(timeline.media_frame_at_input_frame(10.0), 10.0);
+        assert_eq!(timeline.loops_remaining_at_input_frame(10.0), 3);
+        assert_eq!(timeline.media_frame_at_input_frame(19.0), 19.0);
+        assert_eq!(timeline.loops_remaining_at_input_frame(19.0), 3);
+        assert_eq!(timeline.media_frame_at_input_frame(20.0), 5.0);
+        assert_eq!(timeline.loops_remaining_at_input_frame(20.0), 2);
+
+        for expected in 20..40 {
+            assert_eq!(source.next(), Some(expected as f32));
+        }
+        // The loop wraps on a complete stereo frame, preserving channel order.
+        assert_eq!(source.next(), Some(10.0));
+        assert_eq!(source.next(), Some(11.0));
+        assert_eq!(loop_iterations.load(Ordering::Acquire), 1);
+        assert_eq!(loops_remaining.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn infinite_live_loop_update_in_passthrough_mode_keeps_media_position_anchored() {
+        let loops_remaining = Arc::new(AtomicI32::new(-1));
+        let loop_iterations = Arc::new(AtomicU64::new(0));
+        let looping = LoopingSource::new(
+            SeekableTestSource {
+                samples: (0..40).map(|sample| sample as f32).collect(),
+                position: 0,
+            },
+            0.0,
+            0.0,
+            15.0,
+            true,
+            loops_remaining,
+            loop_iterations,
+            "passthrough-infinite-live-loop-anchor-test".to_string(),
+        );
+        let initial_timeline = looping.timeline.clone();
+        let position_state = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
+        let producer_remaining = Arc::new(AtomicI32::new(-1));
+        let mut source = SpeedPitchSource::new_with_loop(
+            LiveLoopSourceBox(Box::new(looping)),
+            0.0,
+            Arc::new(RwLock::new(TimePitchSettings::default())),
+            position_state.clone(),
+            initial_timeline,
+            producer_remaining.clone(),
+        );
+
+        assert!(source.passthrough);
+        for expected in 0..10 {
+            assert_eq!(source.next(), Some(expected as f32));
+        }
+
+        source.apply_live_loop_update(LoopUpdateRequest {
+            revision: 1,
+            enabled: true,
+            start_secs: 5.0,
+            end_secs: 20.0,
+            count: -1,
+        });
+
+        let timeline = source.loop_timeline.as_ref().expect("loop timeline");
+        assert_eq!(timeline.segments.back().unwrap().input_start_frame, 10);
+        assert_eq!(atomic_load_f64(&position_state), 10.0);
+        assert_eq!(producer_remaining.load(Ordering::Acquire), -1);
+        assert_eq!(timeline.media_frame_at_input_frame(10.0), 10.0);
+        assert_eq!(timeline.loops_remaining_at_input_frame(10.0), -1);
+        assert_eq!(timeline.media_frame_at_input_frame(20.0), 5.0);
+        assert_eq!(timeline.loops_remaining_at_input_frame(20.0), -1);
+    }
+
+    #[test]
+    fn changing_infinite_loop_to_finite_starts_a_new_repeat_count_epoch() {
+        let loops_remaining = Arc::new(AtomicI32::new(-1));
+        let loop_iterations = Arc::new(AtomicU64::new(0));
+        let looping = LoopingSource::new(
+            SeekableTestSource {
+                samples: (0..100).map(|sample| sample as f32).collect(),
+                position: 0,
+            },
+            0.0,
+            2.0,
+            6.0,
+            true,
+            loops_remaining.clone(),
+            loop_iterations.clone(),
+            "infinite-to-finite-count-reset-test".to_string(),
+        );
+        let initial_timeline = looping.timeline.clone();
+        let position_state = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
+        let producer_remaining = Arc::new(AtomicI32::new(-1));
+        let mut source = SpeedPitchSource::new_with_loop(
+            LiveLoopSourceBox(Box::new(looping)),
+            0.0,
+            Arc::new(RwLock::new(TimePitchSettings::default())),
+            position_state,
+            initial_timeline,
+            producer_remaining.clone(),
+        );
+
+        // Complete more infinite repeats than the finite Count we will set.
+        // This reproduces the old behavior where Count=4 was exhausted before
+        // the new finite Loop could begin.
+        for _ in 0..60 {
+            assert!(source.next().is_some());
+        }
+        assert_eq!(loop_iterations.load(Ordering::Acquire), 14);
+        assert_eq!(producer_remaining.load(Ordering::Acquire), -1);
+
+        source.apply_live_loop_update(LoopUpdateRequest {
+            revision: 1,
+            enabled: true,
+            start_secs: 2.0,
+            end_secs: 6.0,
+            count: 4,
+        });
+
+        assert_eq!(loop_iterations.load(Ordering::Acquire), 0);
+        assert_eq!(loops_remaining.load(Ordering::Acquire), 4);
+        assert_eq!(producer_remaining.load(Ordering::Acquire), 4);
+        let timeline = source.loop_timeline.as_ref().expect("loop timeline");
+        let anchor = timeline.segments.back().unwrap().input_start_frame as f64;
+        assert_eq!(timeline.loops_remaining_at_input_frame(anchor), 4);
+
+        // The current pass completes normally; the next rendered wrap consumes
+        // the first pass from the new finite count epoch.
+        assert_eq!(source.next(), Some(4.0));
+        assert_eq!(loop_iterations.load(Ordering::Acquire), 0);
+        assert_eq!(source.next(), Some(5.0));
+        assert_eq!(source.next(), Some(2.0));
+        assert_eq!(loop_iterations.load(Ordering::Acquire), 1);
+        assert_eq!(loops_remaining.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn live_loop_update_changes_boundaries_without_restarting_the_source() {
+        let loops_remaining = Arc::new(AtomicI32::new(5));
+        let loop_iterations = Arc::new(AtomicU64::new(0));
+        let source = SeekableTestSource {
+            samples: (0..20).map(|sample| sample as f32).collect(),
+            position: 0,
+        };
+        let mut looping = LoopingSource::new(
+            source,
+            0.0,
+            2.0,
+            8.0,
+            true,
+            loops_remaining.clone(),
+            loop_iterations.clone(),
+            "live-loop-test".to_string(),
+        );
+
+        let before_edit = (0..4)
+            .map(|_| looping.next().expect("source sample"))
+            .collect::<Vec<_>>();
+        assert_eq!(before_edit, vec![0.0, 1.0, 2.0, 3.0]);
+
+        let segment = LoopTimelineSegment {
+            input_start_frame: 4,
+            media_start_frame: 4,
+            loop_start_frame: 1,
+            loop_end_frame: 6,
+            loop_enabled: true,
+            loop_active: true,
+            initial_loops_remaining: 5,
+            completed_loops_at_start: 0,
+            revision: 1,
+            failure: Arc::new(LoopSeekFailure {
+                input_frame: AtomicU64::new(u64::MAX),
+                media_frame: AtomicU64::new(0),
+            }),
+        };
+        looping.apply_live_loop_update(&segment);
+
+        let after_edit = (0..5)
+            .map(|_| looping.next().expect("source sample"))
+            .collect::<Vec<_>>();
+        assert_eq!(after_edit, vec![4.0, 5.0, 1.0, 2.0, 3.0]);
+        assert_eq!(loops_remaining.load(Ordering::Acquire), 4);
+        assert_eq!(loop_iterations.load(Ordering::Acquire), 1);
+
+        looping.apply_live_loop_update(&LoopTimelineSegment {
+            input_start_frame: 9,
+            media_start_frame: 4,
+            loop_start_frame: 1,
+            loop_end_frame: 6,
+            loop_enabled: false,
+            loop_active: false,
+            initial_loops_remaining: 0,
+            completed_loops_at_start: 1,
+            revision: 2,
+            failure: Arc::new(LoopSeekFailure {
+                input_frame: AtomicU64::new(u64::MAX),
+                media_frame: AtomicU64::new(0),
+            }),
+        });
+        let after_disable = (0..3)
+            .map(|_| looping.next().expect("source sample"))
+            .collect::<Vec<_>>();
+        assert_eq!(after_disable, vec![4.0, 5.0, 6.0]);
+        assert_eq!(loops_remaining.load(Ordering::Acquire), 0);
+        assert_eq!(loop_iterations.load(Ordering::Acquire), 1);
+    }
+
     struct PartialInterleavedSource {
         samples: std::vec::IntoIter<f32>,
     }
@@ -12459,16 +14247,16 @@ mod time_pitch_tests {
 
     #[test]
     fn loop_timeline_maps_each_pass_and_the_final_tail() {
-        let timeline = LoopTimeline {
-            initial_start_frame: 0,
-            loop_start_frame: 2,
-            loop_end_frame: 5,
-            initial_loops_remaining: 3,
-            failure: Arc::new(LoopSeekFailure {
+        let timeline = LoopTimeline::new(
+            0,
+            2,
+            5,
+            3,
+            Arc::new(LoopSeekFailure {
                 input_frame: AtomicU64::new(u64::MAX),
                 media_frame: AtomicU64::new(0),
             }),
-        };
+        );
         let mapped = (0..12)
             .map(|frame| timeline.media_frame_at_input_frame(frame as f64))
             .collect::<Vec<_>>();
@@ -12483,14 +14271,183 @@ mod time_pitch_tests {
     }
 
     #[test]
+    fn live_loop_update_mailbox_coalesces_pending_edits_to_the_latest_revision() {
+        let mailbox = LoopUpdateMailbox::new();
+        let (result_tx, result_rx) = unbounded();
+        let mut control = LoopUpdateControl {
+            mailbox: mailbox.clone(),
+            result_rx,
+            render_revision_state: Arc::new(AtomicU64::new(0)),
+            next_revision: 0,
+            pending_updates: VecDeque::new(),
+        };
+        control.submit(LoopConfigSnapshot {
+            enabled: true,
+            start_secs: 2.0,
+            end_secs: 10.0,
+            count: 5,
+        });
+        control.submit(LoopConfigSnapshot {
+            enabled: true,
+            start_secs: 5.0,
+            end_secs: 20.0,
+            count: -1,
+        });
+
+        let latest = mailbox.take_latest().expect("latest Loop edit");
+        assert_eq!(latest.revision, 2);
+        assert_eq!(latest.start_secs, 5.0);
+        assert_eq!(latest.end_secs, 20.0);
+        assert_eq!(latest.count, -1);
+        assert!(mailbox.take_latest().is_none());
+        drop(result_tx);
+    }
+
+    #[test]
+    fn live_loop_edit_keeps_prefetched_frames_on_the_old_timeline() {
+        let mut timeline = LoopTimeline::new(
+            0,
+            5,
+            20,
+            5,
+            Arc::new(LoopSeekFailure {
+                input_frame: AtomicU64::new(u64::MAX),
+                media_frame: AtomicU64::new(0),
+            }),
+        );
+        let failure = Arc::new(LoopSeekFailure {
+            input_frame: AtomicU64::new(u64::MAX),
+            media_frame: AtomicU64::new(0),
+        });
+        timeline.append_segment(LoopTimelineSegment {
+            input_start_frame: 10,
+            media_start_frame: 10,
+            loop_start_frame: 8,
+            loop_end_frame: 15,
+            loop_enabled: true,
+            loop_active: true,
+            initial_loops_remaining: 5,
+            completed_loops_at_start: 0,
+            revision: 1,
+            failure,
+        });
+
+        assert_eq!(timeline.media_frame_at_input_frame(9.0), 9.0);
+        assert_eq!(timeline.media_frame_at_input_frame(10.0), 10.0);
+        assert_eq!(timeline.media_frame_at_input_frame(14.0), 14.0);
+        assert_eq!(timeline.media_frame_at_input_frame(15.0), 8.0);
+        assert_eq!(timeline.loops_remaining_at_input_frame(10.0), 5);
+        assert_eq!(timeline.loops_remaining_at_input_frame(15.0), 4);
+        assert_eq!(timeline.revision_at_input_frame(9.0), 0);
+        assert_eq!(timeline.revision_at_input_frame(10.0), 1);
+    }
+
+    #[test]
+    fn live_loop_count_edit_preserves_repeats_completed_before_the_edit() {
+        let mut timeline = LoopTimeline::new(
+            0,
+            5,
+            10,
+            5,
+            Arc::new(LoopSeekFailure {
+                input_frame: AtomicU64::new(u64::MAX),
+                media_frame: AtomicU64::new(0),
+            }),
+        );
+        // Three additional passes have completed by input frame 20.
+        assert_eq!(timeline.loops_completed_at_input_frame(20.0), 3);
+        let failure = Arc::new(LoopSeekFailure {
+            input_frame: AtomicU64::new(u64::MAX),
+            media_frame: AtomicU64::new(0),
+        });
+        timeline.append_segment(LoopTimelineSegment {
+            input_start_frame: 20,
+            media_start_frame: 5,
+            loop_start_frame: 5,
+            loop_end_frame: 10,
+            loop_enabled: true,
+            loop_active: true,
+            initial_loops_remaining: 2,
+            completed_loops_at_start: 3,
+            revision: 1,
+            failure,
+        });
+
+        assert_eq!(timeline.loops_completed_at_input_frame(20.0), 3);
+        assert_eq!(timeline.loops_remaining_at_input_frame(20.0), 2);
+        assert_eq!(timeline.loops_remaining_at_input_frame(25.0), 1);
+        assert_eq!(timeline.loops_completed_at_input_frame(25.0), 4);
+    }
+
+    #[test]
+    fn live_loop_edit_wraps_immediately_when_the_new_end_is_behind_the_playhead() {
+        let timeline = LoopTimeline::new_with_baseline(
+            25,
+            5,
+            20,
+            -1,
+            7,
+            1,
+            Arc::new(LoopSeekFailure {
+                input_frame: AtomicU64::new(u64::MAX),
+                media_frame: AtomicU64::new(0),
+            }),
+        );
+
+        assert_eq!(timeline.media_frame_at_input_frame(0.0), 5.0);
+        assert_eq!(timeline.media_frame_at_input_frame(14.0), 19.0);
+        assert_eq!(timeline.media_frame_at_input_frame(15.0), 5.0);
+        assert_eq!(timeline.loops_remaining_at_input_frame(0.0), -1);
+        assert_eq!(timeline.loops_completed_at_input_frame(0.0), 8);
+        assert_eq!(timeline.revision_at_input_frame(0.0), 1);
+    }
+
+    #[test]
+    fn disabling_live_loop_continues_linearly_from_the_edit_boundary() {
+        let mut timeline = LoopTimeline::new(
+            0,
+            5,
+            10,
+            4,
+            Arc::new(LoopSeekFailure {
+                input_frame: AtomicU64::new(u64::MAX),
+                media_frame: AtomicU64::new(0),
+            }),
+        );
+        timeline.append_segment(LoopTimelineSegment {
+            input_start_frame: 7,
+            media_start_frame: 7,
+            loop_start_frame: 5,
+            loop_end_frame: 10,
+            loop_enabled: false,
+            loop_active: false,
+            initial_loops_remaining: 0,
+            completed_loops_at_start: 0,
+            revision: 1,
+            failure: Arc::new(LoopSeekFailure {
+                input_frame: AtomicU64::new(u64::MAX),
+                media_frame: AtomicU64::new(0),
+            }),
+        });
+
+        assert_eq!(timeline.media_frame_at_input_frame(6.0), 6.0);
+        assert_eq!(timeline.media_frame_at_input_frame(7.0), 7.0);
+        assert_eq!(timeline.media_frame_at_input_frame(12.0), 12.0);
+        assert_eq!(timeline.loops_remaining_at_input_frame(7.0), 0);
+        assert_eq!(timeline.revision_at_input_frame(7.0), 1);
+    }
+
+    #[test]
     fn prefetch_frame_positions_preserve_a_loop_wrap_inside_one_chunk() {
         let chunk = PcmPrefetchChunk {
             samples: vec![0.0; 3],
             frame_end_positions: vec![1.0_f64.to_bits(), 0.1_f64.to_bits(), 0.2_f64.to_bits()],
             frame_loop_remaining: vec![2, 1, 1],
+            frame_loop_revision: vec![0, 1, 1],
             start_position_bits: 0.9_f64.to_bits(),
             end_position_bits: 0.2_f64.to_bits(),
             start_loop_remaining: 2,
+            start_loop_revision: 0,
             eof: false,
         };
         assert!((prefetch_chunk_frame_start_position(&chunk, 0) - 0.9).abs() < f64::EPSILON);

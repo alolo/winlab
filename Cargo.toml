@@ -1,6 +1,6 @@
 [package]
 name = "TheatreShowCue"
-version = "0.9.2"
+version = "0.9.25"
 edition = "2021"
 rust-version = "1.100.1"
 authors = ["Alo production"]

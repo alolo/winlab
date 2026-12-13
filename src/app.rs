@@ -262,6 +262,13 @@ fn has_runtime_audio_error(cue: &Cue) -> bool {
     )
 }
 
+fn cue_state_has_seekable_audio_player(state: &CueState) -> bool {
+    matches!(
+        state,
+        CueState::Playing | CueState::FadingIn | CueState::FadingOut | CueState::Paused
+    )
+}
+
 /// Collect the consecutive Auto-Continue segment that is dispatched as one
 /// logical launch. The final Cue is included because it is started by the
 /// preceding Cue's Auto-Continue even when its own Continue mode is manual.
@@ -502,6 +509,28 @@ fn migrate_saved_stereo_pairs_to_logical(settings: &mut AppSettings) -> bool {
     true
 }
 
+fn cue_target_selection_issue(cue: &Cue) -> Option<&'static str> {
+    match &cue.cue_type {
+        CueType::Play { target_id: None } if cue.file_path.as_os_str().is_empty() => {
+            Some("Target not selected")
+        }
+        CueType::Pause {
+            target_id,
+            all_active,
+        }
+        | CueType::Stop {
+            target_id,
+            all_active,
+        }
+        | CueType::Fade {
+            target_id,
+            all_active,
+            ..
+        } if target_id.is_none() && !*all_active => Some("Target not selected"),
+        _ => None,
+    }
+}
+
 fn cue_owns_audio_stream(cue: &Cue) -> bool {
     matches!(&cue.cue_type, CueType::Audio)
         || (matches!(&cue.cue_type, CueType::Play { target_id: None })
@@ -589,6 +618,7 @@ fn waveform_path_key(path: &Path) -> PathBuf {
 #[derive(Debug, Clone, PartialEq)]
 enum Panel {
     Inspector,
+    TimingTriggers,
     Waveform,
     Playback,
     IoRouting,
@@ -2208,8 +2238,10 @@ impl TheatreShowCueApp {
                     } else {
                         issues.push(format!("Play target Cue {target_id} does not exist"));
                     }
+                } else if cue.file_path.as_os_str().is_empty() {
+                    issues.push("Target not selected".to_string());
                 } else {
-                    if cue.file_path.as_os_str().is_empty() || !cue.file_path.is_file() {
+                    if !cue.file_path.is_file() {
                         issues.push(format!(
                             "Play Cue audio file is missing: {}",
                             cue.file_path.display()
@@ -2270,21 +2302,33 @@ impl TheatreShowCueApp {
                         .push("OSC server is unavailable or could not be initialized".to_string());
                 }
             }
-            CueType::Pause { target_id } | CueType::Stop { target_id } => {
-                if target_id
-                    .as_ref()
-                    .is_some_and(|target_id| self.cue_list.find(*target_id).is_none())
-                {
-                    issues.push("Target Cue does not exist".to_string());
+            CueType::Pause {
+                target_id,
+                all_active,
+            }
+            | CueType::Stop {
+                target_id,
+                all_active,
+            } => {
+                if let Some(target_id) = target_id {
+                    if self.cue_list.find(*target_id).is_none() {
+                        issues.push("Target Cue does not exist".to_string());
+                    }
+                } else if !*all_active {
+                    issues.push("Target not selected".to_string());
                 }
             }
             CueType::Fade {
                 target_id,
+                all_active,
                 duration_secs,
                 ..
             } => {
                 if !duration_secs.is_finite() || *duration_secs < 0.0 {
                     issues.push("Fade duration is invalid".to_string());
+                }
+                if target_id.is_none() && !*all_active {
+                    issues.push("Target not selected".to_string());
                 }
                 if let Some(target_id) = target_id {
                     if let Some(target) = self.cue_list.find(*target_id) {
@@ -3091,14 +3135,22 @@ impl TheatreShowCueApp {
         ))
     }
 
-    fn cue_output_issues_for_table(&self) -> HashMap<Uuid, String> {
+    fn cue_issues_for_table(&self) -> HashMap<Uuid, String> {
         self.cue_list
             .cues
             .iter()
             .filter_map(|cue| {
-                self.cue_output_issue_for_table(cue)
-                    .or_else(|| self.cue_runtime_output_issue_for_table(cue))
-                    .map(|reason| (cue.id, reason))
+                let mut reasons = Vec::new();
+                if let Some(reason) = self.cue_output_issue_for_table(cue) {
+                    reasons.push(reason);
+                }
+                if let Some(reason) = self.cue_runtime_output_issue_for_table(cue) {
+                    reasons.push(reason);
+                }
+                if let Some(reason) = cue_target_selection_issue(cue) {
+                    reasons.push(reason.to_string());
+                }
+                (!reasons.is_empty()).then(|| (cue.id, reasons.join("\n")))
             })
             .collect()
     }
@@ -3171,8 +3223,11 @@ impl TheatreShowCueApp {
             output_channels,
             &default_route_channels,
         );
+        let start_position = Self::cue_play_start_position(&snapshot);
         if let Some(cue) = self.cue_list.find_mut(id) {
             cue.state = CueState::Playing;
+            cue.position_secs = start_position;
+            cue.loop_repeats_remaining = None;
             cue.audio_channels = source_channels;
             cue.io.channel_routes = routing.channel_routes.clone();
             cue.io.output_gains_db = routing.output_gains_db.clone();
@@ -3227,7 +3282,7 @@ impl TheatreShowCueApp {
             output_device_id: explicit_endpoint
                 .then(|| route_endpoint_id.clone())
                 .flatten(),
-            start_secs: Self::cue_play_start_position(&snapshot),
+            start_secs: start_position,
             end_secs: snapshot.end_secs,
             duration_secs: snapshot.duration_secs,
             volume,
@@ -3424,6 +3479,8 @@ impl TheatreShowCueApp {
             }
         }
 
+        let cue_play_start_position = Self::cue_play_start_position(&cue_snapshot);
+
         match cue_snapshot.cue_type {
             CueType::Midi { .. } | CueType::Osc { .. } => {
                 unreachable!("MIDI and OSC Cue types are handled by the dispatch fast path");
@@ -3466,8 +3523,11 @@ impl TheatreShowCueApp {
                         track_output_channels,
                         &default_route_channels,
                     );
+                    let start_position = cue_play_start_position;
                     if let Some(cue) = self.cue_list.find_mut(id) {
                         cue.state = CueState::Playing;
+                        cue.position_secs = start_position;
+                        cue.loop_repeats_remaining = None;
                         cue.audio_channels = source_channels;
                         cue.io.channel_routes = io_routing.channel_routes.clone();
                         cue.io.output_gains_db = io_routing.output_gains_db.clone();
@@ -3505,7 +3565,7 @@ impl TheatreShowCueApp {
                         output_device_id: explicit_endpoint
                             .then(|| route_endpoint_id.clone())
                             .flatten(),
-                        start_secs: Self::cue_play_start_position(&cue_snapshot),
+                        start_secs: start_position,
                         end_secs: cue_snapshot.end_secs,
                         duration_secs: cue_snapshot.duration_secs,
                         volume: cue_snapshot.volume * master_volume_linear_gain(self.master_vol),
@@ -3529,7 +3589,10 @@ impl TheatreShowCueApp {
                 }
             }
 
-            CueType::Pause { target_id } => {
+            CueType::Pause {
+                target_id,
+                all_active,
+            } => {
                 if let Some(tid) = target_id {
                     let affected = self.group_descendant_ids(tid);
                     let audio_targets = self.audio_targets_in(tid);
@@ -3579,13 +3642,16 @@ impl TheatreShowCueApp {
                             target.state = CueState::Paused;
                         }
                     }
-                } else {
+                } else if all_active {
                     self.pause_all();
                 }
                 self.schedule_cue_completion(id, 0.0);
             }
 
-            CueType::Stop { target_id } => {
+            CueType::Stop {
+                target_id,
+                all_active,
+            } => {
                 if let Some(tid) = target_id {
                     let was_managed_child = self.is_managed_group_child(tid);
                     for audio_id in self.audio_targets_in(tid) {
@@ -3595,7 +3661,7 @@ impl TheatreShowCueApp {
                     if was_managed_child {
                         self.schedule_cue_completion(tid, 0.0);
                     }
-                } else {
+                } else if all_active {
                     self.stop_all();
                 }
                 self.schedule_cue_completion(id, 0.0);
@@ -3603,6 +3669,7 @@ impl TheatreShowCueApp {
 
             CueType::Fade {
                 target_id,
+                all_active,
                 fade_in,
                 duration_secs,
                 stop_on_finish,
@@ -3612,14 +3679,15 @@ impl TheatreShowCueApp {
             } => {
                 let targets = if let Some(target_id) = target_id {
                     self.audio_targets_in(target_id)
-                } else {
-                    // "None / All Active" means all currently active audio tracks.
+                } else if all_active {
                     self.cue_list
                         .cues
                         .iter()
                         .filter(|cue| cue_owns_audio_stream(cue) && cue.is_active())
                         .map(|cue| cue.id)
                         .collect()
+                } else {
+                    Vec::new()
                 };
 
                 let mut fade_started = false;
@@ -4346,19 +4414,26 @@ impl TheatreShowCueApp {
         let Some(cue) = self.cue_list.find(fade_cue_id) else {
             return;
         };
-        let CueType::Fade { target_id, .. } = &cue.cue_type else {
+        let CueType::Fade {
+            target_id,
+            all_active,
+            ..
+        } = &cue.cue_type
+        else {
             return;
         };
         let target_id = *target_id;
         let targets = if let Some(target_id) = target_id {
             self.audio_targets_in(target_id)
-        } else {
+        } else if *all_active {
             self.cue_list
                 .cues
                 .iter()
                 .filter(|cue| cue_owns_audio_stream(cue) && cue.is_active())
                 .map(|cue| cue.id)
                 .collect()
+        } else {
+            Vec::new()
         };
         for target_id in targets {
             self.fade_managed_targets.remove(&target_id);
@@ -4411,6 +4486,7 @@ impl TheatreShowCueApp {
             if let Some(cue) = self.cue_list.find_mut(id) {
                 cue.state = CueState::Stopped;
                 cue.position_secs = 0.0;
+                cue.loop_repeats_remaining = None;
                 cue.clear_wait_runtime();
             }
         }
@@ -4994,6 +5070,7 @@ impl TheatreShowCueApp {
             );
             cue.state = CueState::Stopped;
             cue.position_secs = 0.0;
+            cue.loop_repeats_remaining = None;
             cue.clear_wait_runtime();
         }
         self.send_timed_stop(id, "selected_cue");
@@ -5061,6 +5138,7 @@ impl TheatreShowCueApp {
                     }
                     cue.state = CueState::Stopped;
                     cue.position_secs = 0.0;
+                    cue.loop_repeats_remaining = None;
                     cue.clear_wait_runtime();
                 }
             }
@@ -5521,12 +5599,22 @@ impl TheatreShowCueApp {
                 .unwrap_or(false)
         });
         match &mut cue.cue_type {
-            CueType::Play { target_id }
-            | CueType::Pause { target_id }
-            | CueType::Stop { target_id }
-            | CueType::Fade { target_id, .. }
-                if target_id.is_none() =>
-            {
+            CueType::Play { target_id } if target_id.is_none() => {
+                *target_id = default_target;
+            }
+            CueType::Pause {
+                target_id,
+                all_active,
+            }
+            | CueType::Stop {
+                target_id,
+                all_active,
+            }
+            | CueType::Fade {
+                target_id,
+                all_active,
+                ..
+            } if target_id.is_none() && !*all_active => {
                 *target_id = default_target;
             }
             _ => {}
@@ -7105,6 +7193,7 @@ impl TheatreShowCueApp {
                 let was_active = cue.is_active();
                 cue.state = update.state.clone();
                 cue.position_secs = update.position_secs;
+                cue.loop_repeats_remaining = update.loop_repeats_remaining;
                 if update.state == CueState::Stopped {
                     cue.position_secs = 0.0;
                     if was_active {
@@ -7582,8 +7671,8 @@ impl TheatreShowCueApp {
             };
             match &mut cue.cue_type {
                 CueType::Play { target_id }
-                | CueType::Pause { target_id }
-                | CueType::Stop { target_id }
+                | CueType::Pause { target_id, .. }
+                | CueType::Stop { target_id, .. }
                 | CueType::Fade { target_id, .. } => remap_target(target_id),
                 CueType::Group { children, .. } => {
                     for child_id in children {
@@ -7699,7 +7788,9 @@ impl TheatreShowCueApp {
 
         // Cue-specific capture has priority over all normal shortcuts.
         if let Some(cue_id) = self.cue_hotkey_capture {
-            if self.active_panel != Panel::Inspector || self.selected != Some(cue_id) {
+            if (self.active_panel != Panel::Inspector && self.active_panel != Panel::TimingTriggers)
+                || self.selected != Some(cue_id)
+            {
                 self.cue_hotkey_capture = None;
             } else {
                 if let Some((key, physical_key, modifiers)) = key_events.first().copied() {
@@ -9014,7 +9105,7 @@ impl TheatreShowCueApp {
                             Theme::input_scope(ui, |ui| {
                                 egui::ComboBox::from_id_salt("settings_default_playback_engine")
                                     .width(220.0)
-                                    .selected_text(application_default_engine.label())
+                                    .selected_text(application_default_engine.selection_label())
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
                                             &mut application_default_engine,
@@ -9024,7 +9115,7 @@ impl TheatreShowCueApp {
                                         ui.selectable_value(
                                             &mut application_default_engine,
                                             PlaybackEngine::Sparse,
-                                            PlaybackEngine::Sparse.label(),
+                                            PlaybackEngine::Sparse.selection_label(),
                                         );
                                     });
                             });
@@ -9039,7 +9130,7 @@ impl TheatreShowCueApp {
                             && self.audio.backend != AudioBackend::Asio
                         {
                             ui.colored_label(
-                                egui::Color32::YELLOW,
+                                Theme::warning_text(),
                                 "The application default is Sparse, so new projects will require an ASIO endpoint or an explicit project-engine change to Legacy.",
                             );
                         }
@@ -9050,7 +9141,7 @@ impl TheatreShowCueApp {
                             Theme::input_scope(ui, |ui| {
                                 egui::ComboBox::from_id_salt("settings_project_playback_engine")
                                     .width(220.0)
-                                    .selected_text(selected_project_engine.label())
+                                    .selected_text(selected_project_engine.selection_label())
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
                                             &mut selected_project_engine,
@@ -9060,7 +9151,7 @@ impl TheatreShowCueApp {
                                         ui.selectable_value(
                                             &mut selected_project_engine,
                                             PlaybackEngine::Sparse,
-                                            PlaybackEngine::Sparse.label(),
+                                            PlaybackEngine::Sparse.selection_label(),
                                         );
                                     });
                             });
@@ -9072,24 +9163,30 @@ impl TheatreShowCueApp {
                             && self.audio.backend != AudioBackend::Asio
                         {
                             ui.colored_label(
-                                egui::Color32::YELLOW,
+                                Theme::warning_text(),
                                 "Sparse Runtime currently requires an ASIO output endpoint. Playback is blocked until ASIO is selected or Legacy is chosen.",
                             );
                         }
                         ui.separator();
 
-                        let selected_endpoint_label = self
-                            .audio
-                            .device_registry
-                            .find_by_id(&self.audio.current_device_id)
-                            .map(|endpoint| endpoint.label())
-                            .unwrap_or_else(|| {
-                                format!(
-                                    "{} — {} (not in registry)",
-                                    self.audio.backend.short_label(),
-                                    self.audio.current_device
-                                )
-                            });
+                        let selected_endpoint_label = if !self
+                            .playback_engine
+                            .supports_backend(self.audio.backend)
+                        {
+                            "ASIO endpoint required — select an ASIO device".to_string()
+                        } else {
+                            self.audio
+                                .device_registry
+                                .find_by_id(&self.audio.current_device_id)
+                                .map(|endpoint| endpoint.label())
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "{} — {} (not in registry)",
+                                        self.audio.backend.short_label(),
+                                        self.audio.current_device
+                                    )
+                                })
+                        };
                         let mut selected_endpoint = None;
                         ui.horizontal(|ui| {
                             ui.label("Output device");
@@ -9099,6 +9196,9 @@ impl TheatreShowCueApp {
                                 .selected_text(&selected_endpoint_label)
                                 .show_ui(ui, |ui| {
                                     for endpoint in self.audio.device_registry.endpoints().to_vec() {
+                                        if !self.playback_engine.supports_backend(endpoint.backend) {
+                                            continue;
+                                        }
                                         let selected = endpoint.id == self.audio.current_device_id;
                                         let label = endpoint.label();
                                         ui.add_enabled_ui(endpoint.is_available(), |ui| {
@@ -9133,7 +9233,7 @@ impl TheatreShowCueApp {
                             .size(Theme::scaled_font_size(10.5)),
                         );
                         for error in self.audio.device_registry.last_errors() {
-                            ui.colored_label(egui::Color32::YELLOW, error);
+                            ui.colored_label(Theme::warning_text(), error);
                         }
                         ui.label(
                             RichText::new(
@@ -9359,7 +9459,7 @@ impl TheatreShowCueApp {
                             && supported_layouts.iter().all(|count| *count <= 2)
                         {
                             ui.colored_label(
-                                egui::Color32::YELLOW,
+                                Theme::warning_text(),
                                 "Windows currently exposes this endpoint as stereo. Configure its speaker layout for 4.0/5.1 or enable the device's multichannel/ASIO driver mode, then reselect it here.",
                             );
                         }
@@ -9566,8 +9666,8 @@ impl TheatreShowCueApp {
                                 );
                                 let name_response = Theme::input_scope(ui, |ui| {
                                     ui.add_sized(
-                                        [132.0, 26.0],
-                                        egui::TextEdit::singleline(&mut output_names[index])
+                                        [132.0, 32.0],
+                                        egui::TextEdit::singleline(&mut output_names[index]).margin(Theme::text_edit_margin())
                                             .hint_text("Custom alias"),
                                     )
                                 })
@@ -9774,7 +9874,7 @@ impl TheatreShowCueApp {
                         }
                         if default_pair != [0, 1] {
                             ui.colored_label(
-                                egui::Color32::YELLOW,
+                                Theme::warning_text(),
                                 "Default Stereo Pair is applied only to newly imported Audio Cues; existing Cue routes are not modified.",
                             );
                         }
@@ -9825,7 +9925,7 @@ impl TheatreShowCueApp {
                             ui.label("Send address");
                             Theme::input_scope(ui, |ui| {
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut self.settings.osc_send_addr)
+                                    egui::TextEdit::singleline(&mut self.settings.osc_send_addr).margin(Theme::text_edit_margin())
                                         .desired_width(280.0),
                                 );
                             });
@@ -9842,7 +9942,7 @@ impl TheatreShowCueApp {
                         if let Some(action) = &self.hotkey_capture {
                             ui.label(
                                 RichText::new(format!("Press a key for {} (Esc cancels)", action.label()))
-                                    .color(Theme::accent()),
+                                    .color(Theme::accent_text()),
                             );
                         }
 
@@ -9900,7 +10000,7 @@ impl TheatreShowCueApp {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!("Listening for MIDI input for: {}", action.label()))
-                                        .color(Theme::accent())
+                                        .color(Theme::accent_text())
                                         .strong(),
                                 );
                                 if ui.small_button("Cancel learn").clicked() {
@@ -10099,8 +10199,8 @@ impl TheatreShowCueApp {
                             ui.label("Save logs to");
                             Theme::input_scope(ui, |ui| {
                                 ui.add_sized(
-                                    [430.0, 26.0],
-                                    egui::TextEdit::singleline(&mut displayed_log_directory)
+                                    [430.0, 32.0],
+                                    egui::TextEdit::singleline(&mut displayed_log_directory).margin(Theme::text_edit_margin())
                                         .interactive(false),
                                 );
                             });
@@ -10518,16 +10618,23 @@ impl TheatreShowCueApp {
                     ui.close_menu();
                 }
                 if icon_menu_item(ui, cue_menu_icons[2], "Add Pause Cue").clicked() {
-                    self.add_typed_cue(CueType::Pause { target_id: None });
+                    self.add_typed_cue(CueType::Pause {
+                        target_id: None,
+                        all_active: false,
+                    });
                     ui.close_menu();
                 }
                 if icon_menu_item(ui, cue_menu_icons[3], "Add Stop Cue").clicked() {
-                    self.add_typed_cue(CueType::Stop { target_id: None });
+                    self.add_typed_cue(CueType::Stop {
+                        target_id: None,
+                        all_active: false,
+                    });
                     ui.close_menu();
                 }
                 if icon_menu_item(ui, cue_menu_icons[4], "Add Fade In/Out Cue").clicked() {
                     self.add_typed_cue(CueType::Fade {
                         target_id: None,
+                        all_active: false,
                         fade_in: false,
                         duration_secs: 3.0,
                         stop_on_finish: true,
@@ -10577,6 +10684,10 @@ impl TheatreShowCueApp {
                     self.active_panel = Panel::Inspector;
                     ui.close_menu();
                 }
+                if ui.button("Timing & Triggers").clicked() {
+                    self.active_panel = Panel::TimingTriggers;
+                    ui.close_menu();
+                }
                 if ui.button("Waveform & Loop").clicked() {
                     self.active_panel = Panel::Waveform;
                     ui.close_menu();
@@ -10623,7 +10734,7 @@ impl TheatreShowCueApp {
         }
     }
 
-    // ── Нижняя панель (Inspector / Waveform / Playback / I/O Routing / MIDI) ──
+    // ── Нижняя панель (Inspector / Timing & Triggers / Waveform / Playback / I/O Routing / Trim / MIDI) ──
 
     fn bottom_panel(&mut self, ui: &mut egui::Ui) {
         // This content is hosted by a real TopBottomPanel. egui reserves its
@@ -10719,6 +10830,15 @@ impl TheatreShowCueApp {
             .clicked()
             {
                 self.active_panel = Panel::Inspector;
+            }
+            if ui
+                .selectable_label(
+                    self.active_panel == Panel::TimingTriggers,
+                    "Timing & Triggers",
+                )
+                .clicked()
+            {
+                self.active_panel = Panel::TimingTriggers;
             }
             if let Some(group_id) = selected_timeline_group {
                 if icon_selectable_label(
@@ -10851,15 +10971,8 @@ impl TheatreShowCueApp {
                             .collect();
 
                         if let Some(id) = self.selected {
-                            let capturing_hotkey = self.cue_hotkey_capture == Some(id);
                             let inspector_action = self.cue_list.find_mut(id).and_then(|cue| {
-                                Inspector::show_inspector(
-                                    ui,
-                                    cue,
-                                    &cue_targets,
-                                    &all_cues,
-                                    capturing_hotkey,
-                                )
+                                Inspector::show_inspector(ui, cue, &cue_targets, &all_cues)
                             });
                             match inspector_action {
                                 Some(InspectorAction::SetAudioFile(path)) => {
@@ -10888,34 +11001,121 @@ impl TheatreShowCueApp {
                         }
                     }
 
+                    Panel::TimingTriggers => {
+                        if let Some(id) = self.selected {
+                            let capturing_hotkey = self.cue_hotkey_capture == Some(id);
+                            let timing_action = self
+                                .cue_list
+                                .find_mut(id)
+                                .and_then(|cue| {
+                                    Inspector::show_timing_triggers(ui, cue, capturing_hotkey)
+                                });
+                            match timing_action {
+                                Some(InspectorAction::CaptureCueHotkey) => {
+                                    self.cue_hotkey_capture = Some(id);
+                                    self.status_msg =
+                                        "Press a key combination for this Cue; Esc cancels".to_string();
+                                }
+                                Some(InspectorAction::ClearCueHotkey) => {
+                                    self.cue_hotkey_capture = None;
+                                    if let Some(cue) = self.cue_list.find_mut(id) {
+                                        cue.hotkey = None;
+                                        self.status_msg =
+                                            format!("Hotkey cleared for Cue {}", cue.number);
+                                        info!(
+                                            "Cue hotkey cleared: id={}, number='{}'",
+                                            cue.id, cue.number
+                                        );
+                                    }
+                                }
+                                Some(InspectorAction::SetAudioFile(_)) | None => {}
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Select a cue to configure Timing & Triggers")
+                                    .color(Theme::text_dim()),
+                            );
+                        }
+                    }
+
                     Panel::Waveform => {
                         if let Some(id) = self.selected {
-                            let was_active = self
+                            let should_dispatch_seek = self
                                 .cue_list
                                 .find(id)
-                                .map(|cue| cue.is_active())
-                                .unwrap_or(false);
+                                .is_some_and(|cue| cue_state_has_seekable_audio_player(&cue.state));
                             let (
                                 seek_position,
                                 volume_automation_changed,
                                 time_pitch_changed,
+                                loop_region_changed,
+                                loop_region,
+                                cue_region_changed,
+                                cue_start_secs,
+                                cue_end_secs,
                                 volume_automation_enabled,
                                 volume_automation_points,
                                 time_pitch_settings,
                             ) = if let Some(cue) = self.cue_list.find_mut(id) {
-                                let (seek, volume_changed, time_pitch_changed) =
-                                    WaveformEditor::show(ui, cue);
+                                let previous_loop_region = cue.loop_region.clone();
+                                let previous_start_secs = cue.start_secs;
+                                let previous_end_secs = if cue.duration_secs > 0.0 {
+                                    cue.effective_end_secs()
+                                } else {
+                                    0.0
+                                };
+                                let edit = WaveformEditor::show(ui, cue);
+                                let current_end_secs = if cue.duration_secs > 0.0 {
+                                    cue.effective_end_secs()
+                                } else {
+                                    0.0
+                                };
+                                let start_changed = cue.start_secs != previous_start_secs;
                                 (
-                                    seek,
-                                    volume_changed,
-                                    time_pitch_changed,
+                                    edit.seek_position,
+                                    edit.volume_automation_changed,
+                                    edit.time_pitch_changed,
+                                    cue.loop_region != previous_loop_region,
+                                    cue.loop_region.clone(),
+                                    start_changed || current_end_secs != previous_end_secs,
+                                    cue.start_secs,
+                                    current_end_secs,
                                     cue.volume_automation_enabled,
                                     cue.volume_automation.clone(),
                                     cue.time_pitch.clone(),
                                 )
                             } else {
-                                (None, false, false, false, Vec::new(), Default::default())
+                                (
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    Default::default(),
+                                    false,
+                                    0.0,
+                                    0.0,
+                                    false,
+                                    Vec::new(),
+                                    Default::default(),
+                                )
                             };
+                            if loop_region_changed && should_dispatch_seek {
+                                self.audio.send(AudioCommand::SetLoop {
+                                    id,
+                                    enabled: loop_region.enabled,
+                                    start_secs: loop_region.start_secs,
+                                    end_secs: loop_region.end_secs,
+                                    count: loop_region.count,
+                                });
+                            }
+                            if cue_region_changed && should_dispatch_seek {
+                                self.audio.send(AudioCommand::SetCueRegion {
+                                    id,
+                                    start_secs: cue_start_secs,
+                                    end_secs: cue_end_secs,
+                                    seek_to_start: false,
+                                });
+                            }
                             if volume_automation_changed {
                                 self.audio.send(AudioCommand::SetVolumeAutomation {
                                     id,
@@ -10930,22 +11130,14 @@ impl TheatreShowCueApp {
                                 });
                             }
                             if let Some(position_secs) = seek_position {
-                                // A click on a stopped cue is a stored start marker, not
-                                // a paused audio player. Resume Selected must then start
-                                // the cue from this position instead of resuming a player
-                                // that has not been created yet.
-                                if !was_active {
-                                    if let Some(cue) = self.cue_list.find_mut(id) {
-                                        cue.state = CueState::Stopped;
-                                    }
-                                }
                                 info!(
-                                    "Waveform seek: cue_id={}, position={:.3}s, was_active={}",
-                                    id, position_secs, was_active
+                                    "Waveform seek: cue_id={}, position={:.3}s, dispatched={}",
+                                    id, position_secs, should_dispatch_seek
                                 );
-                                self.audio.send(AudioCommand::Seek { id, position_secs });
-                                self.status_msg =
-                                    format!("⏸ Position set to {:.2}s", position_secs);
+                                if should_dispatch_seek {
+                                    self.audio.send(AudioCommand::Seek { id, position_secs });
+                                }
+                                self.status_msg = format!("Position set to {:.2}s", position_secs);
                             }
                         } else {
                             ui.label(
@@ -11728,6 +11920,7 @@ impl eframe::App for TheatreShowCueApp {
                             Theme::input_scope(ui, |ui| {
                                 ui.add(
                                     egui::TextEdit::multiline(&mut cue.notes)
+                                        .margin(Theme::text_edit_margin())
                                         .font(egui::FontId::proportional(Theme::scaled_font_size(
                                             16.0,
                                         )))
@@ -11817,7 +12010,7 @@ impl eframe::App for TheatreShowCueApp {
                                     if let Some(edit_name) = self.project_name_edit.as_mut() {
                                         let response = Theme::input_scope(ui, |ui| {
                                             ui.add(
-                                                egui::TextEdit::singleline(edit_name)
+                                                egui::TextEdit::singleline(edit_name).margin(Theme::text_edit_margin())
                                                     .desired_width(190.0)
                                                     .font(egui::FontId::proportional(
                                                         Theme::scaled_font_size(14.0),
@@ -12107,6 +12300,7 @@ impl eframe::App for TheatreShowCueApp {
                                                                     {
                                                                         self.add_typed_cue(CueType::Pause {
                                                                             target_id: None,
+                                                                            all_active: false,
                                                                         });
                                                                     }
                                                                     if icon_glyph_button(ui, icon_stop, button_size)
@@ -12115,6 +12309,7 @@ impl eframe::App for TheatreShowCueApp {
                                                                     {
                                                                         self.add_typed_cue(CueType::Stop {
                                                                             target_id: None,
+                                                                            all_active: false,
                                                                         });
                                                                     }
                                                                     if icon_glyph_button(ui, icon_fade, button_size)
@@ -12123,6 +12318,7 @@ impl eframe::App for TheatreShowCueApp {
                                                                     {
                                                                         self.add_typed_cue(CueType::Fade {
                                                                             target_id: None,
+                                                                            all_active: false,
                                                                             fade_in: false,
                                                                             duration_secs: 3.0,
                                                                             stop_on_finish: true,
@@ -12195,8 +12391,8 @@ impl eframe::App for TheatreShowCueApp {
                                             if let Some(cue) = self.cue_list.find_mut(selected_id) {
                                                 Theme::input_scope(ui, |ui| {
                                                     ui.add_sized(
-                                                        [notes_width, 47.0],
-                                                        egui::TextEdit::multiline(&mut cue.notes)
+                                                        [notes_width, 53.0],
+                                                        egui::TextEdit::multiline(&mut cue.notes).margin(Theme::text_edit_margin())
                                                             .desired_rows(2)
                                                             .hint_text("Notes for selected event…"),
                                                     );
@@ -12233,7 +12429,7 @@ impl eframe::App for TheatreShowCueApp {
                             // lower inspector is a separate reserved egui panel.
                             let interactions_enabled = !self.bottom_panel_resize_active
                                 && !self.bottom_panel_resize_release_guard;
-                            let output_issues = self.cue_output_issues_for_table();
+                            let output_issues = self.cue_issues_for_table();
                             let cue_icon_appearance = self.settings.appearance.clone();
                             let cue_icons = &mut self.icons;
                             let action = ui
@@ -12367,8 +12563,8 @@ impl eframe::App for TheatreShowCueApp {
                                         {
                                             match &mut target_cue.cue_type {
                                                 CueType::Play { target_id: tid }
-                                                | CueType::Pause { target_id: tid }
-                                                | CueType::Stop { target_id: tid }
+                                                | CueType::Pause { target_id: tid, .. }
+                                                | CueType::Stop { target_id: tid, .. }
                                                 | CueType::Fade { target_id: tid, .. } => {
                                                     *tid = Some(dragged_id);
                                                     let target_label =
@@ -12435,9 +12631,10 @@ impl eframe::App for TheatreShowCueApp {
 #[cfg(test)]
 mod normal_group_tests {
     use super::{
-        auto_continue_preflight_segment_in, has_runtime_audio_error,
-        is_midi_output_connection_preflight_error, midi_output_disconnect_preflight_message,
-        normal_group_next_manual_cue_in, TheatreShowCueApp, MIDI_OUTPUT_DISCONNECTED_REASON,
+        auto_continue_preflight_segment_in, cue_state_has_seekable_audio_player,
+        has_runtime_audio_error, is_midi_output_connection_preflight_error,
+        midi_output_disconnect_preflight_message, normal_group_next_manual_cue_in,
+        TheatreShowCueApp, MIDI_OUTPUT_DISCONNECTED_REASON,
     };
     use crate::cue::{ContinueMode, Cue, CueState, CueType, GroupMode, MidiMessageKind};
     use std::collections::HashSet;
@@ -12591,6 +12788,21 @@ mod normal_group_tests {
 
         cue.state = crate::cue::CueState::Stopped;
         assert_eq!(TheatreShowCueApp::cue_play_start_position(&cue), 18.0);
+    }
+
+    #[test]
+    fn waveform_seek_is_dispatched_only_for_live_audio_player_states() {
+        assert!(cue_state_has_seekable_audio_player(&CueState::Playing));
+        assert!(cue_state_has_seekable_audio_player(&CueState::FadingIn));
+        assert!(cue_state_has_seekable_audio_player(&CueState::FadingOut));
+        assert!(cue_state_has_seekable_audio_player(&CueState::Paused));
+
+        assert!(!cue_state_has_seekable_audio_player(&CueState::Stopped));
+        assert!(!cue_state_has_seekable_audio_player(&CueState::Waiting));
+        assert!(!cue_state_has_seekable_audio_player(&CueState::Loading));
+        assert!(!cue_state_has_seekable_audio_player(&CueState::Error(
+            "test error".to_string()
+        )));
     }
 
     #[test]

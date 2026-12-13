@@ -176,6 +176,14 @@ impl PlaybackEngine {
         }
     }
 
+    /// Label used in engine selectors, where the backend restriction must be visible.
+    pub fn selection_label(self) -> &'static str {
+        match self {
+            Self::Legacy => "Legacy (Rodio)",
+            Self::Sparse => "Sparse Runtime (ASIO only)",
+        }
+    }
+
     pub fn supports_backend(self, backend: AudioBackend) -> bool {
         match self {
             Self::Legacy => true,

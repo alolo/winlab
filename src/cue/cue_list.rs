@@ -73,6 +73,7 @@ impl CueList {
         for c in &mut self.cues {
             c.state = CueState::Stopped;
             c.position_secs = 0.0;
+            c.loop_repeats_remaining = None;
             c.clear_wait_runtime();
         }
     }

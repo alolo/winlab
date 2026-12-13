@@ -466,7 +466,7 @@ impl CueTable {
                         pos2(handle_rect.center().x, handle_rect.bottom() - 3.0),
                     ],
                     Stroke::new(
-                        1.5,
+                        1.5_f32,
                         if resize_response.hovered() || resize_response.dragged() {
                             Theme::accent()
                         } else {
@@ -492,7 +492,9 @@ impl CueTable {
                     let missing_file = matches!(&cue.cue_type, CueType::Audio)
                         && (cue.file_path.as_os_str().is_empty() || !cue.file_path.is_file());
                     let output_issue = output_issues.get(&cue.id);
-                    let row_has_audio_issue = missing_file || output_issue.is_some();
+                    let row_has_issue = missing_file
+                        || output_issue.is_some()
+                        || matches!(&cue.state, CueState::Error(_));
                     let row_start = ui.cursor().min;
                     let row_rect = Rect::from_min_size(row_start, vec2(table_width, row_h));
                     row_rects.push(row_rect);
@@ -542,18 +544,24 @@ impl CueTable {
                         &cue.state,
                         CueState::Playing | CueState::FadingIn | CueState::FadingOut
                     );
+                    let is_paused = cue.state == CueState::Paused;
                     if is_playing {
-                        // Playing cues use only a clean white outline; keep the
-                        // underlying row and user-assigned cue tint unchanged.
                         ui.painter().rect_stroke(
-                            row_rect.shrink(0.75),
+                            row_rect.shrink(0.5),
                             0.0_f32,
-                            Stroke::new(1.5_f32, Theme::playing_outline()),
+                            Stroke::new(2.0_f32, Theme::playing_outline()),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    if is_paused {
+                        ui.painter().rect_stroke(
+                            row_rect.shrink(0.5),
+                            0.0_f32,
+                            Stroke::new(2.0_f32, Theme::pause_outline()),
                             StrokeKind::Inside,
                         );
                     }
                     if is_selected {
-                        // Selected cue: accent overlay at 10% opacity (90% transparent).
                         ui.painter()
                             .rect_filled(row_rect, 0.0_f32, Theme::selected_overlay());
                     }
@@ -628,27 +636,30 @@ impl CueTable {
                         ui.painter().rect_stroke(
                             row_rect,
                             2.0_f32,
-                            Stroke::new(1.5_f32, Theme::accent()),
+                            Stroke::new(2.0_f32, Theme::selection_outline()),
                             StrokeKind::Inside,
                         );
                     }
 
                     if is_selected {
+                        let selected_frame = if row_has_issue || is_paused || is_playing {
+                            row_rect.shrink(2.5)
+                        } else {
+                            row_rect
+                        };
                         ui.painter().rect_stroke(
-                            row_rect,
+                            selected_frame,
                             2.0_f32,
-                            Stroke::new(1.5_f32, Theme::accent()),
+                            Stroke::new(2.0_f32, Theme::selection_outline()),
                             StrokeKind::Inside,
                         );
                     }
 
-                    if row_has_audio_issue {
-                        // Use the same thin red outline for missing media and an
-                        // unusable audio output, without changing cue tint/selection.
+                    if row_has_issue {
                         ui.painter().rect_stroke(
                             row_rect.shrink(0.5),
                             0.0_f32,
-                            Stroke::new(1.0_f32, Color32::from_rgb(220, 65, 65)),
+                            Stroke::new(2.0_f32, Theme::error_border()),
                             StrokeKind::Inside,
                         );
                     }
@@ -660,7 +671,7 @@ impl CueTable {
                         Id::new(("cue_row_click", cue.id)),
                         Sense::click_and_drag(),
                     );
-                    let row_resp = if row_has_audio_issue {
+                    let row_resp = if row_has_issue {
                         let mut reasons = Vec::new();
                         if missing_file {
                             reasons
@@ -668,6 +679,11 @@ impl CueTable {
                         }
                         if let Some(reason) = output_issue {
                             reasons.push(reason.clone());
+                        }
+                        if let CueState::Error(message) = &cue.state {
+                            if !reasons.iter().any(|reason| reason == message) {
+                                reasons.push(message.clone());
+                            }
                         }
                         row_resp.on_hover_text(reasons.join("\n"))
                     } else {
@@ -737,8 +753,10 @@ impl CueTable {
                             if let Some((_, _, ref mut buf)) = editing {
                                 let response = Theme::input_scope(ui, |ui| {
                                     ui.add_sized(
-                                        [display_widths[0], row_h - 4.0],
-                                        TextEdit::singleline(buf).font(TextStyle::Monospace),
+                                        [display_widths[0], row_h],
+                                        TextEdit::singleline(buf)
+                                            .margin(Theme::text_edit_margin())
+                                            .font(TextStyle::Monospace),
                                     )
                                 })
                                 .inner;
@@ -764,7 +782,7 @@ impl CueTable {
                                 [display_widths[0], row_h],
                                 Label::new(
                                     RichText::new(&cue.number)
-                                        .color(Theme::accent())
+                                        .color(Theme::accent_text())
                                         .monospace()
                                         .size(Theme::scaled_font_size(12.0)),
                                 )
@@ -786,19 +804,44 @@ impl CueTable {
                         let type_icon_color = if is_playing {
                             Theme::text_active()
                         } else {
-                            Theme::text()
+                            Theme::accessible_text()
                         };
                         let (type_rect, type_response) =
                             ui.allocate_exact_size(vec2(display_widths[1], row_h), Sense::hover());
+                        let icon_size = (if is_paused { 12.0_f32 } else { 18.0_f32 })
+                            .min((row_h - 4.0).max(10.0));
+                        let cue_icon_center = if is_paused {
+                            pos2(type_rect.center().x + 9.0, type_rect.center().y)
+                        } else {
+                            type_rect.center()
+                        };
+                        if is_paused {
+                            if let Some(texture_id) = icons.texture_id_for_color(
+                                ui.ctx(),
+                                "pause",
+                                appearance,
+                                Theme::pause_outline(),
+                            ) {
+                                let pause_rect = Rect::from_center_size(
+                                    pos2(type_rect.center().x - 10.0, type_rect.center().y),
+                                    Vec2::splat(icon_size),
+                                );
+                                ui.painter().image(
+                                    texture_id,
+                                    pause_rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                        }
                         if let Some(texture_id) = icons.texture_id_for_color(
                             ui.ctx(),
                             type_icon_key,
                             appearance,
                             type_icon_color,
                         ) {
-                            let icon_size = 18.0_f32.min((row_h - 4.0).max(10.0));
                             let icon_rect =
-                                Rect::from_center_size(type_rect.center(), Vec2::splat(icon_size));
+                                Rect::from_center_size(cue_icon_center, Vec2::splat(icon_size));
                             ui.painter().image(
                                 texture_id,
                                 icon_rect,
@@ -806,7 +849,11 @@ impl CueTable {
                                 Color32::WHITE,
                             );
                         }
-                        type_response.on_hover_text(cue.cue_type.label());
+                        type_response.on_hover_text(if is_paused {
+                            format!("{} · Paused", cue.cue_type.label())
+                        } else {
+                            cue.cue_type.label().to_string()
+                        });
 
                         // Name — двойной клик по имени запускает редактирование
                         let is_editing_name =
@@ -818,8 +865,10 @@ impl CueTable {
                                 let name_width = (display_widths[2] - indent_width).max(0.0);
                                 let r = Theme::input_scope(ui, |ui| {
                                     ui.add_sized(
-                                        [name_width, row_h - 4.0],
-                                        TextEdit::singleline(buf).font(TextStyle::Body),
+                                        [name_width, row_h],
+                                        TextEdit::singleline(buf)
+                                            .margin(Theme::text_edit_margin())
+                                            .font(TextStyle::Body),
                                     )
                                 })
                                 .inner;
@@ -866,7 +915,7 @@ impl CueTable {
                                 [display_widths[3], row_h],
                                 Label::new(
                                     RichText::new(target_desc)
-                                        .color(Theme::text_dim())
+                                        .color(Theme::accessible_muted_text())
                                         .size(Theme::scaled_font_size(11.0)),
                                 )
                                 .truncate()
@@ -884,7 +933,7 @@ impl CueTable {
                             cue.pre_wait_secs,
                             display_widths[4],
                             row_h,
-                            Theme::accent(),
+                            Theme::accent_text(),
                             WaitPhase::Pre,
                             cue.wait_phase,
                             cue.wait_started_at,
@@ -905,8 +954,10 @@ impl CueTable {
                             if let Some((_, _, ref mut buf)) = editing {
                                 let response = Theme::input_scope(ui, |ui| {
                                     ui.add_sized(
-                                        [display_widths[5], row_h - 4.0],
-                                        TextEdit::singleline(buf).font(TextStyle::Monospace),
+                                        [display_widths[5], row_h],
+                                        TextEdit::singleline(buf)
+                                            .margin(Theme::text_edit_margin())
+                                            .font(TextStyle::Monospace),
                                     )
                                 })
                                 .inner;
@@ -933,23 +984,26 @@ impl CueTable {
                                 Sense::hover(),
                             );
                             duration_cell_rect = rect;
+                            let loop_repeats = loop_repeats_display(cue);
                             let is_playing = matches!(
                                 &cue.state,
                                 CueState::Playing | CueState::FadingIn | CueState::FadingOut
                             );
-                            if is_playing && cue.effective_duration() > 0.0 {
+                            if is_playing
+                                && (cue.effective_duration() > 0.0 || loop_repeats.is_some())
+                            {
                                 let duration = cue.effective_duration();
-                                let (progress, remaining) =
-                                    if matches!(&cue.cue_type, CueType::Fade { .. }) {
-                                        (
-                                            (cue.position_secs / duration.max(0.001))
-                                                .clamp(0.0, 1.0)
-                                                as f32,
-                                            (duration - cue.position_secs).max(0.0),
-                                        )
-                                    } else {
-                                        (cue.progress(), cue.remaining_secs())
-                                    };
+                                let (progress, remaining) = if duration <= 0.0 {
+                                    (0.0, 0.0)
+                                } else if matches!(&cue.cue_type, CueType::Fade { .. }) {
+                                    (
+                                        (cue.position_secs / duration.max(0.001)).clamp(0.0, 1.0)
+                                            as f32,
+                                        (duration - cue.position_secs).max(0.0),
+                                    )
+                                } else {
+                                    (cue.progress(), cue.remaining_secs())
+                                };
                                 let bar_rect = Rect::from_min_size(
                                     rect.min,
                                     vec2(rect.width() * progress, rect.height()),
@@ -962,7 +1016,15 @@ impl CueTable {
                                 ui.painter().with_clip_rect(rect).text(
                                     rect.center(),
                                     Align2::CENTER_CENTER,
-                                    format_duration(remaining),
+                                    loop_repeats
+                                        .as_ref()
+                                        .map(|remaining_repeats| {
+                                            format!(
+                                                "{} ({remaining_repeats})",
+                                                format_timecode(cue.position_secs)
+                                            )
+                                        })
+                                        .unwrap_or_else(|| format_duration(remaining)),
                                     FontId::monospace(Theme::scaled_font_size(10.0)),
                                     Theme::text_active(),
                                 );
@@ -971,13 +1033,8 @@ impl CueTable {
                             {
                                 // Keep the frozen/parked playhead position visible
                                 // in Duration for paused cues and waveform-seek markers.
-                                let duration = cue.effective_duration();
                                 let position = cue.position_secs.max(0.0);
-                                let progress = if duration > 0.0 {
-                                    (position / duration).clamp(0.0, 1.0) as f32
-                                } else {
-                                    0.0
-                                };
+                                let progress = cue.progress();
                                 let bar_rect = Rect::from_min_size(
                                     rect.min,
                                     vec2(rect.width() * progress, rect.height()),
@@ -985,14 +1042,22 @@ impl CueTable {
                                 ui.painter().rect_filled(
                                     bar_rect,
                                     2.0_f32,
-                                    Theme::pause_btn().linear_multiply(0.24),
+                                    Theme::border().linear_multiply(0.35),
                                 );
                                 ui.painter().with_clip_rect(rect).text(
                                     rect.center(),
                                     Align2::CENTER_CENTER,
-                                    format!("⏸ {}", format_duration(position)),
+                                    loop_repeats
+                                        .as_ref()
+                                        .map(|remaining_repeats| {
+                                            format!(
+                                                "{} ({remaining_repeats})",
+                                                format_timecode(position)
+                                            )
+                                        })
+                                        .unwrap_or_else(|| format_duration(position)),
                                     FontId::monospace(Theme::scaled_font_size(10.0)),
-                                    Theme::pause_btn(),
+                                    Theme::accessible_muted_text(),
                                 );
                             } else if matches!(&cue.state, CueState::Loading | CueState::Error(_)) {
                                 let (label, color) = status_label(&cue.state);
@@ -1023,6 +1088,12 @@ impl CueTable {
                                     let (state, state_color) = status_label(&cue.state);
                                     (state.to_string(), state_color)
                                 };
+                                let label = loop_repeats
+                                    .as_ref()
+                                    .map(|remaining_repeats| {
+                                        format!("{label} ({remaining_repeats})")
+                                    })
+                                    .unwrap_or(label);
                                 ui.painter().with_clip_rect(rect).text(
                                     rect.center(),
                                     Align2::CENTER_CENTER,
@@ -1042,7 +1113,7 @@ impl CueTable {
                             cue.post_wait_secs,
                             display_widths[6],
                             row_h,
-                            Theme::accent2(),
+                            Theme::accent2_text(),
                             WaitPhase::Post,
                             cue.wait_phase,
                             cue.wait_started_at,
@@ -1306,7 +1377,7 @@ impl CueTable {
                                 ui.painter().rect_stroke(
                                     target_cell_rect,
                                     2.0,
-                                    Stroke::new(2.0, Theme::group_outline()),
+                                    Stroke::new(2.0_f32, Theme::group_outline()),
                                     StrokeKind::Inside,
                                 );
                                 if released_over_target {
@@ -1370,9 +1441,14 @@ impl CueTable {
                         ui.menu_button("🎨  Color", |ui| {
                             for color in CueColor::ALL {
                                 if ui
-                                    .add(Button::new(
-                                        RichText::new(color.label()).color(color.to_egui()),
-                                    ))
+                                    .add(
+                                        Button::new(
+                                            RichText::new(color.label()).color(
+                                                Theme::contrasting_text_color(color.to_egui()),
+                                            ),
+                                        )
+                                        .fill(color.to_egui()),
+                                    )
                                     .clicked()
                                 {
                                     action = Some(CueTableAction::SetColor(cue.id, *color));
@@ -1410,7 +1486,7 @@ impl CueTable {
                     ui.painter().rect_stroke(
                         outline,
                         5.0,
-                        Stroke::new(2.0, Theme::group_outline()),
+                        Stroke::new(2.0_f32, Theme::group_outline()),
                         StrokeKind::Inside,
                     );
                     ui.painter().line_segment(
@@ -1418,7 +1494,7 @@ impl CueTable {
                             pos2(outline.left() + 1.0, outline.top() + 5.0),
                             pos2(outline.left() + 1.0, outline.bottom() - 5.0),
                         ],
-                        Stroke::new(3.0, Theme::group_outline()),
+                        Stroke::new(3.0_f32, Theme::group_outline()),
                     );
                 }
 
@@ -1459,7 +1535,7 @@ impl CueTable {
                         let end_x = (x + 7.0).min(right);
                         ui.painter().line_segment(
                             [pos2(x, y), pos2(end_x, y)],
-                            Stroke::new(2.0, Theme::group_outline()),
+                            Stroke::new(2.0_f32, Theme::group_outline()),
                         );
                         x += 12.0;
                     }
@@ -1491,7 +1567,7 @@ impl CueTable {
                     Align2::CENTER_CENTER,
                     label,
                     FontId::proportional(Theme::scaled_font_size(12.0)),
-                    Color32::WHITE,
+                    Theme::contrasting_text_color(Color32::from_rgb(90, 170, 255)),
                 );
             }
         }
@@ -1624,8 +1700,10 @@ impl CueTable {
             if let Some((_, _, ref mut buf)) = editing {
                 let response = Theme::input_scope(ui, |ui| {
                     ui.add_sized(
-                        [width, row_h - 4.0],
-                        TextEdit::singleline(buf).font(TextStyle::Monospace),
+                        [width, row_h],
+                        TextEdit::singleline(buf)
+                            .margin(Theme::text_edit_margin())
+                            .font(TextStyle::Monospace),
                     )
                 })
                 .inner;
@@ -1722,10 +1800,7 @@ impl CueTable {
                 .and_then(|n| n.to_str())
                 .unwrap_or("—")
                 .to_string(),
-            CueType::Play { target_id }
-            | CueType::Pause { target_id }
-            | CueType::Stop { target_id }
-            | CueType::Fade { target_id, .. } => {
+            CueType::Play { target_id } => {
                 if let Some(tid) = target_id {
                     cue_names
                         .get(tid)
@@ -1738,7 +1813,31 @@ impl CueTable {
                         .unwrap_or("—")
                         .to_string()
                 } else {
-                    "All / None".to_string()
+                    "Target not selected".to_string()
+                }
+            }
+            CueType::Pause {
+                target_id,
+                all_active,
+            }
+            | CueType::Stop {
+                target_id,
+                all_active,
+            }
+            | CueType::Fade {
+                target_id,
+                all_active,
+                ..
+            } => {
+                if let Some(tid) = target_id {
+                    cue_names
+                        .get(tid)
+                        .cloned()
+                        .unwrap_or_else(|| "Missing target".to_string())
+                } else if *all_active {
+                    "All Active".to_string()
+                } else {
+                    "Target not selected".to_string()
                 }
             }
             CueType::Midi {
@@ -1759,7 +1858,7 @@ impl CueTable {
 
     fn row_bg(cue: &Cue, idx: usize) -> Color32 {
         match cue.state {
-            CueState::Paused | CueState::Waiting => Theme::bg_paused(),
+            CueState::Waiting => Theme::bg_paused(),
             _ => {
                 if idx.is_multiple_of(2) {
                     Theme::bg_row()
@@ -1773,8 +1872,9 @@ impl CueTable {
     fn name_color(cue: &Cue) -> Color32 {
         match cue.state {
             CueState::Playing | CueState::FadingIn => Theme::text_active(),
-            CueState::Paused | CueState::Waiting => Theme::pause_btn(),
-            _ => Theme::text(),
+            CueState::Paused => Theme::accessible_muted_text(),
+            CueState::Waiting => Theme::accessible_text(),
+            _ => Theme::accessible_text(),
         }
     }
 }
@@ -1800,14 +1900,14 @@ pub enum CueTableAction {
 
 fn status_label(state: &CueState) -> (&'static str, Color32) {
     match state {
-        CueState::Stopped => ("stopped", Theme::text_dim()),
-        CueState::Waiting => ("waiting", Theme::pause_btn()),
+        CueState::Stopped => ("stopped", Theme::accessible_muted_text()),
+        CueState::Waiting => ("waiting", Theme::accessible_text()),
         CueState::Playing => ("playing", Theme::text_active()),
-        CueState::Paused => ("paused", Theme::pause_btn()),
-        CueState::FadingIn => ("fade in", Theme::accent2()),
-        CueState::FadingOut => ("fade out", Theme::accent()),
-        CueState::Loading => ("loading…", Theme::accent()),
-        CueState::Error(_) => ("error", Theme::stop_btn()),
+        CueState::Paused => ("paused", Theme::accessible_muted_text()),
+        CueState::FadingIn => ("fade in", Theme::text_active()),
+        CueState::FadingOut => ("fade out", Theme::accent_text()),
+        CueState::Loading => ("loading…", Theme::accent_text()),
+        CueState::Error(_) => ("error", Theme::error_text()),
     }
 }
 
@@ -1834,6 +1934,33 @@ pub fn parse_timecode(value: &str) -> Option<f64> {
     }
 }
 
+fn loop_repeats_display(cue: &Cue) -> Option<String> {
+    let runtime_state_is_active = matches!(
+        &cue.state,
+        CueState::Playing | CueState::FadingIn | CueState::FadingOut | CueState::Paused
+    );
+    if !cue.loop_region.enabled
+        && !(runtime_state_is_active && cue.loop_repeats_remaining.is_some())
+    {
+        return None;
+    }
+    let configured_remaining = if cue.loop_region.count == -1 {
+        -1
+    } else {
+        cue.loop_region.count.saturating_sub(1).max(0)
+    };
+    let remaining = if runtime_state_is_active {
+        cue.loop_repeats_remaining.unwrap_or(configured_remaining)
+    } else {
+        configured_remaining
+    };
+    Some(if remaining == -1 {
+        "∞".to_string()
+    } else {
+        remaining.to_string()
+    })
+}
+
 pub fn format_duration(secs: f64) -> String {
     if secs <= 0.0 {
         return "--:--".to_string();
@@ -1847,11 +1974,11 @@ pub fn format_duration(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_sibling_locations, format_timecode, parse_timecode, resize_adjacent_column_widths,
-        responsive_column_widths, visible_cue_ids, visible_navigation_cue_ids,
-        wait_countdown_is_visible,
+        build_sibling_locations, format_timecode, loop_repeats_display, parse_timecode,
+        resize_adjacent_column_widths, responsive_column_widths, visible_cue_ids,
+        visible_navigation_cue_ids, wait_countdown_is_visible,
     };
-    use crate::cue::{Cue, CueType, GroupMode, WaitPhase};
+    use crate::cue::{Cue, CueState, CueType, GroupMode, WaitPhase};
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
@@ -1860,6 +1987,34 @@ mod tests {
         assert_eq!(format_timecode(0.0), "00:00.00");
         assert_eq!(format_timecode(65.237), "01:05.24");
         assert_eq!(format_timecode(3_600.0), "60:00.00");
+    }
+
+    #[test]
+    fn loop_repeats_display_uses_remaining_additional_passes() {
+        let mut cue = Cue::new_audio(std::path::PathBuf::from("loop.wav"));
+        cue.loop_region.enabled = true;
+        cue.loop_region.count = 5;
+        assert_eq!(loop_repeats_display(&cue).as_deref(), Some("4"));
+
+        cue.state = CueState::Playing;
+        cue.loop_repeats_remaining = Some(2);
+        assert_eq!(loop_repeats_display(&cue).as_deref(), Some("2"));
+
+        cue.state = CueState::Stopped;
+        assert_eq!(loop_repeats_display(&cue).as_deref(), Some("4"));
+        cue.loop_repeats_remaining = None;
+        cue.loop_region.count = -1;
+        assert_eq!(loop_repeats_display(&cue).as_deref(), Some("∞"));
+
+        cue.loop_region.count = 1;
+        assert_eq!(loop_repeats_display(&cue).as_deref(), Some("0"));
+
+        cue.state = CueState::Playing;
+        cue.loop_region.enabled = false;
+        cue.loop_repeats_remaining = Some(2);
+        assert_eq!(loop_repeats_display(&cue).as_deref(), Some("2"));
+        cue.loop_repeats_remaining = None;
+        assert_eq!(loop_repeats_display(&cue), None);
     }
 
     #[test]
@@ -1929,7 +2084,10 @@ mod tests {
     fn display_order_handles_500_flat_cues_without_dropping_or_reordering_rows() {
         let cues: Vec<Cue> = (0..500)
             .map(|index| {
-                let mut cue = Cue::new_typed(CueType::Stop { target_id: None });
+                let mut cue = Cue::new_typed(CueType::Stop {
+                    target_id: None,
+                    all_active: false,
+                });
                 cue.number = (index + 1).to_string();
                 cue.name = format!("Stress Cue {}", index + 1);
                 cue
@@ -1974,7 +2132,10 @@ mod tests {
                         } else if index % 4 == 1 {
                             Cue::new_typed(CueType::Play { target_id: None })
                         } else if index % 4 == 2 {
-                            Cue::new_typed(CueType::Stop { target_id: None })
+                            Cue::new_typed(CueType::Stop {
+                                target_id: None,
+                                all_active: false,
+                            })
                         } else {
                             Cue::new_typed(CueType::Comment {
                                 text: format!("Stage direction {}", index + 1),
@@ -2104,8 +2265,14 @@ mod tests {
 
     #[test]
     fn visible_navigation_uses_group_child_order_not_cue_number_order() {
-        let child_a = Cue::new_typed(CueType::Stop { target_id: None });
-        let child_b = Cue::new_typed(CueType::Pause { target_id: None });
+        let child_a = Cue::new_typed(CueType::Stop {
+            target_id: None,
+            all_active: false,
+        });
+        let child_b = Cue::new_typed(CueType::Pause {
+            target_id: None,
+            all_active: false,
+        });
         let group = Cue::new_typed(CueType::Group {
             mode: GroupMode::Normal,
             children: vec![child_b.id, child_a.id],
@@ -2134,11 +2301,17 @@ mod tests {
 
     #[test]
     fn comment_rows_remain_visible_but_are_skipped_by_keyboard_navigation() {
-        let before = Cue::new_typed(CueType::Stop { target_id: None });
+        let before = Cue::new_typed(CueType::Stop {
+            target_id: None,
+            all_active: false,
+        });
         let comment = Cue::new_typed(CueType::Comment {
             text: "Lights to standby".to_string(),
         });
-        let after = Cue::new_typed(CueType::Pause { target_id: None });
+        let after = Cue::new_typed(CueType::Pause {
+            target_id: None,
+            all_active: false,
+        });
         let cues = vec![before.clone(), comment.clone(), after.clone()];
 
         assert_eq!(
@@ -2153,14 +2326,20 @@ mod tests {
 
     #[test]
     fn collapsed_groups_hide_children_from_keyboard_navigation() {
-        let child = Cue::new_typed(CueType::Stop { target_id: None });
+        let child = Cue::new_typed(CueType::Stop {
+            target_id: None,
+            all_active: false,
+        });
         let group = Cue::new_typed(CueType::Group {
             mode: GroupMode::Normal,
             children: vec![child.id],
             fade_in_secs: 0.0,
             fade_out_secs: 0.0,
         });
-        let after = Cue::new_typed(CueType::Pause { target_id: None });
+        let after = Cue::new_typed(CueType::Pause {
+            target_id: None,
+            all_active: false,
+        });
         let cues = vec![group.clone(), after.clone(), child];
         assert_eq!(
             visible_cue_ids(&cues, &HashSet::new()),
@@ -2170,8 +2349,14 @@ mod tests {
 
     #[test]
     fn sibling_locations_separate_root_rows_from_group_children() {
-        let first_root = Cue::new_typed(CueType::Stop { target_id: None });
-        let child_a = Cue::new_typed(CueType::Pause { target_id: None });
+        let first_root = Cue::new_typed(CueType::Stop {
+            target_id: None,
+            all_active: false,
+        });
+        let child_a = Cue::new_typed(CueType::Pause {
+            target_id: None,
+            all_active: false,
+        });
         let child_b = Cue::new_typed(CueType::Play { target_id: None });
         let group = Cue::new_typed(CueType::Group {
             mode: GroupMode::Normal,
@@ -2179,7 +2364,10 @@ mod tests {
             fade_in_secs: 0.0,
             fade_out_secs: 0.0,
         });
-        let last_root = Cue::new_typed(CueType::Stop { target_id: None });
+        let last_root = Cue::new_typed(CueType::Stop {
+            target_id: None,
+            all_active: false,
+        });
         let cues = vec![
             first_root.clone(),
             group.clone(),
@@ -2198,7 +2386,10 @@ mod tests {
 
     #[test]
     fn collapsed_parent_hides_expanded_nested_group_children() {
-        let nested_child = Cue::new_typed(CueType::Stop { target_id: None });
+        let nested_child = Cue::new_typed(CueType::Stop {
+            target_id: None,
+            all_active: false,
+        });
         let nested_group = Cue::new_typed(CueType::Group {
             mode: GroupMode::Normal,
             children: vec![nested_child.id],

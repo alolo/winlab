@@ -2,6 +2,61 @@
 
 ## Русская версия
 
+### 0.9.25 Beta
+
+**Playback Fade — исправление live-редактирования**
+
+- Исправлено изменение длительности Playback Fade In / Fade Out во время воспроизведения: gain пересчитывается по текущей позиции и актуальной огибающей, без неожиданного сброса слышимого уровня.
+- Изменение Fade Curve во время воспроизведения применяется по текущей позиции. Legacy и Sparse используют общий evaluator.
+- Сохранены Loop-aware границы, обработка конечного / бесконечного Loop и последний tail.
+
+**Waveform Fade Visualization — исправление отображения**
+
+- Исправлено отображение Fade непосредственно на Waveform: визуальная огибающая соответствует выбранной Fade Curve, включая пользовательскую кривую Custom. Прежнее описание линейной визуализации было ошибочным и удалено.
+
+**Waveform Seek — исправление транспортного состояния**
+
+- Исправлен Seek по Waveform во время Playing / Fading: активная Cue продолжает воспроизведение с новой позиции, а не переходит в Pause.
+- Seek во время Paused сохраняет индивидуальную паузу; для Stopped Cue меняется только позиция следующего запуска.
+- Сохранены индивидуальная пауза и общий Pause All gate; Seek одной Cue не должен снимать общий gate или менять состояние других Cue.
+
+**Live Loop Editing**
+
+- Добавлено runtime-редактирование Loop Enable / Disable, Loop Start, Loop End и Loop Count для уже активной Cue без непреднамеренной остановки или перезапуска.
+- При переходе Finite → Finite сохраняется число уже завершённых проходов.
+- При переходе Infinite → Finite начинается новый отсчёт конечного количества проходов.
+- Fade In не перезапускается на каждом Loop pass; Fade Out выполняется после завершения всех проходов конечного Loop.
+
+**Live Custom Start / End**
+
+- Добавлено runtime-редактирование Custom Start / End активной Cue.
+- Перемещение Custom Start вперёд за playhead не вызывает автоматический Seek; перемещение назад не перематывает playhead.
+- Изменение Custom End обновляет актуальную границу завершения и Fade Out. Если новая граница уже позади playhead, Cue завершается по новой границе.
+- Loop Region остаётся независимым от Custom End: ранние проходы конечного Loop выполняются полностью, последний проход может завершиться на Custom End с последующим Fade Out.
+
+**Inspector и интерфейс**
+
+- Добавлена постоянно видимая визуализация Fade Curve для Playback и Fade In / Fade Out events.
+- Встроенные кривые доступны только для просмотра; редактирование контрольных точек доступно только для Custom.
+- Fade Preview располагается справа от настроек при достаточной ширине Inspector и переносится ниже при недостатке места.
+- Вкладка `Timing & Continue` переименована в `Timing & Triggers`; `Time Triggers` перенесены в эту вкладку справа от секции Timing & Continue.
+- `Event Target / Content` занимает прежнее место секции Timing & Continue в основном Inspector.
+
+**UI, Sparse и безопасность адресации событий**
+
+- В режиме Sparse списки аудиоустройств в настройках и при выборе устройства для Cue показывают только ASIO; добавлена подпись `ASIO only`.
+- Для событий Play / Stop / Pause / Fade `None` и `All Active` стали разными значениями. Новые события без выбранного адресата получают `None`, отображаются с красной рамкой и подсказкой; Play с `None` остаётся ошибкой. Старое сохранённое `None` мигрирует в `None`, а не в `All Active`.
+- Пауза Cue обозначается жёлтой рамкой и значком паузы слева от значка Cue, без жёлтой заливки строки. Толщина рамок состояний событий установлена в 2 px.
+- Для готовых тем унифицирован цвет рамок полей ввода; Custom-тема сохраняет пользовательские цвета. Обычные поля получили внутренний padding 1 px, Daily Local Time и Pitch / Speed Mode — 2 px. dB-поля в I/O Routing и Trim центрированы относительно фейдеров с margin 2 px; элементы нижней панели выровнены по вертикали.
+- Добавлены проверки контрастности готовых тем по порогам WCAG AA: 4.5:1 для текста и 3:1 для нетекстовых индикаторов на проверяемых поверхностях, включая варианты Liquid Glass. Пользовательская тема не изменяется.
+- Исправлен расчёт композиции прозрачных цветов с учётом premultiplied alpha.
+
+**Исправления**
+
+- Устранено предупреждение Rust о неиспользуемом присваивании `dragging_region_marker` в Waveform Editor.
+
+Все остальные функции, описанные для 0.9.2 Preview, сохранены и продолжают функционировать. Эта запись отражает исправления и изменения относительно описания релиза 0.9.2 Preview.
+
 ### 0.9.2 Preview
 
 **Аудиодвижки и многоканальное воспроизведение**
@@ -11,6 +66,8 @@
 - Добавлен индивидуальный выбор выходного устройства для Audio Cue в I/O Routing. Cue с Global default следуют настройке приложения, а Cue с закреплённым endpoint продолжают работать через собственный поток при смене глобального устройства.
 - Улучшены согласованный запуск нескольких Cue, управление аудиоресурсами при повторном запуске и завершение Audio Worker.
 - Добавлено редактирование Playback Fade In / Fade Out и выбранной кривой во время воспроизведения. Gain пересчитывается по текущей позиции воспроизведения и актуальной границе Cue / прохода Loop; Legacy и Sparse используют общий механизм вычисления.
+- Добавлен Seek по Waveform во время воспроизведения. Playing Cue продолжается с новой позиции, Paused Cue остаётся на паузе, а для Stopped Cue меняется только позиция следующего запуска. Реализовано для Legacy и Sparse.
+- При Seek во время Fade In сохраняется уже пройденное время текущего прохода; Fade Out пересчитывается от новой позиции до актуальной границы Cue / Loop pass. Общая пауза Pause All не снимается.
 
 **Устойчивость и работа с устройствами**
 
@@ -38,9 +95,64 @@
 
 Предыдущая базовая версия проекта. Подробный перечень изменений этой версии в текущей истории не приводится.
 
----
+------------------------------------------------------------------------
 
 ## English version
+
+### 0.9.25 Beta
+
+**Playback Fade — live-editing fix**
+
+- Fixed Playback Fade In / Fade Out duration changes during playback: gain is recalculated from the current position and active envelope without an unexpected audible-level reset.
+- Fade Curve changes made during playback are applied at the current position. Legacy and Sparse use the same evaluator.
+- Loop-aware boundaries, finite / infinite Loop handling, and the final tail are preserved.
+
+**Waveform Fade Visualization — display fix**
+
+- Fixed the Fade display directly on the Waveform: its visual envelope follows the selected Fade Curve, including the user-defined Custom curve. The previous statement that the Waveform display remained linear was incorrect and has been removed.
+
+**Waveform Seek — transport-state fix**
+
+- Fixed Waveform Seek while Playing / Fading: the active Cue continues from the new position instead of entering Pause.
+- Seek while Paused preserves the individual pause; for a Stopped Cue, only the next start position is updated.
+- Individual pause and the global Pause All gate are preserved; seeking one Cue must not release the global gate or change the state of other Cues.
+
+**Live Loop Editing**
+
+- Added runtime editing of Loop Enable / Disable, Loop Start, Loop End, and Loop Count for an active Cue without unintended stopping or restarting.
+- Finite → Finite preserves the number of completed passes.
+- Infinite → Finite starts a new finite count.
+- Fade In does not restart on each Loop pass; Fade Out runs after all passes of a finite Loop have completed.
+
+**Live Custom Start / End**
+
+- Added runtime editing of Custom Start / End for an active Cue.
+- Moving Custom Start ahead of the playhead does not trigger an automatic Seek; moving it backwards does not rewind the playhead.
+- Changing Custom End updates the active completion boundary and Fade Out. If the new boundary is already behind the playhead, the Cue ends at the new boundary.
+- Loop Region remains independent of Custom End: earlier passes of a finite Loop run fully, while the final pass may end at Custom End, followed by Fade Out.
+
+**Inspector and interface**
+
+- Added persistent Fade Curve visualization for Playback and Fade In / Fade Out events.
+- Built-in curves are read-only; control-point editing is available only for Custom.
+- Fade Preview is placed beside its controls when the Inspector is wide enough and moves below them when space is limited.
+- Renamed the `Timing & Continue` tab to `Timing & Triggers`; `Time Triggers` are now in this tab, to the right of the Timing & Continue section.
+- `Event Target / Content` occupies the former Timing & Continue section area in the main Inspector.
+
+**UI, Sparse, and event-target safety**
+
+- Sparse audio-device selectors in Settings and Cue routing show ASIO devices only and display the `ASIO only` label.
+- `None` and `All Active` are separate targets for Play / Stop / Pause / Fade events. New events without a selected target receive `None` and show a red error outline and tooltip; Play with `None` remains an error. Previously saved `None` values migrate to `None`, not `All Active`.
+- Paused Cues use a yellow outline and a pause icon to the left of the Cue icon, without a yellow row fill. Event-state outlines use a 2 px stroke.
+- Built-in themes use consistent field-border colors; Custom retains user-selected colors. Standard input fields use 1 px internal padding; Daily Local Time and Pitch / Speed Mode use 2 px. I/O Routing and Trim dB fields are centered under their faders with a 2 px margin; bottom-panel elements are vertically aligned.
+- Added contrast regression checks for built-in themes against WCAG AA thresholds: 4.5:1 for text and 3:1 for non-text indicators on the tested surfaces, including Liquid Glass variants. Custom remains user-controlled.
+- Fixed transparent-color compositing to respect premultiplied alpha.
+
+**Fixes**
+
+- Fixed the Rust warning caused by an unused assignment to `dragging_region_marker` in the Waveform Editor.
+
+All other features described for 0.9.2 Preview are retained and continue to function. This entry records fixes and changes relative to the 0.9.2 Preview release description.
 
 ### 0.9.2 Preview
 
@@ -51,6 +163,8 @@
 - Added per-Cue output-device selection in I/O Routing. Cues using Global default follow the application setting, while Cues pinned to an endpoint keep using their own stream when the global device changes.
 - Improved coordinated Cue launching, audio-resource handling during repeated starts, and Audio Worker shutdown.
 - Added live editing of Playback Fade In / Fade Out and the selected fade curve. Gain is recalculated from the current playback position and the active Cue / Loop-pass boundary; Legacy and Sparse use the same evaluation path.
+- Added Waveform Seek during playback. A Playing Cue continues from the new position, a Paused Cue remains paused, and a Stopped Cue only stores the position for its next start. Implemented for Legacy and Sparse.
+- During Seek, Fade In retains the elapsed time of the current pass; Fade Out is recalculated from the new position to the active Cue / Loop-pass boundary. The endpoint-wide Pause All gate remains engaged.
 
 **Reliability and device handling**
 

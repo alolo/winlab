@@ -97,7 +97,11 @@ impl TimelineEditor {
             .max(1.0);
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Timeline").strong().color(Theme::accent()));
+            ui.label(
+                RichText::new("Timeline")
+                    .strong()
+                    .color(Theme::accent_text()),
+            );
             ui.separator();
             if ui.small_button("−").clicked() {
                 view.pixels_per_second = (view.pixels_per_second / 1.2).clamp(12.0, 520.0);
@@ -124,13 +128,19 @@ impl TimelineEditor {
             ui.checkbox(&mut view.snap_grid, "Snap Grid");
             ui.checkbox(&mut view.snap_start, "Snap Start");
             ui.checkbox(&mut view.snap_end, "Snap End");
-            ComboBox::from_id_salt(("timeline_grid_step", group_id))
-                .selected_text(format!("{} s", view.grid_step_secs))
-                .show_ui(ui, |ui| {
-                    for step in [0.1_f64, 0.25, 0.5, 1.0, 2.0, 5.0] {
-                        ui.selectable_value(&mut view.grid_step_secs, step, format!("{} s", step));
-                    }
-                });
+            Theme::input_scope(ui, |ui| {
+                ComboBox::from_id_salt(("timeline_grid_step", group_id))
+                    .selected_text(format!("{} s", view.grid_step_secs))
+                    .show_ui(ui, |ui| {
+                        for step in [0.1_f64, 0.25, 0.5, 1.0, 2.0, 5.0] {
+                            ui.selectable_value(
+                                &mut view.grid_step_secs,
+                                step,
+                                format!("{} s", step),
+                            );
+                        }
+                    });
+            });
         });
 
         let interaction_rect = ui.available_rect_before_wrap();
@@ -410,15 +420,12 @@ impl TimelineEditor {
                             Sense::hover(),
                         );
                         let painter = ui.painter().with_clip_rect(viewport_rect);
-                        painter.rect_filled(
-                            viewport_rect,
-                            0.0,
-                            if row_index % 2 == 0 {
-                                Theme::bg_dark()
-                            } else {
-                                Theme::bg_panel()
-                            },
-                        );
+                        let row_background = if row_index % 2 == 0 {
+                            Theme::bg_dark()
+                        } else {
+                            Theme::bg_panel()
+                        };
+                        painter.rect_filled(viewport_rect, 0.0, row_background);
 
                         let tick_step =
                             ruler_tick_step(view.grid_step_secs, view.pixels_per_second);
@@ -453,7 +460,7 @@ impl TimelineEditor {
                                         pos2(x, viewport_rect.top()),
                                         pos2(x, viewport_rect.bottom()),
                                     ],
-                                    Stroke::new(1.5_f32, Color32::from_rgb(245, 75, 65)),
+                                    Stroke::new(1.5_f32, Theme::timeline_playhead_color()),
                                 );
                             }
                         }
@@ -479,6 +486,8 @@ impl TimelineEditor {
                             } else {
                                 cue_color.linear_multiply(0.24)
                             };
+                            let event_background = composite_over(row_background, fill);
+                            let event_text_color = Theme::contrasting_text_color(event_background);
                             painter.rect_filled(event_rect, 4.0, fill);
                             painter.rect_stroke(
                                 event_rect,
@@ -486,9 +495,12 @@ impl TimelineEditor {
                                 Stroke::new(
                                     if is_selected { 2.0_f32 } else { 1.2_f32 },
                                     if is_selected {
-                                        Theme::accent()
+                                        Theme::selection_outline()
                                     } else {
-                                        cue_color
+                                        Theme::contrast_safe_graphic_color(
+                                            cue_color,
+                                            row_background,
+                                        )
                                     },
                                 ),
                                 StrokeKind::Inside,
@@ -498,13 +510,13 @@ impl TimelineEditor {
                                 CueType::Audio | CueType::Play { target_id: None }
                                     if !cue.file_path.as_os_str().is_empty() =>
                                 {
-                                    draw_waveform(&painter, cue, event_rect, cue_color);
+                                    draw_waveform(&painter, cue, event_rect, event_text_color);
                                     painter.text(
                                         event_rect.left_top() + vec2(5.0, 2.0),
                                         Align2::LEFT_TOP,
                                         cue.name.as_str(),
                                         FontId::proportional(Theme::scaled_font_size(9.0)),
-                                        Theme::text(),
+                                        event_text_color,
                                     );
                                 }
                                 CueType::Fade { fade_in, .. } => {
@@ -513,7 +525,7 @@ impl TimelineEditor {
                                         Align2::CENTER_CENTER,
                                         if *fade_in { "FADE IN" } else { "FADE OUT" },
                                         FontId::proportional(Theme::scaled_font_size(9.0)),
-                                        cue_color,
+                                        event_text_color,
                                     );
                                 }
                                 CueType::Midi { .. } => {
@@ -522,7 +534,7 @@ impl TimelineEditor {
                                         Align2::CENTER_CENTER,
                                         "MIDI",
                                         FontId::proportional(Theme::scaled_font_size(9.0)),
-                                        cue_color,
+                                        event_text_color,
                                     );
                                 }
                                 CueType::Osc { .. } => {
@@ -531,7 +543,7 @@ impl TimelineEditor {
                                         Align2::CENTER_CENTER,
                                         "OSC",
                                         FontId::proportional(Theme::scaled_font_size(9.0)),
-                                        cue_color,
+                                        event_text_color,
                                     );
                                 }
                                 _ => {
@@ -540,7 +552,7 @@ impl TimelineEditor {
                                         Align2::CENTER_CENTER,
                                         cue.cue_type.label(),
                                         FontId::proportional(Theme::scaled_font_size(9.0)),
-                                        cue_color,
+                                        event_text_color,
                                     );
                                 }
                             }
@@ -722,7 +734,7 @@ impl TimelineEditor {
                                     ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                                 }
                                 let handle_color = if is_selected {
-                                    Color32::from_rgb(255, 244, 194)
+                                    Theme::selection_outline()
                                 } else {
                                     cue_color
                                 };
@@ -749,10 +761,7 @@ impl TimelineEditor {
                                             pos2(x, viewport_rect.top()),
                                             pos2(x, viewport_rect.bottom()),
                                         ],
-                                        Stroke::new(
-                                            0.8_f32,
-                                            Color32::from_rgba_unmultiplied(245, 72, 66, 170),
-                                        ),
+                                        Stroke::new(0.8_f32, Theme::selection_outline()),
                                     );
                                 }
                             }
@@ -796,7 +805,36 @@ fn ruler_tick_step(grid_step: f64, pixels_per_second: f32) -> f64 {
         .unwrap_or(60.0)
 }
 
-fn draw_waveform(painter: &Painter, cue: &Cue, rect: Rect, _color: Color32) {
+fn composite_over(background: Color32, overlay: Color32) -> Color32 {
+    let alpha = overlay.a() as f32 / 255.0;
+    let composite_channel = |background: u8, foreground: u8| {
+        let to_linear = |value: u8| {
+            let value = value as f32 / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let to_srgb = |value: f32| {
+            let value = if value <= 0.003_130_8 {
+                value * 12.92
+            } else {
+                1.055 * value.powf(1.0 / 2.4) - 0.055
+            };
+            (value.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        to_srgb(to_linear(foreground) * alpha + to_linear(background) * (1.0 - alpha))
+    };
+
+    Color32::from_rgb(
+        composite_channel(background.r(), overlay.r()),
+        composite_channel(background.g(), overlay.g()),
+        composite_channel(background.b(), overlay.b()),
+    )
+}
+
+fn draw_waveform(painter: &Painter, cue: &Cue, rect: Rect, waveform_color: Color32) {
     let buckets = cue.waveform.len() / 2;
     if buckets == 0 || cue.duration_secs <= 0.0 {
         painter.text(
@@ -804,7 +842,7 @@ fn draw_waveform(painter: &Painter, cue: &Cue, rect: Rect, _color: Color32) {
             Align2::CENTER_CENTER,
             "Waveform loading…",
             FontId::proportional(Theme::scaled_font_size(9.0)),
-            Theme::text_dim(),
+            waveform_color,
         );
         return;
     }
@@ -815,9 +853,8 @@ fn draw_waveform(painter: &Painter, cue: &Cue, rect: Rect, _color: Color32) {
     let columns = rect.width().ceil().clamp(1.0, 700.0) as usize;
     let center_y = rect.center().y + 3.0;
     let amplitude = (rect.height() - 12.0).max(2.0) * 0.43;
-    // A neutral, high-luminance trace stays readable over every Cue color and
-    // remains distinct from the pale-yellow selected-event overlay.
-    let waveform_color = Color32::from_rgb(238, 246, 255);
+    // The caller chooses black or white from the actual composited event fill,
+    // so the waveform and small event labels remain legible for every Cue color.
     let clipped = painter.with_clip_rect(rect);
 
     for column in 0..columns {
