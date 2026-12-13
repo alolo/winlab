@@ -29,9 +29,20 @@
 
 Список функций, которые ещё не реализованы, приведён в [FEATURES.md](FEATURES.md).
 
-### 5. Как сообщить о проблеме
+### 5. Как сообщить об ошибке
 
-В описании укажите версию TaSQ и Windows, модель аудиоинтерфейса и версию драйвера, тип подключения, частоту дискретизации, размер буфера, количество выходных каналов, число одновременно звучащих Cue и точные шаги для повторения проблемы. Перед отправкой удалите личные данные, локальные пути и конфиденциальное содержимое проектов.
+При отправке сообщения об ошибке по возможности укажите:
+
+- версию TaSQ;
+- версию Windows;
+- модель аудиоинтерфейса;
+- используемый драйвер: ASIO, WASAPI или DirectSound;
+- sample rate и размер буфера;
+- количество выходных каналов и одновременно воспроизводимых Audio Cue;
+- точные шаги, после которых возникла проблема;
+- диагностические логи TaSQ. Логи обновляются после полного закрытия программы.
+
+Не прикладывайте конфиденциальные шоу-проекты, личные данные или аудиоматериалы, на публикацию которых у вас нет прав.
 
 ------------------------------------------------------------------------
 
@@ -64,6 +75,17 @@ Recovery after device loss and reconnection has been tested with selected TASCAM
 
 See [FEATURES.md](FEATURES.md) for features that have not yet been implemented.
 
-### 5. Reporting an issue
+### 5. How to report an error
 
-Include the TaSQ and Windows versions, audio-interface model and driver version, connection type, sample rate, buffer size, output-channel count, number of simultaneously sounding Cues, and exact reproduction steps. Remove personal data, local paths, and confidential project content before sharing diagnostic material.
+When sending an error message, please include the following information if possible:
+
+- the TaSQ version;
+- the Windows version;
+- the audio interface model;
+- the driver being used: ASIO, WASAPI, or DirectSound;
+- sample rate and buffer size;
+- the number of output channels and simultaneously played Audio Cue;
+- the exact steps after which the problem occurred;
+- TaSQ diagnostic logs. The logs are updated after the program is completely closed.
+
+Do not attach confidential show projects, personal data, or audio materials for which you do not have the right to publish.
