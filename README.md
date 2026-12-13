@@ -84,9 +84,20 @@
 - Храните резервные копии проектов.
 - Не используйте Beta-сборку как единственную систему воспроизведения ответственного мероприятия без предварительной проверки на целевом оборудовании и подготовки резервного сценария.
 
-### Сообщить о проблеме
+### Как сообщить об ошибке
 
-Укажите версию TaSQ и Windows, модель аудиоинтерфейса и драйвер, sample rate, размер буфера, число выходных каналов, количество одновременно звучащих Cue и точные шаги для повторения. Перед отправкой удалите личные данные, локальные пути и конфиденциальное содержимое проектов.
+При отправке сообщения об ошибке по возможности укажите:
+
+- версию TaSQ;
+- версию Windows;
+- модель аудиоинтерфейса;
+- используемый драйвер: ASIO, WASAPI или DirectSound;
+- sample rate и размер буфера;
+- количество выходных каналов и одновременно воспроизводимых Audio Cue;
+- точные шаги, после которых возникла проблема;
+- диагностические логи TaSQ. Логи обновляются после полного закрытия программы.
+
+Не прикладывайте конфиденциальные шоу-проекты, личные данные или аудиоматериалы, на публикацию которых у вас нет прав.
 
 ### Лицензия и распространение
 
@@ -178,9 +189,20 @@ See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for detailed limitations. The status of i
 - Keep backup copies of your projects.
 - Do not rely on a Beta build as the only playback system for a critical show until it has been tested on the target hardware and a fallback plan is ready.
 
-### Reporting an issue
+### How to report an error
 
-Include the TaSQ and Windows versions, audio-interface model and driver, sample rate, buffer size, output-channel count, number of simultaneously sounding Cues, and exact reproduction steps. Remove personal data, local paths, and confidential project content before sharing diagnostic material.
+When sending an error message, please include the following information if possible:
+
+- the TaSQ version;
+- the Windows version;
+- the audio interface model;
+- the driver being used: ASIO, WASAPI, or DirectSound;
+- sample rate and buffer size;
+- the number of output channels and simultaneously played Audio Cue;
+- the exact steps after which the problem occurred;
+- TaSQ diagnostic logs. The logs are updated after the program is completely closed.
+
+Do not attach confidential show projects, personal data, or audio materials for which you do not have the right to publish.
 
 ### License and distribution
 
