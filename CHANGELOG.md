@@ -2,6 +2,16 @@
 
 ## Русская версия
 
+### 0.9.26 Beta
+
+**Waveform Seek и Playback Fade — исправление позиции Cue**
+
+- Исправлено ограничение повторного Waveform Seek назад во время Playing / Paused: после первого Seek можно перейти на более раннюю позицию без Stop.
+- Настроенный Cue Start отделён от начальной позиции конкретного запуска. Сохранённая позиция Stopped Cue больше не становится новым Cue Start и не ограничивает последующие Seek.
+- Fade In при запуске с сохранённой позиции и при каждом последующем Seek рассчитывается относительно настроенного Cue Start и фактической позиции исходного файла; предыдущая точка Seek не становится началом огибающей.
+- Поведение Fade Out не изменено.
+- Исправление проверено в Legacy и Sparse.
+
 ### 0.9.25 Beta
 
 **Playback Fade — исправление live-редактирования**
@@ -98,6 +108,16 @@
 ------------------------------------------------------------------------
 
 ## English version
+
+### 0.9.26 Beta
+
+**Waveform Seek and Playback Fade — Cue position fix**
+
+- Fixed backward Waveform Seek while Playing / Paused: after the first Seek, playback can move to an earlier position without Stop.
+- The configured Cue Start is now separate from the initial position of a playback instance. A stored position for a Stopped Cue no longer becomes a new Cue Start or restricts subsequent Seek operations.
+- Fade In after starting from a stored position and after each subsequent Seek is evaluated relative to the configured Cue Start and the actual source-media position; the previous Seek position does not become a new envelope origin.
+- Fade Out behavior is unchanged.
+- The fix has been verified in both Legacy and Sparse.
 
 ### 0.9.25 Beta
 

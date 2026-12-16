@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-pub(crate) const WORKER_PROTOCOL_VERSION: u32 = 10;
+pub(crate) const WORKER_PROTOCOL_VERSION: u32 = 11;
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const WORKER_FORCE_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -303,6 +303,8 @@ enum WorkerCommand {
         generation: u64,
         file: PathBuf,
         output_device: Option<String>,
+        #[serde(default)]
+        cue_start_secs: f64,
         start_secs: f64,
         end_secs: Option<f64>,
         duration_secs: f64,
@@ -422,6 +424,7 @@ fn audio_play_request_from_command(
             output_device: _,
             output_backend: _,
             output_device_id: _,
+            cue_start_secs,
             start_secs,
             end_secs,
             duration_secs,
@@ -443,6 +446,7 @@ fn audio_play_request_from_command(
             id,
             generation,
             file,
+            cue_start_secs,
             start_secs,
             end_secs,
             duration_secs,
@@ -533,6 +537,7 @@ fn worker_play_command_from_request(cue: AudioPlayRequest) -> WorkerCommand {
         generation: cue.generation,
         file: cue.file,
         output_device: None,
+        cue_start_secs: cue.cue_start_secs,
         start_secs: cue.start_secs,
         end_secs: cue.end_secs,
         duration_secs: cue.duration_secs,
@@ -1370,6 +1375,7 @@ pub(crate) fn spawn_audio_worker(
                         output_device,
                         output_backend: _,
                         output_device_id: _,
+                        cue_start_secs,
                         start_secs,
                         end_secs,
                         duration_secs,
@@ -1392,6 +1398,7 @@ pub(crate) fn spawn_audio_worker(
                         generation,
                         file,
                         output_device,
+                        cue_start_secs,
                         start_secs,
                         end_secs,
                         duration_secs,
@@ -2821,6 +2828,7 @@ pub(crate) fn run_audio_worker_manager(
                 output_device,
                 output_backend,
                 output_device_id,
+                cue_start_secs,
                 start_secs,
                 end_secs,
                 duration_secs,
@@ -3215,6 +3223,7 @@ pub(crate) fn run_audio_worker_manager(
                     output_device: None,
                     output_backend: None,
                     output_device_id: None,
+                    cue_start_secs,
                     start_secs,
                     end_secs,
                     duration_secs,
@@ -4668,6 +4677,7 @@ fn handle_worker_command(
             generation,
             file,
             output_device,
+            cue_start_secs,
             start_secs,
             end_secs,
             duration_secs,
@@ -4693,6 +4703,7 @@ fn handle_worker_command(
                 output_device,
                 output_backend: None,
                 output_device_id: None,
+                cue_start_secs,
                 start_secs,
                 end_secs,
                 duration_secs,
@@ -5089,6 +5100,7 @@ mod protocol_tests {
             generation: 7,
             file: PathBuf::from("audio/test.wav"),
             output_device: Some("TASCAM ASIO".to_string()),
+            cue_start_secs: 0.75,
             start_secs: 1.25,
             end_secs: Some(8.5),
             duration_secs: 12.0,
@@ -5109,7 +5121,19 @@ mod protocol_tests {
         };
         let encoded = serde_json::to_string(&command).expect("command serializes");
         let decoded: WorkerCommand = serde_json::from_str(&encoded).expect("command deserializes");
-        assert!(matches!(decoded, WorkerCommand::Play { generation: 7, .. }));
+        match decoded {
+            WorkerCommand::Play {
+                generation,
+                cue_start_secs,
+                start_secs,
+                ..
+            } => {
+                assert_eq!(generation, 7);
+                assert!((cue_start_secs - 0.75).abs() < f64::EPSILON);
+                assert!((start_secs - 1.25).abs() < f64::EPSILON);
+            }
+            _ => panic!("expected Play command"),
+        }
     }
 
     #[test]
@@ -5805,7 +5829,8 @@ mod play_batch_tests {
             output_device: None,
             output_backend: None,
             output_device_id: None,
-            start_secs: 0.0,
+            cue_start_secs: 2.5,
+            start_secs: 6.0,
             end_secs: None,
             duration_secs: 10.0,
             volume: 1.0,
@@ -5841,7 +5866,10 @@ mod play_batch_tests {
         assert!(matches!(
             decoded,
             WorkerCommand::PlayBatch { transaction_id: decoded_id, cues }
-                if decoded_id == transaction_id && cues.len() == 1
+                if decoded_id == transaction_id
+                    && cues.len() == 1
+                    && (cues[0].cue_start_secs - 2.5).abs() < f64::EPSILON
+                    && (cues[0].start_secs - 6.0).abs() < f64::EPSILON
         ));
     }
 

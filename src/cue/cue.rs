@@ -610,7 +610,7 @@ impl FadeCurve {
         (previous[1] + (1.0 - previous[1]) * local_t).clamp(0.0, 1.0)
     }
 
-    /// Evaluate the playback Fade In envelope from elapsed time within the current pass.
+    /// Evaluate the playback Fade In envelope from elapsed source-media time.
     pub fn playback_fade_in_gain(
         &self,
         elapsed_secs: f64,
@@ -628,7 +628,7 @@ impl FadeCurve {
         self.apply_with_points(progress, points)
     }
 
-    /// Evaluate the playback Fade Out envelope from the remaining time to the current pass boundary.
+    /// Evaluate the playback Fade Out envelope from the remaining source-media time to the Cue end.
     /// This intentionally evaluates curve(remaining / duration), matching AudioEngine.
     pub fn playback_fade_out_gain(
         &self,
@@ -1001,9 +1001,10 @@ impl Cue {
 
     /// Progress range used by the Cue List Duration bar.
     ///
-    /// The bar uses whichever configured playback range is wider. On the
-    /// final finite pass, when the wider Loop range contains Cue End, the
-    /// visual range shortens to Loop Start -> Cue End.
+    /// Start Point and End Point take precedence when they coincide with a
+    /// Loop boundary. A Start Point strictly inside the Loop displays from
+    /// Loop Start; an End Point strictly inside the Loop shortens the range
+    /// only while the final finite pass is being rendered.
     fn duration_progress_range(&self) -> (f64, f64) {
         let cue_start = if self.start_secs.is_finite() {
             self.start_secs.max(0.0)
@@ -1024,29 +1025,33 @@ impl Cue {
             || !loop_end.is_finite()
             || loop_start < 0.0
             || loop_end <= loop_start
+            || loop_end <= cue_start
             || loop_start >= cue_end
         {
             return (cue_start, cue_end);
         }
 
-        let cue_span = (cue_end - cue_start).max(0.0);
-        let loop_span = loop_end - loop_start;
-        if loop_span <= cue_span {
-            return (cue_start, cue_end);
-        }
+        // Boundaries are exclusive: a point exactly on Loop Start/End is
+        // still the authoritative Cue Start/End Point.
+        let start_inside_loop = cue_start > loop_start && cue_start < loop_end;
+        let end_inside_loop = cue_end > loop_start && cue_end < loop_end;
+        let range_start = if start_inside_loop {
+            loop_start
+        } else {
+            cue_start
+        };
 
         let playback_inside_loop =
             self.position_secs >= loop_start && self.position_secs < loop_end;
-        let final_pass_ends_inside_loop = playback_inside_loop
-            && self.loop_repeats_remaining == Some(0)
-            && cue_end > loop_start
-            && cue_end < loop_end;
-
-        if final_pass_ends_inside_loop {
-            (loop_start, cue_end)
+        let final_pass_ends_inside_loop =
+            end_inside_loop && playback_inside_loop && self.loop_repeats_remaining == Some(0);
+        let range_end = if end_inside_loop && !final_pass_ends_inside_loop {
+            loop_end
         } else {
-            (loop_start, loop_end)
-        }
+            cue_end
+        };
+
+        (range_start, range_end)
     }
 
     pub fn progress(&self) -> f32 {
@@ -1274,7 +1279,7 @@ mod fade_status_tests {
     }
 
     #[test]
-    fn duration_progress_uses_loop_start_to_cue_end_on_final_shortened_pass() {
+    fn duration_progress_keeps_cue_start_before_loop_on_final_shortened_pass() {
         let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
         cue.duration_secs = 40.0;
         cue.start_secs = 0.0;
@@ -1286,8 +1291,8 @@ mod fade_status_tests {
         cue.loop_repeats_remaining = Some(0);
         cue.position_secs = 8.5;
 
-        assert_duration_progress_range(&cue, 5.0, 12.0);
-        assert!((cue.progress() - 0.5).abs() < 0.001);
+        assert_duration_progress_range(&cue, 0.0, 12.0);
+        assert!((cue.progress() - (8.5 / 12.0)).abs() < 0.001);
     }
 
     #[test]
@@ -1303,12 +1308,12 @@ mod fade_status_tests {
         cue.loop_repeats_remaining = Some(1);
         cue.position_secs = 8.5;
 
-        assert_duration_progress_range(&cue, 5.0, 20.0);
-        assert!((cue.progress() - (3.5 / 15.0)).abs() < 0.001);
+        assert_duration_progress_range(&cue, 0.0, 20.0);
+        assert!((cue.progress() - (8.5 / 20.0)).abs() < 0.001);
     }
 
     #[test]
-    fn duration_progress_uses_wider_loop_range_for_partial_overlap() {
+    fn duration_progress_uses_cue_start_before_loop_for_partial_overlap() {
         let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
         cue.duration_secs = 40.0;
         cue.start_secs = 0.0;
@@ -1319,12 +1324,96 @@ mod fade_status_tests {
         cue.loop_region.count = 3;
 
         cue.position_secs = 3.0;
-        assert_duration_progress_range(&cue, 5.0, 20.0);
-        assert!(cue.progress().abs() < 0.001);
+        assert_duration_progress_range(&cue, 0.0, 20.0);
+        assert!((cue.progress() - 0.15).abs() < 0.001);
 
         cue.position_secs = 8.0;
+        assert_duration_progress_range(&cue, 0.0, 20.0);
+        assert!((cue.progress() - 0.4).abs() < 0.001);
+    }
+
+    #[test]
+    fn duration_progress_starts_at_loop_start_when_cue_start_is_inside_and_end_is_outside() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.duration_secs = 40.0;
+        cue.start_secs = 10.0;
+        cue.end_secs = Some(25.0);
+        cue.loop_region.enabled = true;
+        cue.loop_region.start_secs = 5.0;
+        cue.loop_region.end_secs = 20.0;
+        cue.loop_region.count = 3;
+        cue.position_secs = 17.5;
+
+        assert_duration_progress_range(&cue, 5.0, 25.0);
+        assert!((cue.progress() - 0.625).abs() < 0.001);
+    }
+
+    #[test]
+    fn duration_progress_keeps_cue_start_before_loop_until_final_pass_end() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.duration_secs = 40.0;
+        cue.start_secs = 2.0;
+        cue.end_secs = Some(12.0);
+        cue.loop_region.enabled = true;
+        cue.loop_region.start_secs = 5.0;
+        cue.loop_region.end_secs = 20.0;
+        cue.loop_region.count = 3;
+        cue.position_secs = 8.5;
+
+        assert_duration_progress_range(&cue, 2.0, 20.0);
+
+        cue.loop_repeats_remaining = Some(0);
+        assert_duration_progress_range(&cue, 2.0, 12.0);
+    }
+
+    #[test]
+    fn duration_progress_uses_loop_start_for_inside_start_on_final_pass() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.duration_secs = 40.0;
+        cue.start_secs = 10.0;
+        cue.end_secs = Some(12.0);
+        cue.loop_region.enabled = true;
+        cue.loop_region.start_secs = 5.0;
+        cue.loop_region.end_secs = 20.0;
+        cue.loop_region.count = 3;
+        cue.loop_repeats_remaining = Some(0);
+        cue.position_secs = 11.0;
+
+        assert_duration_progress_range(&cue, 5.0, 12.0);
+    }
+
+    #[test]
+    fn duration_progress_treats_loop_boundaries_as_outside_for_cue_points() {
+        let mut cue = Cue::new_audio(PathBuf::from("audio.wav"));
+        cue.duration_secs = 40.0;
+        cue.start_secs = 20.0;
+        cue.end_secs = Some(30.0);
+        cue.loop_region.enabled = true;
+        cue.loop_region.start_secs = 5.0;
+        cue.loop_region.end_secs = 20.0;
+        cue.loop_region.count = 3;
+        cue.position_secs = 25.0;
+
+        // Start Point at Loop End is outside, so the preceding Loop is ignored.
+        assert_duration_progress_range(&cue, 20.0, 30.0);
+
+        cue.start_secs = 5.0;
+        cue.end_secs = Some(12.0);
+        cue.loop_repeats_remaining = None;
+        cue.position_secs = 8.0;
+        // Start Point at Loop Start is outside, but has the same displayed origin.
         assert_duration_progress_range(&cue, 5.0, 20.0);
-        assert!((cue.progress() - 0.2).abs() < 0.001);
+
+        cue.start_secs = 2.0;
+        cue.end_secs = Some(20.0);
+        cue.loop_repeats_remaining = Some(0);
+        cue.position_secs = 8.0;
+        // End Point at Loop End is outside, so it is never shortened.
+        assert_duration_progress_range(&cue, 2.0, 20.0);
+
+        cue.end_secs = Some(5.0);
+        // End Point at Loop Start is outside and does not activate the Loop.
+        assert_duration_progress_range(&cue, 2.0, 5.0);
     }
 
     #[test]

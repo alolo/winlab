@@ -73,6 +73,10 @@ pub struct AudioPlayRequest {
     pub id: Uuid,
     pub generation: u64,
     pub file: PathBuf,
+    /// Configured Cue Start marker; distinct from the initial playback/parked position.
+    #[serde(default)]
+    pub cue_start_secs: f64,
+    /// Initial source position for this playback instance (may be a stored waveform seek).
     pub start_secs: f64,
     pub end_secs: Option<f64>,
     pub duration_secs: f64,
@@ -105,6 +109,9 @@ pub enum AudioCommand {
         /// Backend and stable identity for an explicit per-Cue endpoint.
         output_backend: Option<AudioBackend>,
         output_device_id: Option<String>,
+        /// Configured Cue Start marker, used as the lower Seek bound and Fade In origin.
+        cue_start_secs: f64,
+        /// Initial source position; may be later than the configured Cue Start marker.
         start_secs: f64,
         end_secs: Option<f64>,
         duration_secs: f64,
@@ -2573,11 +2580,12 @@ struct DynamicFade {
 const PLAYBACK_FADE_GAIN_EPSILON: f32 = 1.0e-6;
 const STOP_DECLICK_FADE_MS: f64 = 5.0;
 
-/// Evaluate both Playback Fade envelopes from the Cue's playback timeline.
+/// Evaluate both Playback Fade envelopes from the Cue's source-media timeline.
 ///
-/// Fade In uses monotonically elapsed rendered frames from Cue Start. Fade Out
-/// uses the remaining playback time until the Cue's final end, including any
-/// finite Loop passes still ahead. Loop boundaries never restart either fade.
+/// Fade In uses source-file progress from its Start origin, accumulating the
+/// media distance of completed Loop passes. Fade Out uses the remaining source
+/// timeline until the Cue's final end, including finite Loop passes still
+/// ahead. Loop boundaries never restart either fade.
 fn playback_fade_gains(
     fade_in_elapsed_secs: f64,
     fade_in_secs: f64,
@@ -2630,11 +2638,74 @@ fn playback_fade_duration_limit_secs(start_secs: f64, end_secs: f64) -> f64 {
     }
 }
 
-/// Elapsed playback time from the Cue's original start. This clock advances
-/// only when rendered audio frames are consumed, so Loop wraps and pauses do
-/// not restart or advance the Fade In envelope.
-fn playback_fade_elapsed_secs(playback_elapsed_frames: u64, source_sample_rate: u32) -> f64 {
-    playback_elapsed_frames as f64 / f64::from(source_sample_rate.max(1))
+/// Elapsed media time for the one-shot Fade In envelope.
+///
+/// Fade In follows the source-file timeline, not wall-clock/rendered time, so
+/// Speed Mode does not change the envelope position. Completed Loop passes are
+/// added to the media distance travelled, preventing the envelope from
+/// restarting when the playhead wraps to Loop Start. A seek within the current
+/// pass recalculates the gain from the requested media position.
+fn playback_fade_in_elapsed_secs(
+    position_secs: f64,
+    fade_origin_secs: f64,
+    loop_enabled: bool,
+    completed_loop_passes: u64,
+    fade_origin_loop_passes: u64,
+    loop_start_secs: f64,
+    loop_end_secs: f64,
+) -> f64 {
+    let position = if position_secs.is_finite() {
+        position_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let origin = if fade_origin_secs.is_finite() {
+        fade_origin_secs.max(0.0)
+    } else {
+        0.0
+    };
+
+    let completed_passes_since_origin =
+        completed_loop_passes.saturating_sub(fade_origin_loop_passes);
+    let loop_len = loop_end_secs - loop_start_secs;
+    if !loop_enabled
+        || !loop_start_secs.is_finite()
+        || !loop_end_secs.is_finite()
+        || loop_len <= 0.0
+        || completed_passes_since_origin == 0
+    {
+        return (position - origin).max(0.0);
+    }
+
+    // The first pass runs from the Fade origin to Loop End. Every subsequent
+    // completed pass contributes one full Loop length. The current pass is
+    // measured from Loop Start; seeking before Loop Start must not restart a
+    // Fade that has already crossed a Loop boundary.
+    let first_pass_secs = (loop_end_secs - origin).max(0.0);
+    let completed_repeat_secs = completed_passes_since_origin.saturating_sub(1) as f64 * loop_len;
+    let current_pass_secs = if position >= loop_end_secs {
+        loop_len + (position - loop_end_secs)
+    } else {
+        (position - loop_start_secs).max(0.0)
+    };
+
+    (first_pass_secs + completed_repeat_secs + current_pass_secs).max(0.0)
+}
+
+/// Evaluate the live control-thread volume fade at the instant a new Seek
+/// source is prepared. This prevents a replacement source from briefly
+/// starting at the pre-Seek volume before the next Worker tick.
+fn dynamic_fade_volume_at(fade: &DynamicFade) -> f32 {
+    if !fade.duration_secs.is_finite() || fade.duration_secs <= 0.0 {
+        return fade.target_vol;
+    }
+
+    let progress =
+        (fade.start_time.elapsed().as_secs_f64() / fade.duration_secs).clamp(0.0, 1.0) as f32;
+    let shaped = fade
+        .curve
+        .apply_with_points(progress, &fade.custom_fade_points);
+    fade.start_vol + (fade.target_vol - fade.start_vol) * shaped
 }
 
 /// Remaining playback time until the Cue's final end. A finite Loop contributes
@@ -2700,6 +2771,24 @@ fn completed_loop_passes_from_render_state(applied_count: i32, rendered_remainin
         0
     } else {
         (applied_count as u64).saturating_sub(rendered_remaining.max(0) as u64)
+    }
+}
+
+fn clamp_seek_position(position_secs: f64, cue_start_secs: f64, cue_end_secs: f64) -> f64 {
+    let min_position = if cue_start_secs.is_finite() {
+        cue_start_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let max_position = if cue_end_secs.is_finite() && cue_end_secs > 0.0 {
+        (cue_end_secs - 0.01).max(min_position)
+    } else {
+        f64::MAX
+    };
+    if position_secs.is_finite() {
+        position_secs.clamp(min_position, max_position)
+    } else {
+        min_position
     }
 }
 
@@ -2843,7 +2932,7 @@ struct ActivePlayer {
     generation: u64,
     file: PathBuf,
     sink: CuePlaybackSink,
-    start_secs: f64,
+    cue_start_secs: f64,
     end_secs: f64,
     base_volume: f32,
     current_volume: f32,
@@ -2861,7 +2950,10 @@ struct ActivePlayer {
     fade_out_secs: f64,
     requested_fade_in_secs: f64,
     requested_fade_out_secs: f64,
-    fade_duration_limit_secs: f64,
+    /// Fade In is anchored to the configured Cue Start marker.
+    fade_in_duration_limit_secs: f64,
+    /// Preserve the existing Fade Out duration cap based on the playback start.
+    fade_out_duration_limit_secs: f64,
     fade_curve: FadeCurve,
     custom_fade_points: Vec<[f32; 2]>,
     channel_routes: Arc<RwLock<Vec<ChannelRoute>>>,
@@ -2897,9 +2989,10 @@ struct ActivePlayer {
     loop_pcm_capture: Arc<LoopPcmCapture>,
     last_reported_loop_pcm_capture_iteration: u64,
     playback_elapsed_frames: Arc<AtomicU64>,
-    /// Rendered-frame position at which the current Fade In envelope began.
-    /// This is separate from the monotonic playback clock used by diagnostics.
-    fade_in_start_elapsed_frame: u64,
+    /// Source-file position at which the current one-shot Fade In envelope began.
+    fade_in_origin_secs: f64,
+    /// Rendered Loop passes already completed when this Fade In origin was set.
+    fade_in_origin_loop_passes: u64,
     render_loop_remaining_state: Arc<AtomicI32>,
     source_sample_rate: u32,
     paused_at: Option<f64>,
@@ -2963,14 +3056,14 @@ impl ActivePlayer {
         self.loop_runtime_active = self.loop_enabled
             && self.loop_end > self.loop_start
             && (remaining_passes == -1 || remaining_passes > 1);
-        self.fade_duration_limit_secs =
-            playback_fade_duration_limit_secs(self.start_secs, self.end_secs);
+        self.fade_in_duration_limit_secs =
+            playback_fade_duration_limit_secs(self.cue_start_secs, self.end_secs);
         self.fade_in_secs = self
             .requested_fade_in_secs
-            .min(self.fade_duration_limit_secs);
+            .min(self.fade_in_duration_limit_secs);
         self.fade_out_secs = self
             .requested_fade_out_secs
-            .min(self.fade_duration_limit_secs);
+            .min(self.fade_out_duration_limit_secs);
     }
 }
 
@@ -9455,15 +9548,23 @@ fn audio_worker_loop(
             }
 
             let loops_remaining = player.render_loop_remaining_state.load(Ordering::Acquire);
-            if cue_end_should_stop(
+            let cue_end_reached = cue_end_should_stop(
                 pos,
                 player.end_secs,
                 player.loop_enabled,
                 loops_remaining,
                 player.loop_start,
                 player.loop_end,
-            ) || player.sink.empty()
-            {
+            );
+            if cue_end_reached || player.sink.empty() {
+                // Fade Out's mathematical endpoint is exactly zero. Apply that
+                // endpoint to any queued mixer frames before retiring the sink;
+                // otherwise the Worker may observe Cue End before its next
+                // regular volume update.
+                if cue_end_reached && player.fade_out_secs > 0.0 {
+                    player.current_volume = 0.0;
+                    player.sink.set_volume(0.0);
+                }
                 player.sink.stop();
                 if request_sparse_player_retirement(&mut streams, player) {
                     finished_ids.push((player.id, player.generation));
@@ -9471,12 +9572,18 @@ fn audio_worker_loop(
                 continue;
             }
 
-            let fade_in_elapsed_frames = player
-                .playback_elapsed_frames
-                .load(Ordering::Relaxed)
-                .saturating_sub(player.fade_in_start_elapsed_frame);
-            let fade_in_elapsed_secs =
-                playback_fade_elapsed_secs(fade_in_elapsed_frames, player.source_sample_rate);
+            let rendered_loop_passes = player.render_loop_iterations.load(Ordering::Acquire);
+            let fade_loop_enabled =
+                player.loop_enabled || rendered_loop_passes > player.fade_in_origin_loop_passes;
+            let fade_in_elapsed_secs = playback_fade_in_elapsed_secs(
+                pos,
+                player.fade_in_origin_secs,
+                fade_loop_enabled,
+                rendered_loop_passes,
+                player.fade_in_origin_loop_passes,
+                player.loop_start,
+                player.loop_end,
+            );
 
             let fade_out_remaining_secs = playback_fade_out_remaining_secs(
                 player.loop_runtime_active,
@@ -9707,6 +9814,7 @@ fn handle_play_batch(
                 output_device: None,
                 output_backend: None,
                 output_device_id: None,
+                cue_start_secs: cue.cue_start_secs,
                 start_secs: cue.start_secs,
                 end_secs: cue.end_secs,
                 duration_secs: cue.duration_secs,
@@ -9987,6 +10095,7 @@ fn handle_command(
             output_device,
             output_backend: _,
             output_device_id: _,
+            cue_start_secs,
             start_secs,
             end_secs,
             duration_secs,
@@ -10068,6 +10177,26 @@ fn handle_command(
                 } else {
                     f64::MAX
                 });
+            // The configured Cue Start marker must not be replaced by a parked
+            // waveform position used as this playback instance's initial offset.
+            let cue_end_is_known =
+                effective_end.is_finite() && effective_end > 0.0 && effective_end < f64::MAX;
+            let mut cue_start_secs = if cue_start_secs.is_finite() {
+                cue_start_secs.max(0.0)
+            } else {
+                start_secs.max(0.0)
+            };
+            if cue_end_is_known {
+                cue_start_secs = cue_start_secs.min(effective_end);
+            }
+            let mut start_secs = if start_secs.is_finite() {
+                start_secs.max(cue_start_secs)
+            } else {
+                cue_start_secs
+            };
+            if cue_end_is_known {
+                start_secs = start_secs.min(effective_end);
+            }
             // Cue Start/End and Loop Start/End are independent regions.
             // Cue End is enforced by the render-side completion rule, not by
             // truncating the Loop source itself.
@@ -10092,18 +10221,23 @@ fn handle_command(
             };
             let loop_runtime_active =
                 loop_region_valid && (initial_loop_remaining == -1 || initial_loop_remaining > 1);
-            let fade_duration_limit_secs =
+            let fade_in_duration_limit_secs =
+                playback_fade_duration_limit_secs(cue_start_secs, effective_end);
+            // Keep the existing Fade Out cap unchanged: it is based on the
+            // actual playback start selected for this launch.
+            let fade_out_duration_limit_secs =
                 playback_fade_duration_limit_secs(start_secs, effective_end);
             let mut requested_fade_in_secs = sanitize_playback_fade_duration(fade_in_secs);
             let requested_fade_out_secs = sanitize_playback_fade_duration(fade_out_secs);
-            let mut effective_fade_in_secs = requested_fade_in_secs.min(fade_duration_limit_secs);
+            let mut effective_fade_in_secs =
+                requested_fade_in_secs.min(fade_in_duration_limit_secs);
             if replacing_existing && effective_fade_in_secs > 0.0 {
                 effective_fade_in_secs = effective_fade_in_secs
                     .max(0.02)
-                    .min(fade_duration_limit_secs);
+                    .min(fade_in_duration_limit_secs);
                 requested_fade_in_secs = effective_fade_in_secs;
             }
-            let fade_out_secs = requested_fade_out_secs.min(fade_duration_limit_secs);
+            let fade_out_secs = requested_fade_out_secs.min(fade_out_duration_limit_secs);
 
             let uses_global_default = output_device.is_none();
             let device_name = output_device.unwrap_or_else(|| default_device_name.to_string());
@@ -10134,19 +10268,16 @@ fn handle_command(
                 };
 
             info!(
-                "CUE OUTPUT ROUTING: cue={}, backend={}, device='{}', stream_channels={}, sample_rate={} Hz, routes={:?}",
+                "CUE OUTPUT ROUTING: cue={}, backend={}, device='{}', cue_start={:.6}s, playback_start={:.6}s, stream_channels={}, sample_rate={} Hz, routes={:?}",
                 id,
                 backend.short_label(),
                 device_name,
+                cue_start_secs,
+                start_secs,
                 output_channels,
                 sample_rate,
                 channel_routes
             );
-            let initial_volume = if effective_fade_in_secs > 0.0 {
-                0.0
-            } else {
-                volume
-            };
             let route_state = Arc::new(RwLock::new(channel_routes));
             let output_gains_state = Arc::new(RwLock::new(output_gains_db));
             {
@@ -10162,7 +10293,32 @@ fn handle_command(
             }
             let (automation_update_tx, automation_update_rx) = unbounded();
             let time_pitch_state = Arc::new(RwLock::new(time_pitch));
-            let position_state = Arc::new(AtomicU64::new(start_secs.max(0.0).to_bits()));
+            let initial_media_position = if initial_loop_wrap {
+                loop_start.max(0.0)
+            } else {
+                start_secs.max(0.0)
+            };
+            let initial_fade_in_elapsed_secs = playback_fade_in_elapsed_secs(
+                initial_media_position,
+                cue_start_secs,
+                loop_region_valid,
+                u64::from(initial_loop_wrap),
+                0,
+                loop_start,
+                effective_loop_end,
+            );
+            // Initialize only Fade In at the parked playback position. Fade Out
+            // keeps its existing runtime evaluation path unchanged.
+            let (initial_fade_in_gain, _) = playback_fade_gains(
+                initial_fade_in_elapsed_secs,
+                effective_fade_in_secs,
+                None,
+                0.0,
+                fade_curve,
+                &custom_fade_points,
+            );
+            let initial_volume = volume * initial_fade_in_gain;
+            let position_state = Arc::new(AtomicU64::new(initial_media_position.to_bits()));
             let prefetch_underrun_count = Arc::new(AtomicU64::new(0));
             let prefetch_underrun_frame_count = Arc::new(AtomicU64::new(0));
             let loops_remaining_state = Arc::new(AtomicI32::new(loop_count));
@@ -10347,7 +10503,7 @@ fn handle_command(
                 generation,
                 file,
                 sink,
-                start_secs,
+                cue_start_secs,
                 end_secs: if effective_end == f64::MAX {
                     0.0
                 } else {
@@ -10369,7 +10525,8 @@ fn handle_command(
                 fade_out_secs,
                 requested_fade_in_secs,
                 requested_fade_out_secs,
-                fade_duration_limit_secs,
+                fade_in_duration_limit_secs,
+                fade_out_duration_limit_secs,
                 fade_curve,
                 custom_fade_points,
                 channel_routes: route_state,
@@ -10414,7 +10571,8 @@ fn handle_command(
                 loop_pcm_capture,
                 last_reported_loop_pcm_capture_iteration: 0,
                 playback_elapsed_frames,
-                fade_in_start_elapsed_frame: 0,
+                fade_in_origin_secs: cue_start_secs,
+                fade_in_origin_loop_passes: 0,
                 render_loop_remaining_state,
                 source_sample_rate,
                 paused_at: None,
@@ -10573,13 +10731,9 @@ fn handle_command(
                 .find(|player| player.id == id && !player.stopping)
             {
                 player.apply_rendered_loop_updates();
-                let min_position = player.start_secs.max(0.0);
-                let max_position = if player.end_secs > 0.0 {
-                    (player.end_secs - 0.01).max(min_position)
-                } else {
-                    f64::MAX
-                };
-                let position = position_secs.clamp(min_position, max_position);
+                let requested_position = position_secs;
+                let position =
+                    clamp_seek_position(requested_position, player.cue_start_secs, player.end_secs);
                 let was_individually_paused = player_is_individually_paused(player);
                 let was_sparse_sink = player.sink.sparse_key().is_some();
                 // Retire the previous Sparse source before adding the new
@@ -10647,12 +10801,35 @@ fn handle_command(
                     } else {
                         loops_remaining_at_seek
                     };
+                // When a Seek lands at/past Loop End and another pass is
+                // available, the source's first audible frame is Loop Start.
+                let effective_position = if initial_loop_wrap {
+                    requested_loop.start_secs
+                } else {
+                    position
+                };
+                // Each replacement source owns its playhead state. A retired
+                // source may still finish a callback, but it can no longer
+                // publish an old position over this Seek's new playhead.
+                let new_position_state = Arc::new(AtomicU64::new(effective_position.to_bits()));
+                // Keep the rendered pass counter source-local as well. A
+                // callback from the retired source must not count an extra
+                // Loop pass for the replacement source.
+                let completed_rendered_passes =
+                    if loop_enabled_for_seek && player.applied_loop_count > 0 {
+                        completed_loops
+                    } else {
+                        player.render_loop_iterations.load(Ordering::Acquire)
+                    };
+                let completed_passes_for_seek =
+                    completed_rendered_passes.saturating_add(if initial_loop_wrap { 1 } else { 0 });
+                let render_loop_iterations_for_seek =
+                    Arc::new(AtomicU64::new(completed_passes_for_seek));
                 let loops_remaining_for_seek = Arc::new(AtomicI32::new(loops_remaining_at_seek));
                 let render_loop_remaining_for_seek =
                     Arc::new(AtomicI32::new(remaining_after_initial_boundary));
                 let loop_iterations_for_seek = Arc::new(AtomicU64::new(completed_loops));
                 if initial_loop_wrap {
-                    player.render_loop_iterations.fetch_add(1, Ordering::AcqRel);
                     player.render_loop_boundary_frame.store(
                         player.playback_elapsed_frames.load(Ordering::Acquire),
                         Ordering::Release,
@@ -10661,9 +10838,48 @@ fn handle_command(
                         .render_loop_boundary_position_bits
                         .store(requested_loop.start_secs.to_bits(), Ordering::Release);
                 }
-                // Keep elapsed playback time and audible loop history intact. Fade In
-                // continues unless the seek target is already beyond Loop End, in which
-                // case the new source performs an immediate wrap into a new pass.
+
+                let completed_passes_for_fade = completed_passes_for_seek;
+                let fade_loop_enabled_for_seek = loop_enabled_for_seek
+                    || completed_passes_for_fade > player.fade_in_origin_loop_passes;
+                let fade_in_elapsed_secs = playback_fade_in_elapsed_secs(
+                    effective_position,
+                    player.fade_in_origin_secs,
+                    fade_loop_enabled_for_seek,
+                    completed_passes_for_fade,
+                    player.fade_in_origin_loop_passes,
+                    requested_loop.start_secs,
+                    requested_loop.end_secs,
+                );
+                let loop_runtime_active_for_seek = loop_enabled_for_seek
+                    && (remaining_after_initial_boundary == -1
+                        || remaining_after_initial_boundary > 1);
+                let fade_out_remaining_secs = playback_fade_out_remaining_secs(
+                    loop_runtime_active_for_seek,
+                    remaining_after_initial_boundary,
+                    effective_position,
+                    player.end_secs,
+                    requested_loop.start_secs,
+                    requested_loop.end_secs,
+                );
+                let (fade_in_gain, fade_out_gain) = playback_fade_gains(
+                    fade_in_elapsed_secs,
+                    player.fade_in_secs,
+                    fade_out_remaining_secs,
+                    player.fade_out_secs,
+                    player.fade_curve,
+                    &player.custom_fade_points,
+                );
+                let seek_base_volume = player
+                    .dynamic_fade
+                    .as_ref()
+                    .map(dynamic_fade_volume_at)
+                    .unwrap_or(player.base_volume);
+                let seek_initial_volume = seek_base_volume * fade_in_gain * fade_out_gain;
+
+                // Keep the rendered Loop history intact. Fade In is evaluated
+                // from source-media progress plus completed Loop passes, so a
+                // wrap never restarts it and Speed Mode does not alter it.
                 let new_sparse_key = sparse_runtime_contract::CueKey {
                     id: sparse_runtime_contract::CueId(Uuid::new_v4().as_u128()),
                     generation: player.generation,
@@ -10678,7 +10894,7 @@ fn handle_command(
                         new_sparse_key,
                         &player.file,
                         position,
-                        player.current_volume,
+                        seek_initial_volume,
                         true,
                         loop_enabled_for_seek,
                         requested_loop.start_secs,
@@ -10697,10 +10913,10 @@ fn handle_command(
                         player.automation_update_rx.clone(),
                         retired_automation_points_tx.clone(),
                         player.time_pitch.clone(),
-                        player.position_state.clone(),
+                        new_position_state.clone(),
                         player.prefetch_underrun_count.clone(),
                         player.prefetch_underrun_frame_count.clone(),
-                        player.render_loop_iterations.clone(),
+                        render_loop_iterations_for_seek.clone(),
                         player.render_loop_boundary_frame.clone(),
                         player.render_loop_boundary_position_bits.clone(),
                         player.render_loop_boundary_endpoint_frame.clone(),
@@ -10726,7 +10942,7 @@ fn handle_command(
                         &player.mixer,
                         &player.file,
                         position,
-                        player.current_volume,
+                        seek_initial_volume,
                         true,
                         loop_enabled_for_seek,
                         requested_loop.start_secs,
@@ -10747,10 +10963,10 @@ fn handle_command(
                         player.automation_update_rx.clone(),
                         retired_automation_points_tx.clone(),
                         player.time_pitch.clone(),
-                        player.position_state.clone(),
+                        new_position_state.clone(),
                         player.prefetch_underrun_count.clone(),
                         player.prefetch_underrun_frame_count.clone(),
-                        player.render_loop_iterations.clone(),
+                        render_loop_iterations_for_seek.clone(),
                         player.render_loop_boundary_frame.clone(),
                         player.render_loop_boundary_position_bits.clone(),
                         player.render_loop_boundary_endpoint_frame.clone(),
@@ -10767,10 +10983,28 @@ fn handle_command(
                         .map(|(sink, rate, control)| (CuePlaybackSink::Legacy(sink), rate, control))
                 };
                 if let Some((new_sink, source_sample_rate, loop_update_control)) = new_sink_result {
+                    info!(
+                        "AUDIO_SEEK_SOURCE_REPLACED: cue_id={}, generation={}, requested_position={:.6}, clamped_position={:.6}, effective_position={:.6}, cue_start={:.6}, fade_in_origin={:.6}, fade_in_elapsed={:.6}, paused={}, fade_in_gain={:.6}, fade_out_gain={:.6}, initial_volume={:.6}, rendered_loop_passes={}",
+                        id,
+                        player.generation,
+                        requested_position,
+                        position,
+                        effective_position,
+                        player.cue_start_secs,
+                        player.fade_in_origin_secs,
+                        fade_in_elapsed_secs,
+                        was_individually_paused,
+                        fade_in_gain,
+                        fade_out_gain,
+                        seek_initial_volume,
+                        completed_passes_for_seek
+                    );
                     player.sink = new_sink;
                     player.loops_remaining = loops_remaining_for_seek;
                     player.loop_iterations = loop_iterations_for_seek;
                     player.last_reported_loop_iterations = completed_loops;
+                    player.render_loop_iterations = render_loop_iterations_for_seek;
+                    player.last_reported_render_loop_iterations = completed_rendered_passes;
                     player.render_loop_remaining_state = render_loop_remaining_for_seek;
                     player.loop_update_control = loop_update_control;
                     player.loop_enabled = loop_enabled_for_seek;
@@ -10784,21 +11018,24 @@ fn handle_command(
                     player.loop_runtime_active = loop_enabled_for_seek
                         && (remaining_after_initial_boundary == -1
                             || remaining_after_initial_boundary > 1);
-                    player.fade_duration_limit_secs =
-                        playback_fade_duration_limit_secs(player.start_secs, player.end_secs);
+                    player.fade_in_duration_limit_secs =
+                        playback_fade_duration_limit_secs(player.cue_start_secs, player.end_secs);
                     player.fade_in_secs = player
                         .requested_fade_in_secs
-                        .min(player.fade_duration_limit_secs);
+                        .min(player.fade_in_duration_limit_secs);
                     player.fade_out_secs = player
                         .requested_fade_out_secs
-                        .min(player.fade_duration_limit_secs);
+                        .min(player.fade_out_duration_limit_secs);
                     player.source_sample_rate = source_sample_rate;
                     player.stop_fade = stop_fade;
                     player.stopping = false;
                     player.pending_stop_completions.clear();
-                    player.paused_at = was_individually_paused.then_some(position);
-                    // Publish the requested playhead before a playing sink is released.
-                    atomic_store_f64(&player.position_state, position);
+                    player.position_state = new_position_state;
+                    player.current_volume = seek_initial_volume;
+                    player.paused_at = was_individually_paused.then_some(effective_position);
+                    // Publish the actual first media position before a playing
+                    // sink is released. The replacement source owns this state.
+                    atomic_store_f64(&player.position_state, effective_position);
                     restore_seek_sink_transport(&player.sink, was_individually_paused);
                 } else if was_sparse_sink {
                     let message = format!(
@@ -10841,7 +11078,7 @@ fn handle_command(
                 let mut new_start_secs = if start_secs.is_finite() {
                     start_secs.max(0.0)
                 } else {
-                    player.start_secs
+                    player.cue_start_secs
                 };
                 if new_end_secs > 0.0 {
                     new_start_secs = new_start_secs.min(new_end_secs);
@@ -10852,25 +11089,29 @@ fn handle_command(
                     new_start_secs,
                     current_position,
                 );
-                let previous_start_secs = player.start_secs;
+                let previous_start_secs = player.cue_start_secs;
                 let previous_end_secs = player.end_secs;
 
-                player.start_secs = new_start_secs;
+                player.cue_start_secs = new_start_secs;
                 player.end_secs = new_end_secs;
-                player.fade_duration_limit_secs =
+                let new_region_duration_limit_secs =
                     playback_fade_duration_limit_secs(new_start_secs, new_end_secs);
+                player.fade_in_duration_limit_secs = new_region_duration_limit_secs;
+                player.fade_out_duration_limit_secs = new_region_duration_limit_secs;
                 player.fade_in_secs = player
                     .requested_fade_in_secs
-                    .min(player.fade_duration_limit_secs);
+                    .min(player.fade_in_duration_limit_secs);
                 player.fade_out_secs = player
                     .requested_fade_out_secs
-                    .min(player.fade_duration_limit_secs);
+                    .min(player.fade_out_duration_limit_secs);
 
                 let seek_target = if start_moved_ahead {
                     // Start moved beyond the audible playhead. Reposition using
-                    // the existing Seek path, but begin a fresh Fade In epoch.
-                    player.fade_in_start_elapsed_frame =
-                        player.playback_elapsed_frames.load(Ordering::Acquire);
+                    // the existing Seek path and anchor a fresh Fade In epoch to
+                    // the new source-file Start Point.
+                    player.fade_in_origin_secs = new_start_secs;
+                    player.fade_in_origin_loop_passes =
+                        player.render_loop_iterations.load(Ordering::Acquire);
                     Some(new_start_secs)
                 } else {
                     None
@@ -11095,10 +11336,10 @@ fn handle_command(
                 player.requested_fade_out_secs = sanitize_playback_fade_duration(fade_out_secs);
                 player.fade_in_secs = player
                     .requested_fade_in_secs
-                    .min(player.fade_duration_limit_secs);
+                    .min(player.fade_in_duration_limit_secs);
                 player.fade_out_secs = player
                     .requested_fade_out_secs
-                    .min(player.fade_duration_limit_secs);
+                    .min(player.fade_out_duration_limit_secs);
                 player.fade_curve = fade_curve;
                 player.custom_fade_points = custom_fade_points;
             }
@@ -11451,12 +11692,120 @@ mod playback_fade_envelope_tests {
     }
 
     #[test]
-    fn fade_in_elapsed_is_monotonic_across_loop_boundaries() {
-        let before_wrap = playback_fade_elapsed_secs(480_000, 48_000);
-        let after_wrap = playback_fade_elapsed_secs(490_000, 48_000);
-        assert!((before_wrap - 10.0).abs() < 0.0001);
-        assert!((after_wrap - (490_000.0 / 48_000.0)).abs() < 0.0001);
-        assert!(after_wrap > before_wrap);
+    fn fade_in_uses_source_media_position_not_rendered_wall_time() {
+        // At 2x Speed, a source-file position of 6s is still 6s into the
+        // Fade In envelope, regardless of how much wall-clock time elapsed.
+        let elapsed = playback_fade_in_elapsed_secs(6.0, 0.0, false, 0, 0, 5.0, 20.0);
+        assert!((elapsed - 6.0).abs() < 0.0001);
+        let (gain, _) = gains(elapsed, 5.0, None, 0.0, FadeCurve::Linear);
+        assert_eq!(gain, 1.0);
+    }
+
+    #[test]
+    fn parked_playback_position_does_not_reanchor_fade_in_or_seek_minimum() {
+        let cue_start_secs = 0.0;
+        let parked_playback_position_secs = 6.0;
+        let elapsed = playback_fade_in_elapsed_secs(
+            parked_playback_position_secs,
+            cue_start_secs,
+            false,
+            0,
+            0,
+            0.0,
+            0.0,
+        );
+        let (fade_in_gain, _) =
+            playback_fade_gains(elapsed, 5.0, None, 0.0, FadeCurve::Linear, &[]);
+
+        assert_eq!(elapsed, 6.0);
+        assert_eq!(fade_in_gain, 1.0);
+        assert_eq!(clamp_seek_position(3.0, cue_start_secs, 20.0), 3.0);
+        assert_eq!(clamp_seek_position(3.0, 12.0, 20.0), 12.0);
+
+        // Fade In uses the configured Cue Start, while the existing Fade Out
+        // duration cap remains based on the playback start.
+        assert_eq!(
+            playback_fade_duration_limit_secs(cue_start_secs, 20.0),
+            20.0
+        );
+        assert_eq!(
+            playback_fade_duration_limit_secs(parked_playback_position_secs, 20.0),
+            14.0
+        );
+    }
+
+    #[test]
+    fn fade_in_seek_recalculates_from_source_position_within_first_pass() {
+        let at_six = playback_fade_in_elapsed_secs(6.0, 0.0, false, 0, 0, 5.0, 20.0);
+        let at_three = playback_fade_in_elapsed_secs(3.0, 0.0, false, 0, 0, 5.0, 20.0);
+        let at_five = playback_fade_in_elapsed_secs(5.0, 0.0, false, 0, 0, 5.0, 20.0);
+
+        let (gain_at_six, _) = gains(at_six, 5.0, None, 0.0, FadeCurve::Linear);
+        let (gain_at_three, _) = gains(at_three, 5.0, None, 0.0, FadeCurve::Linear);
+        let (gain_at_five, _) = gains(at_five, 5.0, None, 0.0, FadeCurve::Linear);
+
+        assert_eq!(gain_at_six, 1.0);
+        assert!((gain_at_three - 0.6).abs() < 0.0001);
+        assert_eq!(gain_at_five, 1.0);
+    }
+
+    #[test]
+    fn fade_in_continues_once_across_loop_passes_without_restarting() {
+        // Cue Start=0, Loop=[5, 20). The first pass contributes 20s;
+        // every later pass adds one Loop length instead of restarting Fade In.
+        let before_wrap = playback_fade_in_elapsed_secs(19.9, 0.0, true, 0, 0, 5.0, 20.0);
+        let after_wrap = playback_fade_in_elapsed_secs(5.0, 0.0, true, 1, 0, 5.0, 20.0);
+        let second_pass = playback_fade_in_elapsed_secs(6.0, 0.0, true, 1, 0, 5.0, 20.0);
+        let third_pass = playback_fade_in_elapsed_secs(5.0, 0.0, true, 2, 0, 5.0, 20.0);
+
+        assert!((before_wrap - 19.9).abs() < 0.0001);
+        assert!((after_wrap - 20.0).abs() < 0.0001);
+        assert!((second_pass - 21.0).abs() < 0.0001);
+        assert!((third_pass - 35.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn fade_in_longer_than_loop_continues_across_repeats_without_restarting() {
+        // Cue Start=0, Loop=[5, 6), Fade In=8s. The second pass continues
+        // from 6s of source-media progress rather than restarting at 0%.
+        let before_wrap = playback_fade_in_elapsed_secs(5.9, 0.0, true, 0, 0, 5.0, 6.0);
+        let after_wrap = playback_fade_in_elapsed_secs(5.0, 0.0, true, 1, 0, 5.0, 6.0);
+        let after_seek_back = playback_fade_in_elapsed_secs(5.1, 0.0, true, 1, 0, 5.0, 6.0);
+
+        let (before_gain, _) = gains(before_wrap, 8.0, None, 0.0, FadeCurve::Linear);
+        let (after_gain, _) = gains(after_wrap, 8.0, None, 0.0, FadeCurve::Linear);
+        let (seek_back_gain, _) = gains(after_seek_back, 8.0, None, 0.0, FadeCurve::Linear);
+
+        assert!((before_wrap - 5.9).abs() < 0.0001);
+        assert!((after_wrap - 6.0).abs() < 0.0001);
+        assert!((after_seek_back - 6.1).abs() < 0.0001);
+        assert!((before_gain - (5.9 / 8.0)).abs() < 0.0001);
+        assert!((after_gain - 0.75).abs() < 0.0001);
+        assert!((seek_back_gain - (6.1 / 8.0)).abs() < 0.0001);
+    }
+
+    #[test]
+    fn fade_in_origin_can_be_reanchored_after_live_start_point_edit() {
+        // A live Start Point edit on the second pass starts a fresh Fade epoch.
+        let at_new_start = playback_fade_in_elapsed_secs(12.0, 12.0, true, 1, 1, 5.0, 20.0);
+        let after_next_wrap = playback_fade_in_elapsed_secs(5.0, 12.0, true, 2, 1, 5.0, 20.0);
+
+        assert_eq!(at_new_start, 0.0);
+        assert!((after_next_wrap - 8.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn fade_out_endpoint_is_exactly_zero_for_every_curve_type() {
+        for curve in [
+            FadeCurve::Linear,
+            FadeCurve::SCurve,
+            FadeCurve::Logarithmic,
+            FadeCurve::Exponential,
+            FadeCurve::Custom,
+        ] {
+            let (_, fade_out_gain) = gains(0.0, 0.0, Some(0.0), 1.0, curve);
+            assert_eq!(fade_out_gain, 0.0, "curve={curve:?}");
+        }
     }
 
     #[test]

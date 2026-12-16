@@ -2,7 +2,7 @@
 
 ## Русская версия
 
-Этот документ описывает возможности TaSQ 0.9.25 Beta и функции, которые ещё находятся в разработке. Проверка на отдельных конфигурациях не означает гарантированной совместимости со всеми компьютерами и аудиодрайверами.
+Этот документ описывает возможности TaSQ 0.9.26 Beta и функции, которые ещё находятся в разработке. Проверка на отдельных конфигурациях не означает гарантированной совместимости со всеми компьютерами и аудиодрайверами.
 
 ### Реализовано
 
@@ -21,7 +21,7 @@
 - Master Volume, Cue Trim, Volume Automation, Speed / Pitch.
 - Live-редактирование Playback Fade In / Fade Out и Fade Curve. После изменения длительности или кривой gain пересчитывается по текущей позиции воспроизведения и новой огибающей; Legacy и Sparse используют общий evaluator.
 - Визуализация Fade непосредственно на Waveform соответствует выбранной Fade Curve, включая Custom.
-- Waveform Seek во время Playing / Fading и Paused с сохранением состояния транспорта; для Stopped Cue меняется только позиция следующего запуска. Общий Pause All gate не снимается.
+- Waveform Seek во время Playing / Fading и Paused с сохранением состояния транспорта; повторный Seek может перемещаться назад за предыдущую позицию без Stop. Для Stopped Cue сохраняется позиция следующего запуска, отдельно от настроенного Cue Start. Fade In рассчитывается относительно Cue Start и фактической позиции исходного файла; общий Pause All gate не снимается.
 - Runtime-редактирование Loop Enable / Disable, Loop Start, Loop End и Loop Count активной Cue без непреднамеренной остановки или перезапуска.
 - При изменении конечного количества проходов Finite → Finite сохраняется число уже завершённых проходов; переход Infinite → Finite начинает новый отсчёт.
 - Fade In / Fade Out привязаны к Cue Start / End, а не к каждому Loop pass: Fade In не перезапускается на каждом проходе, Fade Out выполняется после завершения конечного Loop.
@@ -84,7 +84,7 @@
 
 ## English version
 
-This document describes the features available in TaSQ 0.9.25 Beta and capabilities that are still in development. Testing with selected configurations does not guarantee compatibility with every computer or audio driver.
+This document describes the features available in TaSQ 0.9.26 Beta and capabilities that are still in development. Testing with selected configurations does not guarantee compatibility with every computer or audio driver.
 
 ### Implemented
 
@@ -103,7 +103,7 @@ This document describes the features available in TaSQ 0.9.25 Beta and capabilit
 - Master Volume, Cue Trim, Volume Automation, and Speed / Pitch.
 - Live editing of Playback Fade In / Fade Out and Fade Curves. After a duration or curve change, gain is recalculated from the current playback position and the new envelope; Legacy and Sparse use the same evaluator.
 - The Fade visualization directly on the Waveform follows the selected Fade Curve, including Custom.
-- Waveform Seek while Playing / Fading and Paused preserves the transport state; for a Stopped Cue, only the next start position is updated. The global Pause All gate is not released.
+- Waveform Seek while Playing / Fading and Paused preserves the transport state; repeated Seek can move backward beyond the previous Seek position without Stop. For a Stopped Cue, the next start position is stored separately from the configured Cue Start. Fade In is evaluated relative to Cue Start and the actual source-media position; the global Pause All gate is not released.
 - Runtime editing of Loop Enable / Disable, Loop Start, Loop End, and Loop Count for an active Cue without unintended stopping or restarting.
 - When changing finite loop counts (Finite → Finite), the number of completed passes is preserved; changing Infinite → Finite starts a new count.
 - Fade In / Fade Out are tied to Cue Start / End rather than each Loop pass: Fade In does not restart on every pass, and Fade Out runs after the finite Loop completes.

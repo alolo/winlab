@@ -2,7 +2,7 @@
 
 ## Русская версия
 
-Этот документ содержит известные ограничения TaSQ 0.9.25 Beta. Проверка на отдельных конфигурациях не является гарантией совместимости со всеми аудиоинтерфейсами и драйверами.
+Этот документ содержит известные ограничения TaSQ 0.9.26 Beta. Проверка на отдельных конфигурациях не является гарантией совместимости со всеми аудиоинтерфейсами и драйверами.
 
 ### 1. Высокая нагрузка Dante Virtual Soundcard
 
@@ -48,7 +48,7 @@
 
 ## English version
 
-This document lists known limitations of TaSQ 0.9.25 Beta. Testing with selected configurations does not guarantee compatibility with every audio interface and driver.
+This document lists known limitations of TaSQ 0.9.26 Beta. Testing with selected configurations does not guarantee compatibility with every audio interface and driver.
 
 ### 1. High Dante Virtual Soundcard load
 

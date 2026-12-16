@@ -3282,6 +3282,7 @@ impl TheatreShowCueApp {
             output_device_id: explicit_endpoint
                 .then(|| route_endpoint_id.clone())
                 .flatten(),
+            cue_start_secs: snapshot.start_secs,
             start_secs: start_position,
             end_secs: snapshot.end_secs,
             duration_secs: snapshot.duration_secs,
@@ -3565,6 +3566,7 @@ impl TheatreShowCueApp {
                         output_device_id: explicit_endpoint
                             .then(|| route_endpoint_id.clone())
                             .flatten(),
+                        cue_start_secs: cue_snapshot.start_secs,
                         start_secs: start_position,
                         end_secs: cue_snapshot.end_secs,
                         duration_secs: cue_snapshot.duration_secs,

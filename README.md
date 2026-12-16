@@ -4,7 +4,7 @@
 
 **TaSQ** — программа для управления аудио- и управляющими событиями во время театральных, концертных и других live-мероприятий.
 
-- **Версия:** `0.9.25 Beta`
+- **Версия:** `0.9.26 Beta`
 - **Платформа:** Windows x64
 - **Статус:** основная функциональность реализована. Beta-сборка проверена на ограниченном наборе аудиоинтерфейсов и драйверов; совместимость со всеми аппаратными конфигурациями не гарантируется.
 
@@ -24,6 +24,14 @@
 - Индивидуальный выбор выходного устройства для Audio Cue.
 - Событийное обнаружение аудиоустройств, индикация проблем endpoint и восстановление в проверенных конфигурациях.
 - MIDI Learn для основных транспортных и навигационных команд.
+
+### Изменения в 0.9.26 Beta относительно 0.9.25 Beta
+
+- Исправлен повторный Waveform Seek назад во время Playing / Paused: после первого Seek новая позиция больше не ограничивается предыдущей точкой Seek.
+- Настроенный Cue Start отделён от начальной позиции конкретного запуска. Если Stopped Cue запускается с сохранённой позиции, она не становится новым Cue Start и не меняет нижнюю границу последующих Seek.
+- Fade In при запуске с сохранённой позиции и при последующих Seek рассчитывается относительно настроенного Cue Start и фактической позиции исходного файла.
+- Fade Out сохраняет прежнее поведение.
+- Исправление работает в Legacy и Sparse.
 
 ### Изменения в 0.9.25 Beta относительно описания 0.9.2 Preview
 
@@ -109,7 +117,7 @@
 
 **TaSQ** is an application for controlling audio and control events during theatre, concerts, and other live events.
 
-- **Version:** `0.9.25 Beta`
+- **Version:** `0.9.26 Beta`
 - **Platform:** Windows x64
 - **Status:** The main feature set is implemented. The Beta build has been tested with a limited set of audio interfaces and drivers; compatibility with all hardware configurations is not guaranteed.
 
@@ -129,6 +137,14 @@
 - Per-Cue output-device selection.
 - Event-driven audio-device detection, endpoint issue indicators, and recovery in selected configurations.
 - MIDI Learn for core transport and navigation commands.
+
+### Changes in 0.9.26 Beta compared with 0.9.25 Beta
+
+- Fixed backward Waveform Seek while Playing / Paused: after the first Seek, a new position is no longer restricted by the previous Seek position.
+- The configured Cue Start is now separate from the initial position of a playback instance. When a Stopped Cue starts from a stored position, that position does not become a new Cue Start or the lower bound for later Seek operations.
+- Fade In after starting from a stored position and after subsequent Seeks is evaluated relative to the configured Cue Start and the actual source-media position.
+- Fade Out behavior remains unchanged.
+- The fix works in both Legacy and Sparse.
 
 ### Changes in 0.9.25 Beta compared with the 0.9.2 Preview description
 
