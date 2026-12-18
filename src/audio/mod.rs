@@ -1,4 +1,5 @@
 pub mod device_registry;
+pub mod dsp;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct OutputChannelInfo {
     pub index: usize,

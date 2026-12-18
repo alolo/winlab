@@ -937,6 +937,7 @@ impl CueTable {
                             WaitPhase::Pre,
                             cue.wait_phase,
                             cue.wait_started_at,
+                            cue.wait_paused_at,
                             cue.wait_duration_secs,
                             editing,
                             editing_focus_pending,
@@ -1117,6 +1118,7 @@ impl CueTable {
                             WaitPhase::Post,
                             cue.wait_phase,
                             cue.wait_started_at,
+                            cue.wait_paused_at,
                             cue.wait_duration_secs,
                             editing,
                             editing_focus_pending,
@@ -1688,6 +1690,7 @@ impl CueTable {
         phase: WaitPhase,
         active_phase: WaitPhase,
         wait_started_at: Option<Instant>,
+        wait_paused_at: Option<Instant>,
         wait_duration_secs: f64,
         editing: &mut Option<(Uuid, EditField, String)>,
         editing_focus_pending: &mut bool,
@@ -1695,7 +1698,7 @@ impl CueTable {
         _indent: u8,
     ) -> Rect {
         let is_editing = matches!(editing, Some((id, f, _)) if *id == cue_id && *f == field);
-        let now = Instant::now();
+        let now = wait_paused_at.unwrap_or_else(Instant::now);
         if is_editing {
             if let Some((_, _, ref mut buf)) = editing {
                 let response = Theme::input_scope(ui, |ui| {

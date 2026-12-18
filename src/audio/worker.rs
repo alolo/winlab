@@ -383,6 +383,18 @@ enum WorkerCommand {
         stop_on_finish: bool,
         curve: FadeCurve,
         custom_fade_points: Vec<[f32; 2]>,
+        #[serde(default)]
+        fade_cue_id: Option<Uuid>,
+    },
+    PauseFade {
+        id: Uuid,
+        #[serde(default)]
+        fade_cue_id: Option<Uuid>,
+    },
+    ResumeFade {
+        id: Uuid,
+        #[serde(default)]
+        fade_cue_id: Option<Uuid>,
     },
     SetOutputDevice {
         device_name: String,
@@ -1492,6 +1504,7 @@ pub(crate) fn spawn_audio_worker(
                         stop_on_finish,
                         curve,
                         custom_fade_points,
+                        fade_cue_id,
                     } => WorkerCommand::Fade {
                         id,
                         target_volume,
@@ -1499,7 +1512,14 @@ pub(crate) fn spawn_audio_worker(
                         stop_on_finish,
                         curve,
                         custom_fade_points,
+                        fade_cue_id,
                     },
+                    AudioCommand::PauseFade { id, fade_cue_id } => {
+                        WorkerCommand::PauseFade { id, fade_cue_id }
+                    }
+                    AudioCommand::ResumeFade { id, fade_cue_id } => {
+                        WorkerCommand::ResumeFade { id, fade_cue_id }
+                    }
                     AudioCommand::SetOutputDevice {
                         device_name,
                         endpoint_id: _,
@@ -3524,6 +3544,7 @@ pub(crate) fn run_audio_worker_manager(
                 stop_on_finish,
                 curve,
                 custom_fade_points,
+                fade_cue_id,
             }) => {
                 let key = cue_owners
                     .get(&id)
@@ -3539,8 +3560,23 @@ pub(crate) fn run_audio_worker_manager(
                         stop_on_finish,
                         curve,
                         custom_fade_points,
+                        fade_cue_id,
                     },
                 );
+            }
+            Ok(AudioCommand::PauseFade { id, fade_cue_id }) => {
+                let key = cue_owners
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| global_key.clone());
+                send_to_worker(&workers, &key, AudioCommand::PauseFade { id, fade_cue_id });
+            }
+            Ok(AudioCommand::ResumeFade { id, fade_cue_id }) => {
+                let key = cue_owners
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| global_key.clone());
+                send_to_worker(&workers, &key, AudioCommand::ResumeFade { id, fade_cue_id });
             }
             Ok(AudioCommand::SetOutputDevice {
                 device_name,
@@ -4857,6 +4893,7 @@ fn handle_worker_command(
             stop_on_finish,
             curve,
             custom_fade_points,
+            fade_cue_id,
         } => {
             engine.send(AudioCommand::Fade {
                 id,
@@ -4865,7 +4902,16 @@ fn handle_worker_command(
                 stop_on_finish,
                 curve,
                 custom_fade_points,
+                fade_cue_id,
             });
+            None
+        }
+        WorkerCommand::PauseFade { id, fade_cue_id } => {
+            engine.send(AudioCommand::PauseFade { id, fade_cue_id });
+            None
+        }
+        WorkerCommand::ResumeFade { id, fade_cue_id } => {
+            engine.send(AudioCommand::ResumeFade { id, fade_cue_id });
             None
         }
         WorkerCommand::SetOutputDevice {

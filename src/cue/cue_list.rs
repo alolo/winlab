@@ -1,6 +1,6 @@
 // src/cue/cue_list.rs — список кью
 
-use crate::cue::{Cue, CueState};
+use crate::cue::{Cue, CueState, CueType};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -54,8 +54,11 @@ impl CueList {
         for c in &mut self.cues {
             if matches!(
                 c.state,
-                CueState::Playing | CueState::FadingIn | CueState::FadingOut
+                CueState::Waiting | CueState::Playing | CueState::FadingIn | CueState::FadingOut
             ) {
+                if c.state == CueState::Waiting {
+                    c.paused_from_waiting = true;
+                }
                 c.state = CueState::Paused;
             }
         }
@@ -64,7 +67,16 @@ impl CueList {
     pub fn resume_all(&mut self) {
         for c in &mut self.cues {
             if c.state == CueState::Paused {
-                c.state = CueState::Playing;
+                if c.paused_from_waiting {
+                    c.paused_from_waiting = false;
+                    c.state = CueState::Waiting;
+                } else {
+                    c.state = match &c.cue_type {
+                        CueType::Fade { fade_in: true, .. } => CueState::FadingIn,
+                        CueType::Fade { fade_in: false, .. } => CueState::FadingOut,
+                        _ => CueState::Playing,
+                    };
+                }
             }
         }
     }
@@ -76,5 +88,78 @@ impl CueList {
             c.loop_repeats_remaining = None;
             c.clear_wait_runtime();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CueList;
+    use crate::cue::{Cue, CueState, CueType, FadeCurve};
+
+    #[test]
+    fn resume_all_restores_fade_in_and_fade_out_states_instead_of_playing() {
+        let mut list = CueList::new("Fade Resume Test");
+        let mut audio = Cue::new_typed(CueType::Audio);
+        audio.state = CueState::Playing;
+        let audio_id = audio.id;
+
+        let mut fade_in = Cue::new_typed(CueType::Fade {
+            target_id: Some(audio_id),
+            all_active: false,
+            fade_in: true,
+            duration_secs: 3.0,
+            stop_on_finish: false,
+            target_volume: Some(1.0),
+            fade_curve: FadeCurve::Linear,
+            custom_fade_points: vec![[0.0, 0.0], [1.0, 1.0]],
+        });
+        fade_in.state = CueState::FadingIn;
+
+        let mut fade_out = Cue::new_typed(CueType::Fade {
+            target_id: Some(audio_id),
+            all_active: false,
+            fade_in: false,
+            duration_secs: 3.0,
+            stop_on_finish: true,
+            target_volume: Some(0.0),
+            fade_curve: FadeCurve::Linear,
+            custom_fade_points: vec![[0.0, 0.0], [1.0, 1.0]],
+        });
+        fade_out.state = CueState::FadingOut;
+
+        let fade_in_id = fade_in.id;
+        let fade_out_id = fade_out.id;
+        list.add(audio);
+        list.add(fade_in);
+        list.add(fade_out);
+
+        list.pause_all();
+        assert_eq!(list.find(audio_id).unwrap().state, CueState::Paused);
+        assert_eq!(list.find(fade_in_id).unwrap().state, CueState::Paused);
+        assert_eq!(list.find(fade_out_id).unwrap().state, CueState::Paused);
+
+        list.resume_all();
+        assert_eq!(list.find(audio_id).unwrap().state, CueState::Playing);
+        assert_eq!(list.find(fade_in_id).unwrap().state, CueState::FadingIn);
+        assert_eq!(list.find(fade_out_id).unwrap().state, CueState::FadingOut);
+    }
+
+    #[test]
+    fn pause_all_and_resume_all_preserve_waiting_cues() {
+        let mut list = CueList::new("Wait Pause Test");
+        let mut waiting = Cue::new_typed(CueType::Audio);
+        waiting.state = CueState::Waiting;
+        let waiting_id = waiting.id;
+        list.add(waiting);
+
+        list.pause_all();
+        let paused = list.find(waiting_id).unwrap();
+        assert_eq!(paused.state, CueState::Paused);
+        assert!(paused.paused_from_waiting);
+
+        list.resume_all();
+        let resumed = list.find(waiting_id).unwrap();
+        assert_eq!(resumed.state, CueState::Waiting);
+        assert!(!resumed.paused_from_waiting);
     }
 }

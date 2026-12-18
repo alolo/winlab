@@ -2,6 +2,15 @@
 
 ## Русская версия
 
+### 0.9.27 Beta
+
+**Управление Fade, Pre-Wait / Post-Wait и Continue**
+
+- **Отмена ожидающих запусков при Fade Out + Stop:** при срабатывании `Fade Out` с включённым `Stop target when fade finished` немедленно отменяются ожидающие `Pre-Wait` / `Post-Wait` запуски целевого Cue и отложенные дочерние события групп (`Normal`, `Playlist`, `All Cues`, `Timeline`, включая вложенные группы), пока уже звучащие события плавно затухают.
+- **Пауза и возобновление Fade In / Fade Out:** `Pause` / `Pause All` и `Resume` / `Resume All` корректно замораживают и продолжают как состояние Fade Cue, так и живую огибающую `DynamicFade` в `Legacy` и `Sparse Runtime` без скачка громкости или досрочного завершения.
+- **Независимость Fade от Continue:** события `Fade In` и `Fade Out` изменяют громкость только уже запущенных событий (`Playing` / `FadingIn` / `FadingOut`), не запускают и не снимают с паузы сторонние или остановленные цели, не блокируют цепочки `Auto-Continue` / `Auto-Follow` целевого Cue и штатно выполняют собственный `Continue` (`Nothing`, `Auto-Continue`, `Auto-Follow`).
+- **Пауза и возобновление Pre-Wait / Post-Wait:** ожидающие события (`Waiting`) и активные таймеры `Post-Wait` приостанавливаются при `Pause` / `Pause All` с заморозкой обратного отсчёта в таблице и продолжают отсчёт с оставшегося времени при `Resume` / `Resume All`.
+
 ### 0.9.26 Beta
 
 **Waveform Seek и Playback Fade — исправление позиции Cue**
@@ -108,6 +117,15 @@
 ------------------------------------------------------------------------
 
 ## English version
+
+### 0.9.27 Beta
+
+**Fade, Pre-Wait / Post-Wait, and Continue control**
+
+- **Cancel pending launches on Fade Out + Stop:** triggering `Fade Out` with `Stop target when fade finished` enabled immediately cancels pending `Pre-Wait` / `Post-Wait` triggers on the target Cue and queued child launches in groups (`Normal`, `Playlist`, `All Cues`, `Timeline`, including nested groups), while already-playing audio continues to fade out smoothly.
+- **Pause and resume for Fade In / Fade Out:** `Pause` / `Pause All` and `Resume` / `Resume All` freeze and resume both the Fade Cue state and the live `DynamicFade` envelope in `Legacy` and `Sparse Runtime` without jumping to the target volume or timing out while paused.
+- **Fade separation from Continue chains:** `Fade In` and `Fade Out` modulate volume only on currently playing cues (`Playing` / `FadingIn` / `FadingOut`), do not start or unpause stopped/paused targets on their own, do not suppress the target Cue's `Auto-Continue` / `Auto-Follow` chain, and execute their own `Continue` mode (`Nothing`, `Auto-Continue`, `Auto-Follow`) consistently.
+- **Pause and resume for Pre-Wait / Post-Wait:** cues in `Waiting` (`Pre-Wait`) and active `Post-Wait` continuation timers pause on `Pause` / `Pause All` with their table countdown frozen, and resume from the remaining duration on `Resume` / `Resume All`.
 
 ### 0.9.26 Beta
 

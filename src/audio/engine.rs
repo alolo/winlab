@@ -207,6 +207,15 @@ pub enum AudioCommand {
         stop_on_finish: bool,
         curve: FadeCurve,
         custom_fade_points: Vec<[f32; 2]>,
+        fade_cue_id: Option<Uuid>,
+    },
+    PauseFade {
+        id: Uuid,
+        fade_cue_id: Option<Uuid>,
+    },
+    ResumeFade {
+        id: Uuid,
+        fade_cue_id: Option<Uuid>,
     },
     SetOutputDevice {
         device_name: String,
@@ -2430,6 +2439,7 @@ impl AudioEngine {
                     | AudioCommand::PlayBatch { .. }
                     | AudioCommand::Resume(_)
                     | AudioCommand::ResumeAll
+                    | AudioCommand::ResumeFade { .. }
                     | AudioCommand::Seek { .. }
                     | AudioCommand::SetCueRegion { .. }
                     | AudioCommand::TestOutput { .. }
@@ -2571,10 +2581,30 @@ struct DynamicFade {
     start_vol: f32,
     target_vol: f32,
     start_time: Instant,
+    paused_at: Option<Instant>,
+    fade_paused: bool,
+    fade_cue_id: Option<Uuid>,
     duration_secs: f64,
     stop_on_finish: bool,
     curve: FadeCurve,
     custom_fade_points: Vec<[f32; 2]>,
+}
+
+impl DynamicFade {
+    fn elapsed_secs_at(&self, now: Instant) -> f64 {
+        let end = self.paused_at.unwrap_or(now);
+        end.saturating_duration_since(self.start_time).as_secs_f64()
+    }
+
+    fn sync_pause(&mut self, should_pause: bool, now: Instant) {
+        if should_pause {
+            if self.paused_at.is_none() {
+                self.paused_at = Some(now);
+            }
+        } else if let Some(paused_at) = self.paused_at.take() {
+            self.start_time += now.saturating_duration_since(paused_at);
+        }
+    }
 }
 
 const PLAYBACK_FADE_GAIN_EPSILON: f32 = 1.0e-6;
@@ -2701,7 +2731,7 @@ fn dynamic_fade_volume_at(fade: &DynamicFade) -> f32 {
     }
 
     let progress =
-        (fade.start_time.elapsed().as_secs_f64() / fade.duration_secs).clamp(0.0, 1.0) as f32;
+        (fade.elapsed_secs_at(Instant::now()) / fade.duration_secs).clamp(0.0, 1.0) as f32;
     let shaped = fade
         .curve
         .apply_with_points(progress, &fade.custom_fade_points);
@@ -9611,8 +9641,8 @@ fn audio_worker_loop(
             }
 
             if let Some(ref fade) = player.dynamic_fade {
-                let elapsed = fade.start_time.elapsed().as_secs_f64();
-                if elapsed >= fade.duration_secs {
+                let elapsed = fade.elapsed_secs_at(Instant::now());
+                if !fade.fade_paused && elapsed >= fade.duration_secs {
                     player.base_volume = fade.target_vol;
                     let should_stop = fade.stop_on_finish;
                     player.dynamic_fade = None;
@@ -9631,16 +9661,22 @@ fn audio_worker_loop(
                         continue;
                     }
                 } else {
-                    let t = (elapsed / fade.duration_secs.max(0.001)) as f32;
+                    let t = if fade.duration_secs > 0.0 {
+                        (elapsed / fade.duration_secs).clamp(0.0, 1.0) as f32
+                    } else {
+                        1.0
+                    };
                     let shaped = fade.curve.apply_with_points(t, &fade.custom_fade_points);
                     let interpolated = fade.start_vol + (fade.target_vol - fade.start_vol) * shaped;
                     player.current_volume = interpolated * fade_in_gain * fade_out_gain;
                     player.sink.set_volume(player.current_volume);
-                    state = if fade.target_vol >= fade.start_vol {
-                        CueState::FadingIn
-                    } else {
-                        CueState::FadingOut
-                    };
+                    if !fade.fade_paused {
+                        state = if fade.target_vol >= fade.start_vol {
+                            CueState::FadingIn
+                        } else {
+                            CueState::FadingOut
+                        };
+                    }
                     let _ = pos_tx.try_send(PositionUpdate {
                         id: player.id,
                         generation: player.generation,
@@ -10058,6 +10094,9 @@ fn retire_replaced_players_for_batch(
                     start_vol: player.current_volume,
                     target_vol: 0.0,
                     start_time: restart_fade_at,
+                    paused_at: None,
+                    fade_paused: false,
+                    fade_cue_id: None,
                     duration_secs: 0.02,
                     stop_on_finish: true,
                     curve: FadeCurve::Linear,
@@ -10161,6 +10200,9 @@ fn handle_command(
                         start_vol: player.current_volume,
                         target_vol: 0.0,
                         start_time: restart_fade_at,
+                        paused_at: None,
+                        fade_paused: false,
+                        fade_cue_id: None,
                         duration_secs: 0.02,
                         stop_on_finish: true,
                         curve: FadeCurve::Linear,
@@ -10713,6 +10755,7 @@ fn handle_command(
         }
 
         AudioCommand::Pause(id) => {
+            let now = Instant::now();
             if let Some(player) = players
                 .iter_mut()
                 .rev()
@@ -10721,6 +10764,9 @@ fn handle_command(
                 let position = player.current_pos();
                 player.sink.pause();
                 player.paused_at = Some(position);
+                if let Some(fade) = player.dynamic_fade.as_mut() {
+                    fade.sync_pause(true, now);
+                }
             }
         }
 
@@ -11193,9 +11239,18 @@ fn handle_command(
                 player.sink.pause();
                 player.paused_at = Some(position);
             }
+            let now = Instant::now();
+            for player in players.iter_mut().filter(|player| !player.stopping) {
+                if player_is_paused(streams, player) {
+                    if let Some(fade) = player.dynamic_fade.as_mut() {
+                        fade.sync_pause(true, now);
+                    }
+                }
+            }
         }
 
         AudioCommand::Resume(id) => {
+            let now = Instant::now();
             let gated_device = players
                 .iter()
                 .rev()
@@ -11235,6 +11290,10 @@ fn handle_command(
                 {
                     player.paused_at = None;
                     player.sink.play();
+                    if let Some(fade) = player.dynamic_fade.as_mut() {
+                        let still_paused = fade.fade_paused;
+                        fade.sync_pause(still_paused, now);
+                    }
                 }
 
                 gate.store(false, Ordering::Release);
@@ -11245,16 +11304,25 @@ fn handle_command(
             {
                 player.paused_at = None;
                 player.sink.play();
+                if let Some(fade) = player.dynamic_fade.as_mut() {
+                    let still_paused = fade.fade_paused;
+                    fade.sync_pause(still_paused, now);
+                }
             }
         }
 
         AudioCommand::ResumeAll => {
+            let now = Instant::now();
             // Prepare every Sink while the shared endpoint gates are still
             // closed. Releasing each gate only after all Sinks are ready makes
             // the next output sample the common resume point for that endpoint.
             for player in players.iter_mut().filter(|player| !player.stopping) {
                 player.paused_at = None;
                 player.sink.play();
+                if let Some(fade) = player.dynamic_fade.as_mut() {
+                    fade.fade_paused = false;
+                    fade.sync_pause(false, now);
+                }
             }
             for (device_name, output) in streams.iter_mut() {
                 if let Some(gate) = &output.transport_paused {
@@ -11380,7 +11448,14 @@ fn handle_command(
             stop_on_finish,
             curve,
             custom_fade_points,
+            fade_cue_id,
         } => {
+            let now = Instant::now();
+            let transport_paused = players
+                .iter()
+                .rev()
+                .find(|player| player.id == id && !player.stopping)
+                .is_some_and(|player| player_is_paused(streams, player));
             if let Some(player) = players
                 .iter_mut()
                 .rev()
@@ -11389,12 +11464,52 @@ fn handle_command(
                 player.dynamic_fade = Some(DynamicFade {
                     start_vol: player.current_volume,
                     target_vol: target_volume,
-                    start_time: Instant::now(),
+                    start_time: now,
+                    paused_at: transport_paused.then_some(now),
+                    fade_paused: false,
+                    fade_cue_id,
                     duration_secs,
                     stop_on_finish,
                     curve,
                     custom_fade_points,
                 });
+            }
+        }
+
+        AudioCommand::PauseFade { id, fade_cue_id } => {
+            let now = Instant::now();
+            if let Some(player) = players
+                .iter_mut()
+                .rev()
+                .find(|player| player.id == id && !player.stopping)
+            {
+                if let Some(fade) = player.dynamic_fade.as_mut() {
+                    if fade_cue_id.is_none() || fade.fade_cue_id == fade_cue_id {
+                        fade.fade_paused = true;
+                        fade.sync_pause(true, now);
+                    }
+                }
+            }
+        }
+
+        AudioCommand::ResumeFade { id, fade_cue_id } => {
+            let now = Instant::now();
+            let transport_paused = players
+                .iter()
+                .rev()
+                .find(|player| player.id == id && !player.stopping)
+                .is_some_and(|player| player_is_paused(streams, player));
+            if let Some(player) = players
+                .iter_mut()
+                .rev()
+                .find(|player| player.id == id && !player.stopping)
+            {
+                if let Some(fade) = player.dynamic_fade.as_mut() {
+                    if fade_cue_id.is_none() || fade.fade_cue_id == fade_cue_id {
+                        fade.fade_paused = false;
+                        fade.sync_pause(transport_paused, now);
+                    }
+                }
             }
         }
 
@@ -12043,6 +12158,72 @@ mod seek_transport_tests {
         assert!(!sink.is_paused());
         assert_eq!(endpoint_source.next(), Some(0.0));
         assert!(endpoint_paused.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dynamic_fade_freezes_progress_while_paused_and_resumes_from_same_point() {
+        let t0 = Instant::now();
+        let mut fade = DynamicFade {
+            start_vol: 1.0,
+            target_vol: 0.0,
+            start_time: t0,
+            paused_at: None,
+            fade_paused: false,
+            fade_cue_id: None,
+            duration_secs: 4.0,
+            stop_on_finish: true,
+            curve: FadeCurve::Linear,
+            custom_fade_points: vec![[0.0, 0.0], [1.0, 1.0]],
+        };
+
+        let pause_at = t0 + Duration::from_secs(1);
+        fade.sync_pause(true, pause_at);
+        let during_pause = pause_at + Duration::from_secs(10);
+        assert!((fade.elapsed_secs_at(during_pause) - 1.0).abs() < 1e-6);
+
+        // Idempotent second pause must not overwrite the original pause timestamp.
+        fade.sync_pause(true, during_pause);
+        assert!((fade.elapsed_secs_at(during_pause) - 1.0).abs() < 1e-6);
+
+        let resume_at = pause_at + Duration::from_secs(10);
+        fade.sync_pause(false, resume_at);
+        let after_resume = resume_at + Duration::from_secs_f64(0.5);
+        assert!((fade.elapsed_secs_at(after_resume) - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dynamic_fade_stays_frozen_until_both_fade_and_transport_unpause() {
+        let t0 = Instant::now();
+        let mut fade = DynamicFade {
+            start_vol: 0.0,
+            target_vol: 1.0,
+            start_time: t0,
+            paused_at: None,
+            fade_paused: false,
+            fade_cue_id: Some(Uuid::new_v4()),
+            duration_secs: 4.0,
+            stop_on_finish: false,
+            curve: FadeCurve::Linear,
+            custom_fade_points: vec![[0.0, 0.0], [1.0, 1.0]],
+        };
+
+        let t1 = t0 + Duration::from_secs(1);
+        fade.fade_paused = true;
+        fade.sync_pause(true, t1);
+
+        let t2 = t1 + Duration::from_secs(3);
+        // Transport also pauses, then transport resumes while fade_paused is still true.
+        fade.sync_pause(true, t2);
+        let t3 = t2 + Duration::from_secs(4);
+        let transport_paused = false;
+        fade.sync_pause(fade.fade_paused || transport_paused, t3);
+        assert!((fade.elapsed_secs_at(t3 + Duration::from_secs(2)) - 1.0).abs() < 1e-6);
+
+        // Once the fade cue itself also resumes, elapsed advances from 1.0s.
+        let t4 = t3 + Duration::from_secs(2);
+        fade.fade_paused = false;
+        fade.sync_pause(fade.fade_paused || transport_paused, t4);
+        assert!((fade.elapsed_secs_at(t4 + Duration::from_secs(1)) - 2.0).abs() < 1e-6);
     }
 }
 

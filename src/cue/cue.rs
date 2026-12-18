@@ -818,7 +818,11 @@ pub struct Cue {
     #[serde(skip)]
     pub wait_started_at: Option<Instant>,
     #[serde(skip)]
+    pub wait_paused_at: Option<Instant>,
+    #[serde(skip)]
     pub wait_duration_secs: f64,
+    #[serde(skip)]
+    pub paused_from_waiting: bool,
     pub file_path: PathBuf,
     #[serde(default)]
     pub audio_channels: usize,
@@ -878,7 +882,9 @@ impl Cue {
             loop_repeats_remaining: None,
             wait_phase: WaitPhase::None,
             wait_started_at: None,
+            wait_paused_at: None,
             wait_duration_secs: 0.0,
+            paused_from_waiting: false,
             file_path,
             audio_channels: 2,
             volume: 1.0,
@@ -920,7 +926,9 @@ impl Cue {
             loop_repeats_remaining: None,
             wait_phase: WaitPhase::None,
             wait_started_at: None,
+            wait_paused_at: None,
             wait_duration_secs: 0.0,
+            paused_from_waiting: false,
             file_path: PathBuf::new(),
             audio_channels: 0,
             volume: 1.0,
@@ -947,7 +955,9 @@ impl Cue {
     pub fn clear_wait_runtime(&mut self) {
         self.wait_phase = WaitPhase::None;
         self.wait_started_at = None;
+        self.wait_paused_at = None;
         self.wait_duration_secs = 0.0;
+        self.paused_from_waiting = false;
     }
 
     pub fn is_active(&self) -> bool {

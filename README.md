@@ -4,7 +4,7 @@
 
 **TaSQ** — программа для управления аудио- и управляющими событиями во время театральных, концертных и других live-мероприятий.
 
-- **Версия:** `0.9.26 Beta`
+- **Версия:** `0.9.27 Beta`
 - **Платформа:** Windows x64
 - **Статус:** основная функциональность реализована. Beta-сборка проверена на ограниченном наборе аудиоинтерфейсов и драйверов; совместимость со всеми аппаратными конфигурациями не гарантируется.
 
@@ -24,6 +24,13 @@
 - Индивидуальный выбор выходного устройства для Audio Cue.
 - Событийное обнаружение аудиоустройств, индикация проблем endpoint и восстановление в проверенных конфигурациях.
 - MIDI Learn для основных транспортных и навигационных команд.
+
+### Изменения в 0.9.27 Beta относительно 0.9.26 Beta
+
+- Исправлена отмена ожидающих запусков при `Fade Out` с `Stop target when fade finished`: отменяются `Pre-Wait`, `Post-Wait` и отложенные дочерние события групп (`Normal`, `Playlist`, `All Cues`, `Timeline` и вложенных групп), пока звучащие события продолжают плавно затухать.
+- Добавлены корректные `Pause` и `Resume` для `Fade In` / `Fade Out` в `Legacy` и `Sparse Runtime` с заморозкой огибающей `DynamicFade` и сохранением оставшейся длительности.
+- Устранено смешивание логики `Fade In` / `Fade Out` и цепочек `Continue`: Fade управляет громкостью только играющих событий, не блокирует `Auto-Continue` / `Auto-Follow` целевых событий и корректно выполняет собственный режим `Continue`.
+- Добавлены корректные `Pause` и `Resume` для ожиданий `Pre-Wait` и `Post-Wait` с заморозкой обратного отсчёта и продолжением с оставшегося времени.
 
 ### Изменения в 0.9.26 Beta относительно 0.9.25 Beta
 
@@ -117,7 +124,7 @@
 
 **TaSQ** is an application for controlling audio and control events during theatre, concerts, and other live events.
 
-- **Version:** `0.9.26 Beta`
+- **Version:** `0.9.27 Beta`
 - **Platform:** Windows x64
 - **Status:** The main feature set is implemented. The Beta build has been tested with a limited set of audio interfaces and drivers; compatibility with all hardware configurations is not guaranteed.
 
@@ -137,6 +144,13 @@
 - Per-Cue output-device selection.
 - Event-driven audio-device detection, endpoint issue indicators, and recovery in selected configurations.
 - MIDI Learn for core transport and navigation commands.
+
+### Changes in 0.9.27 Beta compared with 0.9.26 Beta
+
+- Fixed pending launch cancellation when triggering `Fade Out` with `Stop target when fade finished`: pending `Pre-Wait`, `Post-Wait`, and queued child launches in groups (`Normal`, `Playlist`, `All Cues`, `Timeline`, and nested groups) are cancelled while already-playing audio fades out smoothly.
+- Fixed `Pause` and `Resume` for `Fade In` / `Fade Out` in both `Legacy` and `Sparse Runtime`, freezing `DynamicFade` progress and preserving the remaining fade duration.
+- Separated `Fade In` / `Fade Out` from `Continue` chains: Fade modulates only currently playing targets, no longer suppresses target `Auto-Continue` / `Auto-Follow` chains, and follows its own `Continue` configuration (`Nothing`, `Auto-Continue`, `Auto-Follow`).
+- Fixed `Pause` and `Resume` for `Pre-Wait` and `Post-Wait` delays, freezing countdown display while paused and resuming from the remaining duration.
 
 ### Changes in 0.9.26 Beta compared with 0.9.25 Beta
 

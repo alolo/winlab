@@ -659,12 +659,16 @@ struct PendingTrigger {
     /// Cue that scheduled this trigger, used to cancel its automatic chain on Stop/Pause.
     source_cue_id: Option<Uuid>,
     fire_at: Instant,
+    /// When set, this trigger is paused and must neither fire nor advance until resumed.
+    paused_at: Option<Instant>,
     action: PendingAction,
     /// Original GO timestamp, retained across Pre/Post-Wait and group segments
     /// so end-to-end GO latency remains measurable after scheduled delays.
     go_received_at: Option<Instant>,
 }
 
+<<<<<<< Updated upstream
+=======
 /// Collect a stop scope from the selected target (including nested groups),
 /// or from the currently active Cues. No project configuration is changed.
 fn fade_stop_scope(
@@ -732,6 +736,76 @@ fn pending_follow_targets_scope(
         && next_id.is_some_and(|id| affected.contains(&id))
 }
 
+fn pause_cue_wait_fields(cue: &mut Cue, now: Instant) {
+    let was_waiting = cue.state == CueState::Waiting;
+    if was_waiting {
+        cue.paused_from_waiting = true;
+    }
+    if cue.wait_phase != WaitPhase::None && cue.wait_paused_at.is_none() {
+        if was_waiting {
+            if let Some(started_at) = cue.wait_started_at {
+                if now >= started_at {
+                    cue.position_secs = now
+                        .duration_since(started_at)
+                        .as_secs_f64()
+                        .min(cue.wait_duration_secs.max(0.0));
+                }
+            }
+        }
+        cue.wait_paused_at = Some(now);
+    }
+    cue.state = CueState::Paused;
+}
+
+fn resume_cue_wait_fields(cue: &mut Cue, now: Instant) {
+    if let Some(paused_at) = cue.wait_paused_at.take() {
+        let pause_duration = now.saturating_duration_since(paused_at);
+        if let Some(started_at) = &mut cue.wait_started_at {
+            *started_at += pause_duration;
+        }
+    }
+}
+
+fn pause_matching_pending_triggers(
+    triggers: &mut [PendingTrigger],
+    now: Instant,
+    mut matches: impl FnMut(&PendingTrigger) -> bool,
+) {
+    for trigger in triggers.iter_mut() {
+        if matches(trigger) && trigger.paused_at.is_none() {
+            trigger.paused_at = Some(now);
+        }
+    }
+}
+
+fn resume_matching_pending_triggers(
+    triggers: &mut [PendingTrigger],
+    now: Instant,
+    mut matches: impl FnMut(&PendingTrigger) -> bool,
+) {
+    for trigger in triggers.iter_mut() {
+        if matches(trigger) {
+            if let Some(paused_at) = trigger.paused_at.take() {
+                trigger.fire_at += now.saturating_duration_since(paused_at);
+            }
+        }
+    }
+}
+
+fn fade_resume_clock_and_remaining(
+    duration_secs: f64,
+    saved_elapsed_secs: f64,
+    now: Instant,
+) -> (Instant, f64) {
+    let duration = duration_secs.max(0.0);
+    let elapsed = saved_elapsed_secs.clamp(0.0, duration);
+    let remaining = (duration - elapsed).max(0.0);
+    let shifted_start = now
+        .checked_sub(std::time::Duration::from_secs_f64(elapsed))
+        .unwrap_or(now);
+    (shifted_start, remaining)
+}
+
 fn retain_pending_trigger_queues(
     pending: &mut Vec<PendingTrigger>,
     ready: &mut VecDeque<PendingTrigger>,
@@ -749,6 +823,7 @@ fn can_fade_out_audio(cue: &Cue) -> bool {
         )
 }
 
+>>>>>>> Stashed changes
 #[derive(Debug, Clone)]
 struct ActivePlaylist {
     group_id: Uuid,
@@ -774,7 +849,6 @@ struct ActiveAllCues {
     segments: Vec<AllCuesSegment>,
     next_segment_idx: usize,
     remaining: HashSet<Uuid>,
-    fade_cancelled_children: HashSet<Uuid>,
     fade_in_secs: f64,
     fade_out_secs: f64,
 }
@@ -794,54 +868,6 @@ struct ActiveTimeline {
     paused_at: Option<Instant>,
     fade_in_secs: f64,
     fade_out_secs: f64,
-}
-
-fn cancel_fade_stop_group_runs(
-    affected: &HashSet<Uuid>,
-    playlists: &mut Vec<ActivePlaylist>,
-    all_cues: &mut Vec<ActiveAllCues>,
-    timelines: &mut Vec<ActiveTimeline>,
-    normal: &mut HashSet<Uuid>,
-) {
-    playlists.retain(|run| !affected.contains(&run.group_id));
-    all_cues.retain(|run| !affected.contains(&run.group_id));
-    timelines.retain(|run| !affected.contains(&run.group_id));
-    normal.retain(|id| !affected.contains(id));
-
-    // If only one member of a managed group was targeted, preserve the
-    // parent and unaffected siblings; never release a cancelled future child.
-    for run in playlists {
-        let current_idx = run.current_idx;
-        let mut index = 0;
-        run.children.retain(|id| {
-            let keep = index <= current_idx || !affected.contains(id);
-            index += 1;
-            keep
-        });
-    }
-    for run in all_cues {
-        run.fade_cancelled_children.extend(
-            run.remaining
-                .iter()
-                .copied()
-                .filter(|id| affected.contains(id)),
-        );
-    }
-    for run in timelines {
-        run.pending
-            .retain(|pending| !affected.contains(&pending.cue_id));
-    }
-}
-
-fn fade_stopped_group_has_live_members(
-    members: &[(Uuid, u64)],
-    generations: &HashMap<Uuid, u64>,
-    cue_list: &CueList,
-) -> bool {
-    members.iter().any(|(id, generation)| {
-        generations.get(id) == Some(generation)
-            && cue_list.find(*id).is_some_and(|cue| cue.is_active())
-    })
 }
 
 /// Build consecutive All Cues launch segments. A non-zero pre-wait starts
@@ -1073,7 +1099,11 @@ pub struct TheatreShowCueApp {
     bottom_panel_resize_release_guard: bool,
     notes_sidebar_open: bool,
     fade_started_at: HashMap<Uuid, Instant>,
+<<<<<<< Updated upstream
     fade_managed_targets: HashSet<Uuid>,
+=======
+    /// Target audio Cues with an active `DynamicFade` owned by a Fade Cue.
+    fade_active_targets: HashMap<Uuid, Vec<Uuid>>,
     /// Playing audio explicitly stopped by Fade Out: bypass its own Post-Wait
     /// and continuation on the terminal worker update.
     fade_stopping_audio: HashSet<Uuid>,
@@ -1083,6 +1113,7 @@ pub struct TheatreShowCueApp {
     /// Do not resurrect a cancelled target through a reentrant same-batch
     /// trigger. A new operator GO starts a new transaction and clears this.
     fade_cancelled_in_transaction: HashSet<Uuid>,
+>>>>>>> Stashed changes
     /// Cue IDs whose current playback was started/resumed with Resume Selected.
     /// Their configured Auto-Continue/Auto-Follow is preserved in the project,
     /// but suppressed for this one playback instance only.
@@ -1122,9 +1153,6 @@ pub struct TheatreShowCueApp {
     waveform_total_cues: usize,
     waveform_cache_stats_before: AudioAnalysisCacheStats,
     pending_triggers: Vec<PendingTrigger>,
-    /// Due callbacks remain cancellable until actually dispatched, including
-    /// other actions from the same deadline/GUI frame.
-    ready_pending_triggers: VecDeque<PendingTrigger>,
     /// Local date + configured clock value used to deduplicate each daily time trigger.
     time_trigger_last_fired: HashMap<Uuid, String>,
     active_playlists: Vec<ActivePlaylist>,
@@ -1436,7 +1464,6 @@ impl TheatreShowCueApp {
             performance_monitor: PerformanceMonitor::new(),
             status_msg: "Ready — drag audio files here or add events from the toolbar".to_string(),
             pending_triggers: Vec::new(),
-            ready_pending_triggers: VecDeque::new(),
             time_trigger_last_fired: HashMap::new(),
             active_playlists: Vec::new(),
             active_all_cues: Vec::new(),
@@ -1454,10 +1481,14 @@ impl TheatreShowCueApp {
             bottom_panel_resize_release_guard: false,
             notes_sidebar_open: true,
             fade_started_at: HashMap::new(),
+<<<<<<< Updated upstream
             fade_managed_targets: HashSet::new(),
+=======
+            fade_active_targets: HashMap::new(),
             fade_stopping_audio: HashSet::new(),
             fade_stopping_groups: HashMap::new(),
             fade_cancelled_in_transaction: HashSet::new(),
+>>>>>>> Stashed changes
             continuation_suppressed_once: HashSet::new(),
             audio_generations: HashMap::new(),
             launch_transaction_depth: 0,
@@ -1662,35 +1693,19 @@ impl TheatreShowCueApp {
             self.record_go_received_at(go_received_at);
             self.begin_launch_transaction();
             self.resume_timeline_scheduler(selected_id);
+            let now = Instant::now();
             let mut resumed_ids = Vec::new();
             for cue_id in descendants
                 .into_iter()
                 .filter(|cue_id| *cue_id != selected_id)
             {
-                let Some(cue_snapshot) = self.cue_list.find(cue_id).cloned() else {
-                    continue;
-                };
-                if cue_snapshot.state != CueState::Paused {
-                    continue;
+                if self.resume_paused_cue_transport(cue_id, now).is_some() {
+                    resumed_ids.push(cue_id);
                 }
-                if cue_owns_audio_stream(&cue_snapshot) {
-                    self.audio.send(AudioCommand::Resume(cue_id));
-                }
-                if let Some(cue) = self.cue_list.find_mut(cue_id) {
-                    cue.state = match &cue.cue_type {
-                        CueType::Fade { fade_in: true, .. } => CueState::FadingIn,
-                        CueType::Fade { fade_in: false, .. } => CueState::FadingOut,
-                        _ => CueState::Playing,
-                    };
-                }
-                self.report.record(
-                    &cue_snapshot.number,
-                    &cue_snapshot.name,
-                    cue_snapshot.position_secs,
-                    "Resume",
-                );
-                resumed_ids.push(cue_id);
             }
+            resume_matching_pending_triggers(&mut self.pending_triggers, now, |trigger| {
+                trigger.cue_id == selected_id || trigger.source_cue_id == Some(selected_id)
+            });
             if let Some(group) = self.cue_list.find_mut(selected_id) {
                 if group.state == CueState::Paused {
                     group.state = CueState::Playing;
@@ -1753,22 +1768,7 @@ impl TheatreShowCueApp {
 
         self.record_go_received_at(go_received_at);
         self.begin_launch_transaction();
-        if cue_owns_audio_stream(&snapshot) {
-            self.audio.send(AudioCommand::Resume(selected_id));
-        }
-        if let Some(cue) = self.cue_list.find_mut(selected_id) {
-            cue.state = match &cue.cue_type {
-                CueType::Fade { fade_in: true, .. } => CueState::FadingIn,
-                CueType::Fade { fade_in: false, .. } => CueState::FadingOut,
-                _ => CueState::Playing,
-            };
-        }
-        self.report.record(
-            &snapshot.number,
-            &snapshot.name,
-            snapshot.position_secs,
-            "Resume",
-        );
+        self.resume_paused_cue_transport(selected_id, Instant::now());
         self.restore_auto_continue_after_resume(selected_id);
         self.end_launch_transaction();
         self.status_msg = format!("▶ Resumed: {}", snapshot.name);
@@ -1827,9 +1827,6 @@ impl TheatreShowCueApp {
             let Some(next_id) = self.next_auto_cue_id(current_id) else {
                 return;
             };
-            if self.fade_target_is_next_or_container(current_id, next_id) {
-                return;
-            }
             if self.pending_triggers.iter().any(|trigger| {
                 trigger.cue_id == next_id || trigger.source_cue_id == Some(current_id)
             }) {
@@ -1852,6 +1849,7 @@ impl TheatreShowCueApp {
                     cue_id: current_id,
                     source_cue_id: Some(current_id),
                     fire_at: now + Duration::from_secs_f64(post_wait),
+                    paused_at: None,
                     action: PendingAction::ClearWait,
                     go_received_at: self.launch_transaction_go_received_at,
                 });
@@ -1859,6 +1857,7 @@ impl TheatreShowCueApp {
                     cue_id: next_id,
                     source_cue_id: Some(current_id),
                     fire_at: now + Duration::from_secs_f64(post_wait),
+                    paused_at: None,
                     action: if next_state == CueState::Paused {
                         PendingAction::ResumeCue
                     } else {
@@ -1888,13 +1887,38 @@ impl TheatreShowCueApp {
     }
 
     fn resume_paused_cue_for_auto_chain(&mut self, cue_id: Uuid) -> bool {
-        let Some(snapshot) = self.cue_list.find(cue_id).cloned() else {
+        let Some(snapshot) = self.resume_paused_cue_transport(cue_id, Instant::now()) else {
             return false;
         };
-        if snapshot.state != CueState::Paused {
-            return false;
-        }
+        info!(
+            "AUTO_CHAIN_RESUME_CUE: cue_id={}, number='{}', name='{}', position={:.3}s",
+            snapshot.id, snapshot.number, snapshot.name, snapshot.position_secs
+        );
+        true
+    }
 
+    fn resume_paused_cue_transport(&mut self, cue_id: Uuid, now: Instant) -> Option<Cue> {
+        let snapshot = self.cue_list.find(cue_id).cloned()?;
+        if snapshot.state != CueState::Paused {
+            return None;
+        }
+        if snapshot.paused_from_waiting {
+            if let Some(cue) = self.cue_list.find_mut(cue_id) {
+                cue.paused_from_waiting = false;
+                cue.state = CueState::Waiting;
+                resume_cue_wait_fields(cue, now);
+            }
+            resume_matching_pending_triggers(&mut self.pending_triggers, now, |trigger| {
+                trigger.cue_id == cue_id || trigger.source_cue_id == Some(cue_id)
+            });
+            self.report.record(
+                &snapshot.number,
+                &snapshot.name,
+                snapshot.position_secs,
+                "Resume",
+            );
+            return Some(snapshot);
+        }
         if cue_owns_audio_stream(&snapshot) {
             self.audio.send(AudioCommand::Resume(cue_id));
         }
@@ -1904,6 +1928,13 @@ impl TheatreShowCueApp {
                 CueType::Fade { fade_in: false, .. } => CueState::FadingOut,
                 _ => CueState::Playing,
             };
+            resume_cue_wait_fields(cue, now);
+        }
+        resume_matching_pending_triggers(&mut self.pending_triggers, now, |trigger| {
+            trigger.cue_id == cue_id || trigger.source_cue_id == Some(cue_id)
+        });
+        if matches!(&snapshot.cue_type, CueType::Fade { .. }) {
+            self.resume_fade_cue_runtime(cue_id, now);
         }
         self.report.record(
             &snapshot.number,
@@ -1911,11 +1942,69 @@ impl TheatreShowCueApp {
             snapshot.position_secs,
             "Resume",
         );
-        info!(
-            "AUTO_CHAIN_RESUME_CUE: cue_id={}, number='{}', name='{}', position={:.3}s",
-            snapshot.id, snapshot.number, snapshot.name, snapshot.position_secs
-        );
-        true
+        Some(snapshot)
+    }
+
+    fn clear_fade_clock_and_targets(&mut self, cue_id: Uuid) {
+        self.fade_started_at.remove(&cue_id);
+        self.fade_active_targets.remove(&cue_id);
+    }
+
+    fn pause_fade_cue_runtime(&mut self, fade_id: Uuid, now: Instant) {
+        let elapsed = self
+            .fade_started_at
+            .remove(&fade_id)
+            .map(|started_at| now.saturating_duration_since(started_at).as_secs_f64());
+        self.retain_pending_triggers(|trigger| {
+            !(trigger.action == PendingAction::CompleteCue
+                && (trigger.cue_id == fade_id || trigger.source_cue_id == Some(fade_id)))
+        });
+        if let Some(cue) = self.cue_list.find_mut(fade_id) {
+            if matches!(&cue.cue_type, CueType::Fade { .. })
+                && matches!(&cue.state, CueState::FadingIn | CueState::FadingOut)
+            {
+                let duration = cue.effective_duration().max(0.0);
+                cue.position_secs = elapsed.unwrap_or(cue.position_secs).clamp(0.0, duration);
+                cue.state = CueState::Paused;
+                cue.clear_wait_runtime();
+            }
+        }
+        if let Some(targets) = self.fade_active_targets.get(&fade_id) {
+            for audio_id in targets {
+                self.audio.send(AudioCommand::PauseFade {
+                    id: *audio_id,
+                    fade_cue_id: Some(fade_id),
+                });
+            }
+        }
+    }
+
+    fn resume_fade_cue_runtime(&mut self, fade_id: Uuid, now: Instant) {
+        let Some((is_fade, duration, saved_elapsed)) = self.cue_list.find(fade_id).map(|cue| {
+            let duration = cue.effective_duration().max(0.0);
+            (
+                matches!(&cue.cue_type, CueType::Fade { .. }),
+                duration,
+                cue.position_secs.clamp(0.0, duration),
+            )
+        }) else {
+            return;
+        };
+        if !is_fade {
+            return;
+        }
+        let (shifted_start, remaining) =
+            fade_resume_clock_and_remaining(duration, saved_elapsed, now);
+        self.fade_started_at.insert(fade_id, shifted_start);
+        if let Some(targets) = self.fade_active_targets.get(&fade_id) {
+            for audio_id in targets {
+                self.audio.send(AudioCommand::ResumeFade {
+                    id: *audio_id,
+                    fade_cue_id: Some(fade_id),
+                });
+            }
+        }
+        self.schedule_cue_completion(fade_id, remaining);
     }
 
     fn selection_after_auto_chain(&self, start_id: Uuid) -> Option<Uuid> {
@@ -1955,7 +2044,6 @@ impl TheatreShowCueApp {
 
     fn begin_launch_transaction(&mut self) {
         if self.launch_transaction_depth == 0 {
-            self.fade_cancelled_in_transaction.clear();
             let transaction_id = Uuid::new_v4();
             let transaction_started_at = Instant::now();
             let go_received_at = self.pending_go_received_at.take();
@@ -2069,6 +2157,7 @@ impl TheatreShowCueApp {
                     cue_id,
                     source_cue_id: None,
                     fire_at: Instant::now(),
+                    paused_at: None,
                     action: PendingAction::TriggerCue,
                     go_received_at: self.launch_transaction_go_received_at,
                 });
@@ -2077,6 +2166,7 @@ impl TheatreShowCueApp {
                         cue_id: next_id,
                         source_cue_id: None,
                         fire_at: Instant::now(),
+                        paused_at: None,
                         action: PendingAction::TriggerCue,
                         go_received_at: self.launch_transaction_go_received_at,
                     });
@@ -2091,9 +2181,6 @@ impl TheatreShowCueApp {
     /// dispatch so a known-bad audio Cue cannot leave a partially-started chain.
     /// Nested automatic chains and groups share the outer launch transaction.
     fn trigger_cue(&mut self, id: Uuid) -> bool {
-        if self.launch_transaction_depth > 0 && self.fade_cancelled_in_transaction.contains(&id) {
-            return false;
-        }
         if self.cue_list.find(id).is_none() {
             return false;
         }
@@ -2168,11 +2255,7 @@ impl TheatreShowCueApp {
             ) {
                 break;
             }
-            if let Some(next_id) = segment.get(index + 1).copied() {
-                if self.fade_target_is_next_or_container(cue_id, next_id) {
-                    break;
-                }
-            } else {
+            if index + 1 >= segment.len() {
                 break;
             }
         }
@@ -2564,9 +2647,6 @@ impl TheatreShowCueApp {
     /// Trigger a Cue whose pre-wait has already elapsed. All Cues groups use
     /// this path after their sequence scheduler releases a delayed segment.
     fn trigger_cue_inner_with_pre_wait(&mut self, id: Uuid, honor_pre_wait: bool) {
-        if self.launch_transaction_depth > 0 && self.fade_cancelled_in_transaction.contains(&id) {
-            return;
-        }
         let is_comment = self.is_comment_cue(id);
         if self.cue_list.find(id).is_none() {
             return;
@@ -2590,13 +2670,19 @@ impl TheatreShowCueApp {
 
         // GO on an already-running cue is a fresh trigger. Remove stale waits,
         // completion callbacks and continuation callbacks from its previous run.
-        self.retain_pending_triggers(|trigger| {
-            trigger.cue_id != id && trigger.source_cue_id != Some(id)
-        });
+<<<<<<< Updated upstream
+        self.pending_triggers
+            .retain(|trigger| trigger.cue_id != id && trigger.source_cue_id != Some(id));
         self.clear_fade_managed_targets_for_cue(id);
         self.fade_started_at.remove(&id);
         self.fade_managed_targets.remove(&id);
+=======
+        self.retain_pending_triggers(|trigger| {
+            trigger.cue_id != id && trigger.source_cue_id != Some(id)
+        });
+        self.clear_fade_clock_and_targets(id);
         self.fade_stopping_groups.remove(&id);
+>>>>>>> Stashed changes
 
         let Some(cue) = self.cue_list.find(id) else {
             return;
@@ -2651,18 +2737,13 @@ impl TheatreShowCueApp {
                 cue_id: id,
                 source_cue_id: Some(id),
                 fire_at: wait_started_at + std::time::Duration::from_secs_f64(pre_wait),
+                paused_at: None,
                 action: PendingAction::ExecuteCue,
                 go_received_at: self.launch_transaction_go_received_at,
             });
             self.status_msg = format!("⏳ Pre-wait ({:.1}s): {}", pre_wait, cue_name);
         } else {
             self.execute_cue_now(id);
-        }
-
-        // A child Fade can cancel this Group while execute_cue_now is on the
-        // stack. Do not schedule a new continuation for that cancelled run.
-        if self.launch_transaction_depth > 0 && self.fade_cancelled_in_transaction.contains(&id) {
-            return;
         }
 
         // Managed group *children* do not dispatch their own continuation;
@@ -2677,12 +2758,6 @@ impl TheatreShowCueApp {
             is_group_run,
         ) {
             if let Some(next_id) = self.next_auto_cue_id(id) {
-                let fade_target_is_next = self.fade_target_is_next_or_container(id, next_id);
-                if fade_target_is_next {
-                    // Fade already started/operates this next cue. Let that cue's
-                    // own Continue setting control what follows it.
-                    return;
-                }
                 let now = trigger_started_at;
                 // Starting a managed group is the trigger boundary: its own
                 // Post-Wait belongs to the completion path, not Auto-Continue.
@@ -2692,6 +2767,7 @@ impl TheatreShowCueApp {
                         cue_id: id,
                         source_cue_id: Some(id),
                         fire_at: now + std::time::Duration::from_secs_f64(pre_wait),
+                        paused_at: None,
                         action: PendingAction::BeginPostWait,
                         go_received_at: self.launch_transaction_go_received_at,
                     });
@@ -2699,6 +2775,7 @@ impl TheatreShowCueApp {
                         cue_id: id,
                         source_cue_id: Some(id),
                         fire_at: now + std::time::Duration::from_secs_f64(delay),
+                        paused_at: None,
                         action: PendingAction::ClearWait,
                         go_received_at: self.launch_transaction_go_received_at,
                     });
@@ -2708,6 +2785,7 @@ impl TheatreShowCueApp {
                         cue_id: next_id,
                         source_cue_id: Some(id),
                         fire_at: now + std::time::Duration::from_secs_f64(delay),
+                        paused_at: None,
                         action: PendingAction::TriggerCue,
                         go_received_at: self.launch_transaction_go_received_at,
                     });
@@ -2736,12 +2814,6 @@ impl TheatreShowCueApp {
     /// `extra_delay` is used by timed actions such as Fade. Normal Auto-Continue
     /// owns its post-wait from trigger time and must not restart it here.
     fn schedule_cue_completion(&mut self, cue_id: Uuid, extra_delay: f64) {
-        if self.launch_transaction_depth > 0
-            && self.fade_cancelled_in_transaction.contains(&cue_id)
-            && !self.fade_started_at.contains_key(&cue_id)
-        {
-            return;
-        }
         let cue_go_origin = self.cue_go_origins.get(&cue_id).copied();
         if self.launch_transaction_depth > 0 && self.launch_transaction_go_received_at.is_none() {
             self.launch_transaction_go_received_at = cue_go_origin;
@@ -2864,6 +2936,7 @@ impl TheatreShowCueApp {
                 cue_id,
                 source_cue_id: Some(cue_id),
                 fire_at: now + std::time::Duration::from_secs_f64(delay),
+                paused_at: None,
                 action: PendingAction::CompleteCue,
                 go_received_at: dispatch_go_origin,
             });
@@ -2906,16 +2979,8 @@ impl TheatreShowCueApp {
                 self.pending_go_received_at.get_or_insert(go_origin);
             }
         }
-        let suppress_target_continue = self.fade_managed_targets.remove(&cue_id);
         let suppress_automatic_continue = self.continuation_suppressed_once.remove(&cue_id);
-        let fade_target_id = self.cue_list.find(cue_id).and_then(|cue| {
-            if let CueType::Fade { target_id, .. } = &cue.cue_type {
-                *target_id
-            } else {
-                None
-            }
-        });
-        self.fade_started_at.remove(&cue_id);
+        self.clear_fade_clock_and_targets(cue_id);
         if let Some(cue) = self.cue_list.find_mut(cue_id) {
             cue.state = CueState::Stopped;
             cue.position_secs = 0.0;
@@ -2948,15 +3013,7 @@ impl TheatreShowCueApp {
                 // not wait for another GUI frame or recurse through the stack.
                 self.apply_group_fades(next_child_id, fade_in, fade_out);
                 self.status_msg = format!("📁 Playlist: event {}/{}", next_idx + 1, children.len());
-                let already_started_as_fade_target = fade_target_id == Some(next_child_id)
-                    && self
-                        .cue_list
-                        .find(next_child_id)
-                        .map(|cue| cue.is_active())
-                        .unwrap_or(false);
-                if !already_started_as_fade_target {
-                    self.immediate_playlist_advances.push_back(next_child_id);
-                }
+                self.immediate_playlist_advances.push_back(next_child_id);
             }
             return;
         }
@@ -3011,10 +3068,9 @@ impl TheatreShowCueApp {
             }
         }
 
-        // The Fade cue owns continuation when it directly started or stopped
-        // this target. Resume Selected also suppresses this Cue's configured
-        // Auto-Continue/Auto-Follow for exactly one playback instance.
-        if suppress_target_continue || suppress_automatic_continue {
+        // Audio stopped early by Fade Out + Stop or resumed with Resume Selected
+        // suppresses its own automatic continuation for this playback instance.
+        if suppress_automatic_continue {
             return;
         }
 
@@ -3045,11 +3101,6 @@ impl TheatreShowCueApp {
 
         if should_follow {
             if let Some(next_id) = self.next_auto_cue_id(cue_id) {
-                if self.fade_target_is_next_or_container(cue_id, next_id) {
-                    // The target is already the next logical cue and was started
-                    // by this Fade. Do not restart it or jump over its Continue=Nothing.
-                    return;
-                }
                 let next_state = self.cue_list.find(next_id).map(|next| next.state.clone());
                 if next_state == Some(CueState::Paused) {
                     if self.resume_paused_cue_for_auto_chain(next_id) {
@@ -3354,14 +3405,8 @@ impl TheatreShowCueApp {
         true
     }
 
-    /// Start an Audio cue. An optional override is used by a Fade In cue when
-    /// its target is currently stopped, so the track starts from silence and
-    /// reaches the requested level using the selected fade curve.
-    fn start_audio_cue(
-        &mut self,
-        id: Uuid,
-        fade_override: Option<(f64, FadeCurve, Vec<[f32; 2]>, f32)>,
-    ) -> bool {
+    /// Start an Audio cue from its Play / start position.
+    fn start_audio_cue(&mut self, id: Uuid) -> bool {
         let Some(mut snapshot) = self.cue_list.find(id).cloned() else {
             return false;
         };
@@ -3407,17 +3452,12 @@ impl TheatreShowCueApp {
             "Starting audio cue {:?}: {} source channels, {} output channels",
             snapshot.name, source_channels, output_channels
         );
-        let (volume, fade_in_secs, fade_curve, custom_fade_points) = match fade_override {
-            Some((duration, curve, points, target_volume)) => {
-                (target_volume, duration, curve, points)
-            }
-            None => (
-                snapshot.volume * master_volume_linear_gain(self.master_vol),
-                snapshot.fade_in_secs,
-                snapshot.fade_curve,
-                snapshot.custom_fade_points.clone(),
-            ),
-        };
+        let (volume, fade_in_secs, fade_curve, custom_fade_points) = (
+            snapshot.volume * master_volume_linear_gain(self.master_vol),
+            snapshot.fade_in_secs,
+            snapshot.fade_curve,
+            snapshot.custom_fade_points.clone(),
+        );
 
         let native_routes = self.audio.cue_routes_for_endpoint(
             route_backend,
@@ -3475,9 +3515,6 @@ impl TheatreShowCueApp {
     }
 
     fn execute_cue_now(&mut self, id: Uuid) {
-        if self.launch_transaction_depth > 0 && self.fade_cancelled_in_transaction.contains(&id) {
-            return;
-        }
         // Automatic Cue execution must not move the Cue List viewport. GO
         // chooses and scrolls to the next manual Cue after the whole chain.
         if let Some(cue) = self.cue_list.find_mut(id) {
@@ -3661,7 +3698,7 @@ impl TheatreShowCueApp {
             }
 
             CueType::Audio => {
-                if !self.start_audio_cue(id, None) {
+                if !self.start_audio_cue(id) {
                     self.cue_go_origins.remove(&id);
                     return;
                 }
@@ -3771,7 +3808,8 @@ impl TheatreShowCueApp {
                 if let Some(tid) = target_id {
                     let affected = self.group_descendant_ids(tid);
                     let audio_targets = self.audio_targets_in(tid);
-                    self.retain_pending_triggers(|trigger| {
+<<<<<<< Updated upstream
+                    self.pending_triggers.retain(|trigger| {
                         !affected.contains(&trigger.cue_id)
                             && !trigger
                                 .source_cue_id
@@ -3781,35 +3819,40 @@ impl TheatreShowCueApp {
                     // Cancel any pending pre/post-wait on the target tree. Active
                     // audio players are paused; cues that were only waiting are
                     // returned to Stopped so they cannot fire later unexpectedly.
+=======
+                    let pause_now = Instant::now();
+>>>>>>> Stashed changes
                     for affected_id in &affected {
+                        let is_active_fade = self.cue_list.find(*affected_id).is_some_and(|cue| {
+                            matches!(&cue.cue_type, CueType::Fade { .. })
+                                && matches!(&cue.state, CueState::FadingIn | CueState::FadingOut)
+                        });
+                        if is_active_fade {
+                            self.pause_fade_cue_runtime(*affected_id, pause_now);
+                            continue;
+                        }
                         if let Some(target) = self.cue_list.find_mut(*affected_id) {
-                            let was_waiting = target.state == CueState::Waiting;
-                            target.clear_wait_runtime();
-                            if was_waiting {
-                                target.state = CueState::Stopped;
-                                target.position_secs = 0.0;
+                            if target.is_active() && target.state != CueState::Paused {
+                                pause_cue_wait_fields(target, pause_now);
                             }
                         }
                     }
+                    pause_matching_pending_triggers(
+                        &mut self.pending_triggers,
+                        pause_now,
+                        |trigger| {
+                            affected.contains(&trigger.cue_id)
+                                || trigger
+                                    .source_cue_id
+                                    .is_some_and(|source_id| affected.contains(&source_id))
+                        },
+                    );
                     for audio_id in audio_targets {
-                        let should_pause = self
-                            .cue_list
-                            .find(audio_id)
-                            .map(|target| target.is_active() && target.state != CueState::Waiting)
-                            .unwrap_or(false);
-                        if let Some(target) = self.cue_list.find_mut(audio_id) {
-                            if should_pause {
-                                target.state = CueState::Paused;
-                            } else {
-                                target.state = CueState::Stopped;
-                                target.position_secs = 0.0;
-                            }
-                        }
+                        let should_pause = self.cue_list.find(audio_id).is_some_and(|target| {
+                            target.is_active() && !target.paused_from_waiting
+                        });
                         if should_pause {
                             self.audio.send(AudioCommand::Pause(audio_id));
-                        } else {
-                            self.bump_audio_generation(audio_id);
-                            self.audio.send(AudioCommand::Stop(audio_id));
                         }
                     }
                     if let Some(target) = self.cue_list.find_mut(tid) {
@@ -3829,9 +3872,6 @@ impl TheatreShowCueApp {
             } => {
                 if let Some(tid) = target_id {
                     let was_managed_child = self.is_managed_group_child(tid);
-                    for audio_id in self.audio_targets_in(tid) {
-                        self.fade_managed_targets.remove(&audio_id);
-                    }
                     self.stop_target_and_descendants(tid);
                     if was_managed_child {
                         self.schedule_cue_completion(tid, 0.0);
@@ -3865,21 +3905,20 @@ impl TheatreShowCueApp {
                     Vec::new()
                 };
 
-                let mut fade_started = false;
-                let mut fade_start_blocked = false;
+                let mut dynamic_fade_targets = Vec::new();
                 let next_id = self.next_auto_cue_id(id);
-                let target_is_next = next_id
-                    .map(|next_id| self.fade_target_is_next_or_container(id, next_id))
-                    .unwrap_or(false);
-
-                if !fade_in && stop_on_finish {
-                    self.cancel_fade_stop_preparation(id, target_id, all_active, next_id);
-                }
 
                 for audio_id in targets {
                     let Some(target) = self.cue_list.find(audio_id).cloned() else {
                         continue;
                     };
+                    let playing = matches!(
+                        &target.state,
+                        CueState::Playing | CueState::FadingIn | CueState::FadingOut
+                    );
+                    if !playing {
+                        continue;
+                    }
                     let target_vol = target_volume.unwrap_or({
                         if fade_in {
                             if target.volume <= 0.000_001 {
@@ -3892,24 +3931,13 @@ impl TheatreShowCueApp {
                         }
                     }) * master_volume_linear_gain(self.master_vol);
 
-                    let stopped = matches!(&target.state, CueState::Stopped | CueState::Error(_));
-                    let paused = target.state == CueState::Paused;
-                    let playing = matches!(
-                        &target.state,
-                        CueState::Playing | CueState::FadingIn | CueState::FadingOut
-                    );
-
-                    if fade_in
-                        && (stopped || paused)
-                        && cue_snapshot.continue_mode == ContinueMode::Nothing
-                    {
-                        self.status_msg = format!(
-                            "Fade In not started: '{}' is stopped/paused and Continue is Nothing",
-                            target.name
-                        );
-                        fade_start_blocked = true;
-                        continue;
+                    // A newer Fade replaces the worker's existing dynamic
+                    // fade; do not retain its previous stop marker.
+                    self.fade_stopping_audio.remove(&audio_id);
+                    if !fade_in && stop_on_finish {
+                        self.fade_stopping_audio.insert(audio_id);
                     }
+<<<<<<< Updated upstream
 
                     // If the target is the next row, it owns its own continuation.
                     // Otherwise this Fade owns the continuation chain and suppresses
@@ -3917,8 +3945,8 @@ impl TheatreShowCueApp {
                     let fade_owns_continue =
                         cue_snapshot.continue_mode != ContinueMode::Nothing && !target_is_next;
                     let suppress_target_continue =
-                        fade_owns_continue || (!fade_in && stop_on_finish);
-                    if suppress_target_continue && (fade_in || !stop_on_finish || playing) {
+                        fade_owns_continue || (!fade_in && stop_on_finish && !target_is_next);
+                    if suppress_target_continue {
                         self.fade_managed_targets.insert(audio_id);
                     } else {
                         self.fade_managed_targets.remove(&audio_id);
@@ -3943,12 +3971,6 @@ impl TheatreShowCueApp {
                             continue;
                         }
                     } else if playing || (fade_in && paused) {
-                        // A newer Fade replaces the worker's existing dynamic
-                        // fade; do not retain its previous stop marker.
-                        self.fade_stopping_audio.remove(&audio_id);
-                        if !fade_in && stop_on_finish {
-                            self.fade_stopping_audio.insert(audio_id);
-                        }
                         if fade_in && paused {
                             self.audio.send(AudioCommand::Resume(audio_id));
                         }
@@ -3979,35 +4001,58 @@ impl TheatreShowCueApp {
                 if should_run_timer {
                     if let Some(fade_cue) = self.cue_list.find_mut(id) {
                         fade_cue.state = if fade_in {
+=======
+                    self.audio.send(AudioCommand::Fade {
+                        id: audio_id,
+                        target_volume: target_vol,
+                        duration_secs,
+                        stop_on_finish: !fade_in && stop_on_finish,
+                        curve: fade_curve,
+                        custom_fade_points: custom_fade_points.clone(),
+                        fade_cue_id: Some(id),
+                    });
+                    dynamic_fade_targets.push(audio_id);
+                    if let Some(target) = self.cue_list.find_mut(audio_id) {
+                        target.state = if fade_in {
+>>>>>>> Stashed changes
                             CueState::FadingIn
                         } else {
                             CueState::FadingOut
                         };
-                        fade_cue.duration_secs = duration_secs.max(0.0);
-                        fade_cue.position_secs = 0.0;
-                    }
-                    self.fade_started_at.insert(id, Instant::now());
-                    self.status_msg = format!(
-                        "{}: {} · {:.1}s",
-                        if fade_in {
-                            "↗ Fade In"
-                        } else {
-                            "↘ Fade Out"
-                        },
-                        cue_snapshot.name,
-                        duration_secs
-                    );
-                    // Auto-Follow is handled by complete_cue after duration + post-wait.
-                    // Auto-Continue is handled by trigger_cue after pre/post-wait,
-                    // independently of the Fade duration.
-                    self.schedule_cue_completion(id, duration_secs);
-                } else {
-                    self.fade_started_at.remove(&id);
-                    if let Some(fade_cue) = self.cue_list.find_mut(id) {
-                        fade_cue.state = CueState::Stopped;
-                        fade_cue.position_secs = 0.0;
                     }
                 }
+
+                // Fade cues only modulate volume on currently playing audio;
+                // their own Continue mode controls the cue sequence uniformly.
+                if let Some(fade_cue) = self.cue_list.find_mut(id) {
+                    fade_cue.state = if fade_in {
+                        CueState::FadingIn
+                    } else {
+                        CueState::FadingOut
+                    };
+                    fade_cue.duration_secs = duration_secs.max(0.0);
+                    fade_cue.position_secs = 0.0;
+                }
+                self.fade_started_at.insert(id, Instant::now());
+                if dynamic_fade_targets.is_empty() {
+                    self.fade_active_targets.remove(&id);
+                } else {
+                    self.fade_active_targets.insert(id, dynamic_fade_targets);
+                }
+                self.status_msg = format!(
+                    "{}: {} · {:.1}s",
+                    if fade_in {
+                        "↗ Fade In"
+                    } else {
+                        "↘ Fade Out"
+                    },
+                    cue_snapshot.name,
+                    duration_secs
+                );
+                // Auto-Follow is handled by complete_cue after duration + post-wait.
+                // Auto-Continue is handled by trigger_cue after pre/post-wait,
+                // independently of the Fade duration.
+                self.schedule_cue_completion(id, duration_secs);
             }
 
             CueType::Comment { .. } => {
@@ -4119,7 +4164,6 @@ impl TheatreShowCueApp {
                                 segments,
                                 next_segment_idx: 0,
                                 remaining: valid_children.iter().copied().collect(),
-                                fade_cancelled_children: HashSet::new(),
                                 fade_in_secs,
                                 fade_out_secs,
                             });
@@ -4213,11 +4257,6 @@ impl TheatreShowCueApp {
                                 if !self.active_timelines.iter().any(|run| run.group_id == id) {
                                     break;
                                 }
-                                if !self.active_timelines.iter().any(|run| {
-                                    run.group_id == id && run.remaining.contains(&child_id)
-                                }) {
-                                    continue;
-                                }
                                 self.apply_group_fades(child_id, fade_in_secs, fade_out_secs);
                                 self.trigger_cue_inner_with_pre_wait(child_id, false);
                                 self.finish_failed_timeline_start(child_id);
@@ -4262,19 +4301,6 @@ impl TheatreShowCueApp {
 
         if segment.pre_wait_secs > 0.0 {
             let first_child_id = segment.children[0];
-            if self.active_all_cues.iter().any(|run| {
-                run.group_id == group_id && run.fade_cancelled_children.contains(&first_child_id)
-            }) {
-                self.start_all_cues_segment(
-                    group_id,
-                    segment,
-                    fade_in,
-                    fade_out,
-                    segment_index,
-                    segment_count,
-                );
-                return;
-            }
             let first_child_already_running = self
                 .cue_list
                 .find(first_child_id)
@@ -4304,6 +4330,7 @@ impl TheatreShowCueApp {
                 cue_id: first_child_id,
                 source_cue_id: Some(group_id),
                 fire_at: wait_started_at + Duration::from_secs_f64(segment.pre_wait_secs),
+                paused_at: None,
                 action: PendingAction::StartAllCuesSegment,
                 go_received_at: self.launch_transaction_go_received_at,
             });
@@ -4360,16 +4387,6 @@ impl TheatreShowCueApp {
         );
 
         for child_id in &segment.children {
-            let Some(run) = self
-                .active_all_cues
-                .iter()
-                .find(|run| run.group_id == group_id)
-            else {
-                return;
-            };
-            if run.fade_cancelled_children.contains(child_id) {
-                continue;
-            }
             let already_running = self
                 .cue_list
                 .find(*child_id)
@@ -4383,19 +4400,8 @@ impl TheatreShowCueApp {
             self.trigger_cue_inner_with_pre_wait(*child_id, false);
         }
 
-        let Some(run) = self
-            .active_all_cues
-            .iter()
-            .find(|run| run.group_id == group_id)
-        else {
-            return;
-        };
         if segment.post_wait_secs > 0.0 {
             if let Some(last_child_id) = segment.children.last().copied() {
-                if run.fade_cancelled_children.contains(&last_child_id) {
-                    self.advance_all_cues(group_id);
-                    return;
-                }
                 self.begin_auto_continue_post_wait(last_child_id);
                 let wait_started_at = self
                     .cue_list
@@ -4406,6 +4412,7 @@ impl TheatreShowCueApp {
                     cue_id: group_id,
                     source_cue_id: Some(group_id),
                     fire_at: wait_started_at + Duration::from_secs_f64(segment.post_wait_secs),
+                    paused_at: None,
                     action: PendingAction::AdvanceAllCues,
                     go_received_at: self.launch_transaction_go_received_at,
                 });
@@ -4635,43 +4642,30 @@ impl TheatreShowCueApp {
             .collect()
     }
 
-    fn clear_fade_managed_targets_for_cue(&mut self, fade_cue_id: Uuid) {
-        let Some(cue) = self.cue_list.find(fade_cue_id) else {
-            return;
-        };
-        let CueType::Fade {
-            target_id,
-            all_active,
-            ..
-        } = &cue.cue_type
-        else {
-            return;
-        };
-        let target_id = *target_id;
-        let targets = if let Some(target_id) = target_id {
-            self.audio_targets_in(target_id)
-        } else if *all_active {
-            self.cue_list
-                .cues
-                .iter()
-                .filter(|cue| cue_owns_audio_stream(cue) && cue.is_active())
-                .map(|cue| cue.id)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        for target_id in targets {
-            self.fade_managed_targets.remove(&target_id);
-        }
-    }
-
     fn bump_audio_generation(&mut self, cue_id: Uuid) -> u64 {
-        self.fade_stopping_audio.remove(&cue_id);
         let generation = self.audio_generations.entry(cue_id).or_insert(0);
         *generation = generation.wrapping_add(1);
         *generation
     }
 
+<<<<<<< Updated upstream
+    fn stop_target_and_descendants(&mut self, target_id: Uuid) {
+        let affected = self.group_descendant_ids(target_id);
+        let fade_cues: Vec<Uuid> = affected
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.cue_list
+                    .find(*id)
+                    .map(|cue| matches!(&cue.cue_type, CueType::Fade { .. }))
+                    .unwrap_or(false)
+            })
+            .collect();
+        for fade_id in fade_cues {
+            self.clear_fade_managed_targets_for_cue(fade_id);
+        }
+        self.pending_triggers.retain(|trigger| {
+=======
     /// Stop preparation immediately, but keep the actual fade of playing audio
     /// in the worker. A cancelled group must not advance during the fade.
     fn cancel_fade_stop_preparation(
@@ -4679,7 +4673,7 @@ impl TheatreShowCueApp {
         fade_id: Uuid,
         target_id: Option<Uuid>,
         all_active: bool,
-        next_id: Option<Uuid>,
+        _next_id: Option<Uuid>,
     ) {
         let affected = fade_stop_scope(&self.cue_list.cues, fade_id, target_id, all_active);
         if affected.is_empty() {
@@ -4706,13 +4700,10 @@ impl TheatreShowCueApp {
             .map(|trigger| trigger.cue_id)
             .collect();
         self.continuation_suppressed_once.extend(incoming_follows);
-        // Do not let the Fade's own Continue restart a target it just cancelled.
-        // A Fade inside its target group must not start another child either.
-        if affected.contains(&fade_id)
-            || target_id.is_some_and(|target| {
-                next_id.is_some_and(|next| target == next || self.group_contains(next, target))
-            })
-        {
+        // A Fade inside its own stopped target group must not keep advancing
+        // that cancelled group's children. Outside the target, the Fade's
+        // own Auto-Continue / Auto-Follow chain still runs normally.
+        if affected.contains(&fade_id) {
             self.continuation_suppressed_once.insert(fade_id);
         }
 
@@ -4787,9 +4778,7 @@ impl TheatreShowCueApp {
         // Clear obsolete fade bookkeeping before the new fade is dispatched.
         for cue_id in &affected_ids {
             if !fading_audio.contains(cue_id) {
-                self.clear_fade_managed_targets_for_cue(*cue_id);
-                self.fade_started_at.remove(cue_id);
-                self.fade_managed_targets.remove(cue_id);
+                self.clear_fade_clock_and_targets(*cue_id);
             }
         }
 
@@ -4874,27 +4863,13 @@ impl TheatreShowCueApp {
 
     fn stop_target_and_descendants(&mut self, target_id: Uuid) {
         let affected = self.group_descendant_ids(target_id);
-        let fade_cues: Vec<Uuid> = affected
-            .iter()
-            .copied()
-            .filter(|id| {
-                self.cue_list
-                    .find(*id)
-                    .map(|cue| matches!(&cue.cue_type, CueType::Fade { .. }))
-                    .unwrap_or(false)
-            })
-            .collect();
-        for fade_id in fade_cues {
-            self.clear_fade_managed_targets_for_cue(fade_id);
-        }
         self.retain_pending_triggers(|trigger| {
+>>>>>>> Stashed changes
             !affected.contains(&trigger.cue_id)
                 && !trigger
                     .source_cue_id
                     .is_some_and(|source_id| affected.contains(&source_id))
         });
-        self.immediate_playlist_advances
-            .retain(|id| !affected.contains(id));
         self.active_playlists
             .retain(|run| !affected.contains(&run.group_id));
         self.active_all_cues
@@ -4906,10 +4881,14 @@ impl TheatreShowCueApp {
         let audio_ids = self.audio_targets_in(target_id);
         for id in &affected {
             self.bump_audio_generation(*id);
-            self.fade_stopping_groups.remove(id);
-            self.continuation_suppressed_once.remove(id);
+<<<<<<< Updated upstream
             self.fade_started_at.remove(id);
             self.fade_managed_targets.remove(id);
+=======
+            self.fade_stopping_groups.remove(id);
+            self.continuation_suppressed_once.remove(id);
+            self.clear_fade_clock_and_targets(*id);
+>>>>>>> Stashed changes
             self.cue_go_origins.remove(id);
         }
         for id in affected {
@@ -5121,41 +5100,6 @@ impl TheatreShowCueApp {
         None
     }
 
-    /// True when the next logical row is the Fade's target itself, or a group
-    /// that contains that target. In that case the target has already been
-    /// started/operated on by the Fade and must not be triggered a second time.
-    fn fade_target_is_next_or_container(&self, fade_id: Uuid, next_id: Uuid) -> bool {
-        let (target_id, fade_in) = self
-            .cue_list
-            .find(fade_id)
-            .and_then(|cue| {
-                if let CueType::Fade {
-                    target_id, fade_in, ..
-                } = &cue.cue_type
-                {
-                    Some((*target_id, *fade_in))
-                } else {
-                    None
-                }
-            })
-            .unwrap_or((None, false));
-
-        let Some(target_id) = target_id else {
-            return false;
-        };
-        let target_is_active = self.audio_targets_in(target_id).iter().any(|audio_id| {
-            self.cue_list
-                .find(*audio_id)
-                .map(|cue| cue.is_active())
-                .unwrap_or(false)
-        });
-
-        // Fade In starts a stopped target as part of its operation. Fade Out
-        // does not start a stopped target, so that row remains a valid next cue.
-        let target_is_operated_on = fade_in || target_is_active;
-        target_is_operated_on && (target_id == next_id || self.group_contains(next_id, target_id))
-    }
-
     fn next_cue_id(&self, current_id: Uuid) -> Option<Uuid> {
         if let Some(parent_id) = self.parent_group_of(current_id) {
             if let Some(next_sibling) = self.next_group_sibling(parent_id, current_id) {
@@ -5253,13 +5197,6 @@ impl TheatreShowCueApp {
                 {
                     break;
                 }
-                if !self
-                    .active_timelines
-                    .iter()
-                    .any(|run| run.group_id == group_id && run.remaining.contains(&cue_id))
-                {
-                    continue;
-                }
                 let should_start = self
                     .cue_list
                     .find(cue_id)
@@ -5302,53 +5239,57 @@ impl TheatreShowCueApp {
         }
     }
 
-    fn retain_pending_triggers(&mut self, retain: impl FnMut(&PendingTrigger) -> bool) {
-        retain_pending_trigger_queues(
-            &mut self.pending_triggers,
-            &mut self.ready_pending_triggers,
-            retain,
-        );
-    }
-
     fn poll_pending_triggers(&mut self) {
         let now = Instant::now();
         let mut ready = Vec::new();
+<<<<<<< Updated upstream
+        self.pending_triggers.retain(|t| {
+            if now >= t.fire_at {
+                ready.push(t.clone());
+=======
         self.pending_triggers.retain(|trigger| {
-            if now >= trigger.fire_at {
+            if trigger.paused_at.is_none() && now >= trigger.fire_at {
                 ready.push(trigger.clone());
+>>>>>>> Stashed changes
                 false
             } else {
                 true
             }
         });
+
         if ready.is_empty() {
             return;
         }
 
-        // Stable ordering and identical-deadline transactions are unchanged,
-        // but a Stop/Fade can now cancel a callback already due in this frame.
+        // Group only actions with the exact same scheduled deadline. This keeps
+        // simultaneous pre-wait/Auto-Continue actions together without merging
+        // unrelated triggers that merely became overdue in the same slow GUI frame.
         ready.sort_by_key(|trigger| trigger.fire_at);
-        self.ready_pending_triggers = ready.into();
-        while let Some(first) = self.ready_pending_triggers.pop_front() {
-            let deadline = first.fire_at;
-            self.pending_go_received_at = std::iter::once(&first)
-                .chain(
-                    self.ready_pending_triggers
-                        .iter()
-                        .take_while(|trigger| trigger.fire_at == deadline),
-                )
+        let mut ready = ready.into_iter().peekable();
+        while let Some(first) = ready.next() {
+            let group_deadline = first.fire_at;
+            let mut same_deadline = vec![first];
+
+            while ready
+                .peek()
+                .is_some_and(|next| next.fire_at == group_deadline)
+            {
+                if let Some(trigger) = ready.next() {
+                    same_deadline.push(trigger);
+                }
+            }
+
+            // A single worker batch may contain actions from multiple chains
+            // released at the exact same deadline. Use the earliest inherited
+            // GO as the transaction's end-to-end origin; each Cue still keeps
+            // its own ID and ordering in the dispatch payload.
+            self.pending_go_received_at = same_deadline
+                .iter()
                 .filter_map(|trigger| trigger.go_received_at)
                 .min();
             self.begin_launch_transaction();
-            self.process_pending_trigger(first);
-            while self
-                .ready_pending_triggers
-                .front()
-                .is_some_and(|trigger| trigger.fire_at == deadline)
-            {
-                if let Some(trigger) = self.ready_pending_triggers.pop_front() {
-                    self.process_pending_trigger(trigger);
-                }
+            for trigger in same_deadline {
+                self.process_pending_trigger(trigger);
             }
             self.end_launch_transaction();
         }
@@ -5493,14 +5434,17 @@ impl TheatreShowCueApp {
                 cue.id, cue.number, cue.name, cue.position_secs
             );
         }
+<<<<<<< Updated upstream
         self.clear_fade_managed_targets_for_cue(id);
         self.fade_started_at.remove(&id);
         self.fade_managed_targets.remove(&id);
+=======
+        self.clear_fade_clock_and_targets(id);
         self.fade_stopping_groups.remove(&id);
+>>>>>>> Stashed changes
         self.continuation_suppressed_once.remove(&id);
-        self.retain_pending_triggers(|trigger| {
-            trigger.cue_id != id && trigger.source_cue_id != Some(id)
-        });
+        self.pending_triggers
+            .retain(|trigger| trigger.cue_id != id && trigger.source_cue_id != Some(id));
         self.bump_audio_generation(id);
         if let Some(cue) = self.cue_list.find_mut(id) {
             self.report.record(
@@ -5530,16 +5474,19 @@ impl TheatreShowCueApp {
             self.settings.stop_all_fade_secs.max(0.0)
         );
         self.pending_triggers.clear();
-        self.ready_pending_triggers.clear();
         self.immediate_playlist_advances.clear();
         self.active_playlists.clear();
         self.active_all_cues.clear();
         self.active_timelines.clear();
         self.active_normal_groups.clear();
         self.fade_started_at.clear();
+<<<<<<< Updated upstream
         self.fade_managed_targets.clear();
+=======
+        self.fade_active_targets.clear();
         self.fade_stopping_audio.clear();
         self.fade_stopping_groups.clear();
+>>>>>>> Stashed changes
         self.continuation_suppressed_once.clear();
         self.cue_go_origins.clear();
         let fade_secs = self.settings.stop_all_fade_secs.max(0.0);
@@ -5574,6 +5521,7 @@ impl TheatreShowCueApp {
                         stop_on_finish: true,
                         curve: FadeCurve::Linear,
                         custom_fade_points: vec![[0.0, 0.0], [1.0, 1.0]],
+                        fade_cue_id: None,
                     });
                     cue.state = CueState::FadingOut;
                 } else {
@@ -5628,31 +5576,78 @@ impl TheatreShowCueApp {
             self.pause_timeline_group(id);
             return;
         }
+        let now = Instant::now();
         let is_waiting = self
             .cue_list
             .find(id)
+<<<<<<< Updated upstream
             .map(|cue| cue.state == CueState::Waiting)
             .unwrap_or(false);
-        self.retain_pending_triggers(|trigger| {
-            trigger.cue_id != id && trigger.source_cue_id != Some(id)
-        });
+        self.pending_triggers
+            .retain(|trigger| trigger.cue_id != id && trigger.source_cue_id != Some(id));
+=======
+            .is_some_and(|cue| cue.state == CueState::Waiting);
+>>>>>>> Stashed changes
         if is_waiting {
-            self.continuation_suppressed_once.remove(&id);
+            pause_matching_pending_triggers(&mut self.pending_triggers, now, |trigger| {
+                trigger.cue_id == id || trigger.source_cue_id == Some(id)
+            });
             if let Some(cue) = self.cue_list.find_mut(id) {
-                cue.state = CueState::Stopped;
-                cue.position_secs = 0.0;
-                cue.clear_wait_runtime();
+                pause_cue_wait_fields(cue, now);
+                info!(
+                    "Pause selected wait: id={}, number='{}', name='{}', position={:.3}s",
+                    cue.id, cue.number, cue.name, cue.position_secs
+                );
+                self.report.record(
+                    &cue.number.clone(),
+                    &cue.name.clone(),
+                    cue.position_secs,
+                    "Pause",
+                );
             }
-            self.status_msg = "Wait cancelled".to_string();
+            self.status_msg = "⏸ Wait paused".to_string();
             return;
         }
+        let is_fade_cue = self
+            .cue_list
+            .find(id)
+            .is_some_and(|cue| matches!(&cue.cue_type, CueType::Fade { .. }));
+        if is_fade_cue {
+            let was_fading = self
+                .cue_list
+                .find(id)
+                .is_some_and(|cue| matches!(&cue.state, CueState::FadingIn | CueState::FadingOut));
+            self.pause_fade_cue_runtime(id, now);
+            pause_matching_pending_triggers(&mut self.pending_triggers, now, |trigger| {
+                trigger.cue_id == id || trigger.source_cue_id == Some(id)
+            });
+            if let Some(cue) = self.cue_list.find_mut(id) {
+                if was_fading {
+                    info!(
+                        "Pause selected fade: id={}, number='{}', name='{}', position={:.3}s",
+                        cue.id, cue.number, cue.name, cue.position_secs
+                    );
+                    self.report.record(
+                        &cue.number.clone(),
+                        &cue.name.clone(),
+                        cue.position_secs,
+                        "Pause",
+                    );
+                } else if cue.state != CueState::Stopped {
+                    cue.state = CueState::Paused;
+                }
+            }
+            return;
+        }
+        pause_matching_pending_triggers(&mut self.pending_triggers, now, |trigger| {
+            trigger.cue_id == id || trigger.source_cue_id == Some(id)
+        });
         if let Some(cue) = self.cue_list.find_mut(id) {
             info!(
                 "Pause selected: id={}, number='{}', name='{}', position={:.3}s",
                 cue.id, cue.number, cue.name, cue.position_secs
             );
-            cue.clear_wait_runtime();
-            cue.state = CueState::Paused;
+            pause_cue_wait_fields(cue, now);
             self.audio.send(AudioCommand::Pause(id));
             self.report.record(
                 &cue.number.clone(),
@@ -5676,9 +5671,15 @@ impl TheatreShowCueApp {
         }
         let descendants = self.group_descendant_ids(group_id);
         let descendant_set: HashSet<Uuid> = descendants.iter().copied().collect();
-        self.retain_pending_triggers(|trigger| {
+<<<<<<< Updated upstream
+        self.pending_triggers.retain(|trigger| {
             !descendant_set.contains(&trigger.cue_id)
                 && !trigger
+=======
+        pause_matching_pending_triggers(&mut self.pending_triggers, now, |trigger| {
+            descendant_set.contains(&trigger.cue_id)
+                || trigger
+>>>>>>> Stashed changes
                     .source_cue_id
                     .is_some_and(|source_id| descendant_set.contains(&source_id))
         });
@@ -5689,25 +5690,34 @@ impl TheatreShowCueApp {
             match &snapshot.state {
                 CueState::Waiting => {
                     if let Some(cue) = self.cue_list.find_mut(cue_id) {
-                        cue.state = CueState::Stopped;
-                        cue.position_secs = 0.0;
-                        cue.clear_wait_runtime();
+                        pause_cue_wait_fields(cue, now);
                     }
+                    let paused_pos = self
+                        .cue_list
+                        .find(cue_id)
+                        .map(|cue| cue.position_secs)
+                        .unwrap_or(snapshot.position_secs);
+                    self.report
+                        .record(&snapshot.number, &snapshot.name, paused_pos, "Pause");
                 }
                 CueState::Playing | CueState::FadingIn | CueState::FadingOut => {
-                    if cue_owns_audio_stream(&snapshot) {
-                        self.audio.send(AudioCommand::Pause(cue_id));
+                    if matches!(&snapshot.cue_type, CueType::Fade { .. }) {
+                        self.pause_fade_cue_runtime(cue_id, now);
+                    } else {
+                        if cue_owns_audio_stream(&snapshot) {
+                            self.audio.send(AudioCommand::Pause(cue_id));
+                        }
+                        if let Some(cue) = self.cue_list.find_mut(cue_id) {
+                            pause_cue_wait_fields(cue, now);
+                        }
                     }
-                    if let Some(cue) = self.cue_list.find_mut(cue_id) {
-                        cue.state = CueState::Paused;
-                        cue.clear_wait_runtime();
-                    }
-                    self.report.record(
-                        &snapshot.number,
-                        &snapshot.name,
-                        snapshot.position_secs,
-                        "Pause",
-                    );
+                    let paused_pos = self
+                        .cue_list
+                        .find(cue_id)
+                        .map(|cue| cue.position_secs)
+                        .unwrap_or(snapshot.position_secs);
+                    self.report
+                        .record(&snapshot.number, &snapshot.name, paused_pos, "Pause");
                 }
                 _ => {}
             }
@@ -5734,13 +5744,17 @@ impl TheatreShowCueApp {
                 run.paused_at = Some(pause_started_at);
             }
         }
-        let waiting_ids: HashSet<Uuid> = self
+        let active_fade_ids: Vec<Uuid> = self
             .cue_list
             .cues
             .iter()
-            .filter(|cue| cue.state == CueState::Waiting)
+            .filter(|cue| {
+                matches!(&cue.cue_type, CueType::Fade { .. })
+                    && matches!(&cue.state, CueState::FadingIn | CueState::FadingOut)
+            })
             .map(|cue| cue.id)
             .collect();
+<<<<<<< Updated upstream
         let active_ids: HashSet<Uuid> = self
             .cue_list
             .cues
@@ -5748,7 +5762,7 @@ impl TheatreShowCueApp {
             .filter(|cue| cue.is_active())
             .map(|cue| cue.id)
             .collect();
-        self.retain_pending_triggers(|trigger| {
+        self.pending_triggers.retain(|trigger| {
             let waiting_target = waiting_ids.contains(&trigger.cue_id)
                 || trigger
                     .source_cue_id
@@ -5766,13 +5780,19 @@ impl TheatreShowCueApp {
         });
         for cue_id in &waiting_ids {
             self.continuation_suppressed_once.remove(cue_id);
+=======
+        for fade_id in active_fade_ids {
+            self.pause_fade_cue_runtime(fade_id, pause_started_at);
+>>>>>>> Stashed changes
         }
+        pause_matching_pending_triggers(&mut self.pending_triggers, pause_started_at, |_| true);
         for cue in &mut self.cue_list.cues {
-            if waiting_ids.contains(&cue.id) {
-                cue.state = CueState::Stopped;
-                cue.position_secs = 0.0;
+            if matches!(
+                cue.state,
+                CueState::Waiting | CueState::Playing | CueState::FadingIn | CueState::FadingOut
+            ) {
+                pause_cue_wait_fields(cue, pause_started_at);
             }
-            cue.clear_wait_runtime();
         }
         self.cue_list.pause_all();
         self.audio.send(AudioCommand::PauseAll);
@@ -5802,29 +5822,30 @@ impl TheatreShowCueApp {
 
         // Unlike GO, Resume Selected never resumes a Group, follows an
         // automatic chain, or starts another Cue. The suppression is runtime-only
-        // and expires when this Cue completes or is stopped.
+        // and expires when this Cue completes or is stopped. Keep this Cue's own
+        // ExecuteCue / CompleteCue trigger so a paused Pre-Wait or Post-Wait finishes.
         self.continuation_suppressed_once.insert(id);
+<<<<<<< Updated upstream
+        self.pending_triggers
+            .retain(|trigger| trigger.cue_id != id && trigger.source_cue_id != Some(id));
+=======
         self.retain_pending_triggers(|trigger| {
-            trigger.cue_id != id && trigger.source_cue_id != Some(id)
+            let is_outgoing_auto_chain = trigger.source_cue_id == Some(id)
+                && matches!(
+                    trigger.action,
+                    PendingAction::TriggerCue
+                        | PendingAction::ResumeCue
+                        | PendingAction::BeginPostWait
+                        | PendingAction::ClearWait
+                );
+            !is_outgoing_auto_chain && (trigger.cue_id == id || trigger.source_cue_id != Some(id))
         });
+>>>>>>> Stashed changes
 
-        if snapshot.state == CueState::Paused {
-            if cue_owns_audio_stream(&snapshot) {
-                self.audio.send(AudioCommand::Resume(id));
-            }
-            if let Some(cue) = self.cue_list.find_mut(id) {
-                cue.state = match &cue.cue_type {
-                    CueType::Fade { fade_in: true, .. } => CueState::FadingIn,
-                    CueType::Fade { fade_in: false, .. } => CueState::FadingOut,
-                    _ => CueState::Playing,
-                };
-            }
-            self.report.record(
-                &snapshot.number,
-                &snapshot.name,
-                snapshot.position_secs,
-                "Resume",
-            );
+        if self
+            .resume_paused_cue_transport(id, Instant::now())
+            .is_some()
+        {
             self.status_msg = format!("▶ Resumed selected: {}", snapshot.name);
             info!(
                 "RESUME_SELECTED_CUE: cue_id={}, number='{}', name='{}', position={:.3}s, automatic_continuation_suppressed=true",
@@ -5837,6 +5858,7 @@ impl TheatreShowCueApp {
 
     fn resume_all(&mut self) {
         info!("Resume all requested");
+        let now = Instant::now();
         let timeline_ids: Vec<Uuid> = self
             .active_timelines
             .iter()
@@ -5846,7 +5868,41 @@ impl TheatreShowCueApp {
         for group_id in timeline_ids {
             self.resume_timeline_scheduler(group_id);
         }
+        let resumed_fade_ids: Vec<Uuid> = self
+            .cue_list
+            .cues
+            .iter()
+            .filter(|cue| {
+                cue.state == CueState::Paused
+                    && !cue.paused_from_waiting
+                    && matches!(&cue.cue_type, CueType::Fade { .. })
+            })
+            .map(|cue| cue.id)
+            .collect();
+        let resumed_fading_stop_groups: Vec<Uuid> = self
+            .cue_list
+            .cues
+            .iter()
+            .filter(|cue| {
+                cue.state == CueState::Paused && self.fade_stopping_groups.contains_key(&cue.id)
+            })
+            .map(|cue| cue.id)
+            .collect();
+        for cue in &mut self.cue_list.cues {
+            if cue.state == CueState::Paused {
+                resume_cue_wait_fields(cue, now);
+            }
+        }
         self.cue_list.resume_all();
+        resume_matching_pending_triggers(&mut self.pending_triggers, now, |_| true);
+        for group_id in resumed_fading_stop_groups {
+            if let Some(group) = self.cue_list.find_mut(group_id) {
+                group.state = CueState::FadingOut;
+            }
+        }
+        for fade_id in resumed_fade_ids {
+            self.resume_fade_cue_runtime(fade_id, now);
+        }
         self.audio.send(AudioCommand::ResumeAll);
         self.status_msg = "▶ All resumed".to_string();
     }
@@ -6077,13 +6133,16 @@ impl TheatreShowCueApp {
     }
 
     fn delete_cue(&mut self, id: Uuid) {
-        self.fade_stopping_groups.remove(&id);
+<<<<<<< Updated upstream
         self.fade_started_at.remove(&id);
         self.fade_managed_targets.remove(&id);
+=======
+        self.fade_stopping_groups.remove(&id);
+        self.clear_fade_clock_and_targets(id);
+>>>>>>> Stashed changes
         self.cue_go_origins.remove(&id);
-        self.retain_pending_triggers(|trigger| {
-            trigger.cue_id != id && trigger.source_cue_id != Some(id)
-        });
+        self.pending_triggers
+            .retain(|trigger| trigger.cue_id != id && trigger.source_cue_id != Some(id));
         self.bump_audio_generation(id);
         self.audio.send(AudioCommand::Stop(id));
         self.selected_ids.remove(&id);
@@ -7645,13 +7704,12 @@ impl TheatreShowCueApp {
                 if update.state == CueState::Stopped {
                     cue.position_secs = 0.0;
                     if was_active {
-                        finished_cues.push((update.id, update.generation));
+                        finished_cues.push(update.id);
                     }
                 }
             }
             if let CueState::Error(message) = &update.state {
                 self.continuation_suppressed_once.remove(&update.id);
-                self.fade_stopping_audio.remove(&update.id);
                 if self.playback_engine == PlaybackEngine::Sparse
                     && message.starts_with("Sparse Runtime:")
                 {
@@ -7667,24 +7725,10 @@ impl TheatreShowCueApp {
 
         if !finished_cues.is_empty() {
             self.begin_launch_transaction();
-            for (cue_id, generation) in finished_cues {
-                // A completion earlier in this batch may have stopped or
-                // restarted another Cue. Do not resurrect its old Post-Wait.
-                if self.audio_generations.get(&cue_id) != Some(&generation) {
-                    continue;
-                }
-                if self.fade_stopping_audio.remove(&cue_id) {
-                    self.bump_audio_generation(cue_id);
-                    self.continuation_suppressed_once.insert(cue_id);
-                    self.complete_cue(cue_id);
-                } else {
-                    self.schedule_cue_completion(cue_id, 0.0);
-                }
+            for cue_id in finished_cues {
+                self.schedule_cue_completion(cue_id, 0.0);
             }
-            self.settle_fade_stopping_groups();
             self.end_launch_transaction();
-        } else if !self.fade_stopping_groups.is_empty() {
-            self.settle_fade_stopping_groups();
         }
 
         let now = Instant::now();
@@ -7720,12 +7764,22 @@ impl TheatreShowCueApp {
         }
         for fade_id in completed_fade_clocks {
             self.fade_started_at.remove(&fade_id);
+            if self
+                .cue_list
+                .find(fade_id)
+                .is_some_and(|cue| cue.state != CueState::Paused)
+            {
+                self.fade_active_targets.remove(&fade_id);
+            }
         }
     }
 
     fn poll_wait_progress(&mut self) {
         let now = Instant::now();
         for cue in &mut self.cue_list.cues {
+            if cue.wait_paused_at.is_some() || cue.state == CueState::Paused {
+                continue;
+            }
             let Some(started_at) = cue.wait_started_at else {
                 continue;
             };
@@ -13549,6 +13603,8 @@ mod timeline_timing_tests {
 }
 
 #[cfg(test)]
+<<<<<<< Updated upstream
+=======
 mod fade_stop_wait_tests {
     use super::{
         can_fade_out_audio, cancel_fade_stop_group_runs, fade_stop_scope,
@@ -13576,6 +13632,7 @@ mod fade_stop_wait_tests {
             source_cue_id: source,
             action,
             fire_at: Instant::now(),
+            paused_at: None,
             go_received_at: None,
         }
     }
@@ -13855,9 +13912,106 @@ mod fade_stop_wait_tests {
             &cues
         ));
     }
+
+    #[test]
+    fn pause_and_resume_preserve_pending_wait_and_shift_fire_deadlines() {
+        use super::{
+            pause_cue_wait_fields, pause_matching_pending_triggers, resume_cue_wait_fields,
+            resume_matching_pending_triggers,
+        };
+        use crate::cue::WaitPhase;
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let mut cue = Cue::new_typed(CueType::Audio);
+        cue.state = CueState::Waiting;
+        cue.wait_phase = WaitPhase::Pre;
+        cue.wait_started_at = Some(t0);
+        cue.wait_duration_secs = 5.0;
+
+        let cue_id = cue.id;
+        let mut triggers = vec![PendingTrigger {
+            cue_id,
+            source_cue_id: Some(cue_id),
+            fire_at: t0 + Duration::from_secs(5),
+            paused_at: None,
+            action: PendingAction::ExecuteCue,
+            go_received_at: None,
+        }];
+
+        let pause_at = t0 + Duration::from_secs(2);
+        pause_cue_wait_fields(&mut cue, pause_at);
+        pause_matching_pending_triggers(&mut triggers, pause_at, |t| t.cue_id == cue_id);
+
+        assert_eq!(cue.state, CueState::Paused);
+        assert!(cue.paused_from_waiting);
+        assert_eq!(cue.wait_paused_at, Some(pause_at));
+        assert!((cue.position_secs - 2.0).abs() < 1e-6);
+        assert_eq!(triggers[0].paused_at, Some(pause_at));
+
+        let resume_at = pause_at + Duration::from_secs(10);
+        resume_cue_wait_fields(&mut cue, resume_at);
+        resume_matching_pending_triggers(&mut triggers, resume_at, |t| t.cue_id == cue_id);
+
+        assert!(cue.wait_paused_at.is_none());
+        assert_eq!(cue.wait_started_at, Some(t0 + Duration::from_secs(10)));
+        assert_eq!(triggers[0].paused_at, None);
+        assert_eq!(triggers[0].fire_at, resume_at + Duration::from_secs(3));
+    }
+
+    #[test]
+    fn fade_cue_uses_standard_auto_continue_and_auto_follow_rules() {
+        use super::{should_auto_follow_after_completion, should_schedule_auto_continue};
+
+        assert!(should_schedule_auto_continue(
+            &ContinueMode::AutoContinue,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_schedule_auto_continue(
+            &ContinueMode::AutoFollow,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_schedule_auto_continue(
+            &ContinueMode::Nothing,
+            false,
+            false,
+            false,
+        ));
+        assert!(should_auto_follow_after_completion(
+            &ContinueMode::AutoFollow,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_auto_follow_after_completion(
+            &ContinueMode::AutoContinue,
+            false,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn resuming_a_paused_fade_preserves_elapsed_and_schedules_only_remaining_duration() {
+        use super::fade_resume_clock_and_remaining;
+        use std::time::Duration;
+
+        let resume_at = Instant::now();
+        let (shifted_start, remaining) = fade_resume_clock_and_remaining(5.0, 2.0, resume_at);
+        assert!((remaining - 3.0).abs() < 1e-6);
+        let elapsed_at_resume = resume_at.duration_since(shifted_start).as_secs_f64();
+        assert!((elapsed_at_resume - 2.0).abs() < 1e-6);
+        let finished_at = shifted_start + Duration::from_secs_f64(5.0);
+        assert!((finished_at.duration_since(resume_at).as_secs_f64() - 3.0).abs() < 1e-6);
+    }
 }
 
 #[cfg(test)]
+>>>>>>> Stashed changes
 mod all_cues_timing_tests {
     use super::build_all_cues_segments;
     use crate::cue::{Cue, CueList, CueType};
