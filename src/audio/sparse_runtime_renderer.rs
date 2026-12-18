@@ -14,6 +14,7 @@ use super::sparse_runtime_ownership::{
 use crate::audio::dsp::control::DspRenderOwner;
 use crate::audio::dsp::rta::RtaTap;
 use crate::audio::dsp::{DspAudioBlock, DspFormat};
+use crate::audio::fx_bus::{CueSendsReader, EndpointReturnSendAccum};
 use crate::cue::ChannelRoute;
 #[cfg(test)]
 use crate::cue::OutputChannelSetting;
@@ -63,6 +64,13 @@ pub(crate) struct SparseCueRenderResources {
     dsp_owner: Option<DspRenderOwner>,
     dsp_poll_countdown: usize,
     rta_tap: Option<Arc<RtaTap>>,
+    fx_return_accum: Option<Arc<EndpointReturnSendAccum>>,
+    sends_reader: Option<CueSendsReader>,
+    draining_tail: bool,
+    draining_frames: usize,
+    max_drain_frames: usize,
+    excitation_mute_gain: f32,
+    excitation_mute_step: f32,
     finished: bool,
 }
 
@@ -146,6 +154,13 @@ impl SparseCueRenderResources {
             dsp_owner: None,
             dsp_poll_countdown: 0,
             rta_tap: None,
+            fx_return_accum: None,
+            sends_reader: None,
+            draining_tail: false,
+            draining_frames: 0,
+            max_drain_frames: 48_000 * 120,
+            excitation_mute_gain: 1.0,
+            excitation_mute_step: 1.0 / (48_000.0 * 0.005),
             finished: false,
         }
     }
@@ -206,6 +221,33 @@ impl SparseCueRenderResources {
         dsp_owner: Option<DspRenderOwner>,
         rta_tap: Option<Arc<RtaTap>>,
     ) -> Self {
+        Self::new_live_with_dsp_rta_and_fx(
+            source_channels,
+            output_channels,
+            routes,
+            cue_output_gains_db,
+            cue_trim,
+            control,
+            sample_rate_hz,
+            dsp_owner,
+            rta_tap,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_live_with_dsp_rta_and_fx(
+        source_channels: usize,
+        output_channels: usize,
+        routes: Arc<RwLock<Vec<ChannelRoute>>>,
+        cue_output_gains_db: Arc<RwLock<Vec<f32>>>,
+        cue_trim: f32,
+        control: SparseCueRenderControl,
+        sample_rate_hz: u32,
+        dsp_owner: Option<DspRenderOwner>,
+        rta_tap: Option<Arc<RtaTap>>,
+        fx_sends: Option<(Arc<EndpointReturnSendAccum>, CueSendsReader)>,
+    ) -> Self {
         let route_snapshot = routes.read().clone();
         let gain_snapshot = cue_output_gains_db.read().clone();
         let mut resources = Self::new(
@@ -220,8 +262,15 @@ impl SparseCueRenderResources {
         if let Some(format) = DspFormat::new(sample_rate_hz.max(1), source_ch_u16) {
             resources.dsp_format = format;
         }
+        let sr_f = sample_rate_hz.max(1) as f32;
+        resources.max_drain_frames = sample_rate_hz.max(1) as usize * 120;
+        resources.excitation_mute_step = 1.0 / (sr_f * 0.005).max(1.0);
         resources.dsp_owner = dsp_owner;
         resources.rta_tap = rta_tap;
+        if let Some((accum, reader)) = fx_sends {
+            resources.fx_return_accum = Some(accum);
+            resources.sends_reader = Some(reader);
+        }
         resources.live_routes = Some(routes);
         resources.live_output_gains = Some(cue_output_gains_db);
         resources.frames_until_settings_refresh = 0;
@@ -356,20 +405,99 @@ impl SparseCueRenderResources {
             }
         }
 
-        for sample in &mut self.input_frame {
-            match source.next() {
-                Some(value) => *sample = value,
-                None => {
-                    // Discard a partial final frame; never rotate channel phase.
-                    // Keep the source owned by its slot until the control side
-                    // transfers the complete payload to the Reaper.
-                    self.finished = true;
-                    if let Some(control) = &self.control {
-                        control.mark_finished();
+        if !self.draining_tail {
+            let drain_requested = self
+                .dsp_owner
+                .as_ref()
+                .is_some_and(|d| d.tail_control().is_drain_requested());
+            let dry_paused = !drain_requested
+                && self
+                    .dsp_owner
+                    .as_ref()
+                    .is_some_and(|d| d.tail_control().is_dry_paused());
+            if drain_requested {
+                if self.excitation_mute_gain > 0.0 {
+                    for sample in &mut self.input_frame {
+                        match source.next() {
+                            Some(value) => *sample = value,
+                            None => {
+                                if let Some(dsp_owner) = &self.dsp_owner {
+                                    if dsp_owner.has_active_tail_now() {
+                                        self.draining_tail = true;
+                                        self.excitation_mute_gain = 0.0;
+                                        self.input_frame.fill(0.0);
+                                        dsp_owner.tail_control().mark_source_eof();
+                                        break;
+                                    }
+                                }
+                                self.finished = true;
+                                if let Some(control) = &self.control {
+                                    control.mark_finished();
+                                }
+                                return;
+                            }
+                        }
                     }
-                    return;
+                    if !self.draining_tail {
+                        self.excitation_mute_gain =
+                            (self.excitation_mute_gain - self.excitation_mute_step).max(0.0);
+                        for sample in &mut self.input_frame {
+                            *sample *= self.excitation_mute_gain;
+                        }
+                        if self.excitation_mute_gain <= 0.0 {
+                            self.draining_tail = true;
+                        }
+                    }
+                } else {
+                    self.input_frame.fill(0.0);
+                    self.draining_tail = true;
+                }
+            } else if dry_paused && self.excitation_mute_gain <= 0.0 {
+                // Dry source stays frozen while downstream spatial Insert tails ring out.
+                self.input_frame.fill(0.0);
+            } else {
+                for sample in &mut self.input_frame {
+                    match source.next() {
+                        Some(value) => *sample = value,
+                        None => {
+                            if let Some(dsp_owner) = &self.dsp_owner {
+                                if dsp_owner.has_active_tail_now() {
+                                    self.draining_tail = true;
+                                    self.excitation_mute_gain = 0.0;
+                                    self.input_frame.fill(0.0);
+                                    dsp_owner.tail_control().mark_source_eof();
+                                    break;
+                                }
+                            }
+                            // Discard a partial final frame; never rotate channel phase.
+                            // Keep the source owned by its slot until the control side
+                            // transfers the complete payload to the Reaper.
+                            self.finished = true;
+                            if let Some(control) = &self.control {
+                                control.mark_finished();
+                            }
+                            return;
+                        }
+                    }
+                }
+                if !self.draining_tail {
+                    if dry_paused {
+                        self.excitation_mute_gain =
+                            (self.excitation_mute_gain - self.excitation_mute_step).max(0.0);
+                        for sample in &mut self.input_frame {
+                            *sample *= self.excitation_mute_gain;
+                        }
+                    } else if self.excitation_mute_gain < 1.0 {
+                        self.excitation_mute_gain =
+                            (self.excitation_mute_gain + self.excitation_mute_step).min(1.0);
+                        for sample in &mut self.input_frame {
+                            *sample *= self.excitation_mute_gain;
+                        }
+                    }
                 }
             }
+        } else {
+            self.input_frame.fill(0.0);
         }
 
         let control_gain = self
@@ -378,39 +506,64 @@ impl SparseCueRenderResources {
             .map(SparseCueRenderControl::volume_gain)
             .unwrap_or(1.0);
 
-        // Apply Cue Volume / Playback Fade / Dynamic Fade before Cue Insert;
-        // Cue Trim, Master Gain, and per-route gains remain post-Insert.
-        let mut post_dsp_gain = self.cue_trim * master_gain;
-        let mut dsp_applied_control_gain = false;
-        if let Some(dsp_owner) = &mut self.dsp_owner {
-            if self.dsp_poll_countdown == 0 {
-                dsp_owner.service_commands_now();
-                self.dsp_poll_countdown = 31;
-            } else {
-                self.dsp_poll_countdown -= 1;
+        let poll_control_now = self.dsp_poll_countdown == 0;
+        if poll_control_now {
+            self.dsp_poll_countdown = 31;
+        } else {
+            self.dsp_poll_countdown -= 1;
+        }
+
+        let mut apply_sends_and_gain = |frame: &mut [f32]| {
+            if let (Some(accum), Some(sends)) = (&self.fx_return_accum, &mut self.sends_reader) {
+                if poll_control_now {
+                    sends.poll_and_resolve(accum);
+                }
+                sends.push_pre_fader(accum, frame);
             }
-            if dsp_owner.has_active_chain() {
-                for sample in &mut self.input_frame {
-                    *sample *= control_gain;
-                }
-                if let Ok(mut block) = DspAudioBlock::new(&mut self.input_frame, self.dsp_format) {
-                    let _ = dsp_owner.process_active_block(&mut block);
-                }
-                dsp_applied_control_gain = true;
+
+            for sample in frame.iter_mut() {
+                *sample *= control_gain;
+            }
+
+            if let (Some(accum), Some(sends)) = (&self.fx_return_accum, &self.sends_reader) {
+                sends.push_post_fader(accum, frame);
+            }
+        };
+
+        if let Some(dsp_owner) = &mut self.dsp_owner {
+            if let Ok(mut block) = DspAudioBlock::new(&mut self.input_frame, self.dsp_format) {
+                dsp_owner.process_cue_frame_with_gain_stage(
+                    &mut block,
+                    poll_control_now,
+                    apply_sends_and_gain,
+                );
             } else {
-                post_dsp_gain *= control_gain;
+                apply_sends_and_gain(&mut self.input_frame);
             }
         } else {
-            post_dsp_gain *= control_gain;
+            apply_sends_and_gain(&mut self.input_frame);
         }
+
         if let Some(rta_tap) = &self.rta_tap {
-            let rta_gain = if dsp_applied_control_gain {
-                1.0
-            } else {
-                control_gain
-            };
-            rta_tap.push_frame_scaled(&self.input_frame, rta_gain);
+            rta_tap.push_frame(&self.input_frame);
         }
+
+        if self.draining_tail {
+            self.draining_frames += 1;
+            let tail_done = self
+                .dsp_owner
+                .as_ref()
+                .is_none_or(|d| !d.has_active_tail_now())
+                || self.draining_frames >= self.max_drain_frames;
+            if tail_done {
+                self.finished = true;
+                if let Some(control) = &self.control {
+                    control.mark_finished();
+                }
+            }
+        }
+
+        let post_dsp_gain = self.cue_trim * master_gain;
 
         for (sample, route) in self.input_frame.iter().copied().zip(self.routes.iter()) {
             if !route.active || !route.master_enabled {

@@ -17,6 +17,8 @@
 //!   to the control owner for destruction off the render path.
 
 pub mod control;
+pub mod delay;
+pub mod dynamics;
 pub mod parametric_eq;
 pub mod rta;
 
@@ -176,6 +178,20 @@ pub trait DspProcessor: Send {
     /// format matches the spec passed to `prepare`, and its frame count never
     /// exceeds `max_block_frames`.
     fn process(&mut self, block: &mut DspAudioBlock<'_>);
+
+    /// Reset internal delay lines and filter states to silence without reallocating.
+    fn reset_state(&mut self) {}
+
+    /// Return `true` when internal filter/delay state has decayed below silence threshold.
+    fn is_quiescent(&self) -> bool {
+        true
+    }
+
+    /// Return `true` if this processor can emit a spatial tail (e.g. Delay/Reverb)
+    /// that should finish ringing out after Cue EOF / Stop.
+    fn has_tail(&self) -> bool {
+        false
+    }
 }
 
 /// Rejection of a scalar parameter update.
@@ -292,18 +308,70 @@ impl DspChain {
     /// performing non-real-time work from the audio callback.
     #[inline]
     pub fn process(&mut self, block: &mut DspAudioBlock<'_>) -> Result<(), DspProcessError> {
+        self.process_from(block, 0)
+    }
+
+    /// Processes nodes in `start_inclusive..nodes.len()`.
+    #[inline]
+    pub fn process_from(
+        &mut self,
+        block: &mut DspAudioBlock<'_>,
+        start_inclusive: usize,
+    ) -> Result<(), DspProcessError> {
         self.spec.validate_block(block)?;
-        if block.frames() == 0 {
+        if block.frames() == 0 || start_inclusive >= self.nodes.len() {
             return Ok(());
         }
 
-        for node in &mut self.nodes {
+        for node in &mut self.nodes[start_inclusive..] {
             if !node.is_bypassed() {
                 node.processor.process(block);
             }
         }
 
         Ok(())
+    }
+
+    /// Processes nodes in `0..end_exclusive`.
+    #[inline]
+    pub fn process_until(
+        &mut self,
+        block: &mut DspAudioBlock<'_>,
+        end_exclusive: usize,
+    ) -> Result<(), DspProcessError> {
+        self.spec.validate_block(block)?;
+        let limit = end_exclusive.min(self.nodes.len());
+        if block.frames() == 0 || limit == 0 {
+            return Ok(());
+        }
+
+        for node in &mut self.nodes[..limit] {
+            if !node.is_bypassed() {
+                node.processor.process(block);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Index of the first non-bypassed spatial tail node (Delay / Reverb), if any.
+    #[inline]
+    pub fn first_tail_node_index(&self) -> Option<usize> {
+        self.nodes
+            .iter()
+            .position(|node| !node.is_bypassed() && node.processor.has_tail())
+    }
+
+    pub fn reset_all(&mut self) {
+        for node in &mut self.nodes {
+            node.processor.reset_state();
+        }
+    }
+
+    pub fn is_quiescent(&self) -> bool {
+        self.nodes
+            .iter()
+            .all(|node| node.is_bypassed() || node.processor.is_quiescent())
     }
 }
 

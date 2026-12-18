@@ -6,8 +6,10 @@
 //! audio is always decoded and rendered inside the worker process.
 
 use crate::audio::device_registry::AudioEndpoint;
+use crate::audio::dsp::dynamics::{DynamicsMeterSnapshot, DynamicsTelemetryTarget};
 use crate::audio::dsp::rta::RtaSpectrumFrame;
 use crate::audio::engine::{AudioCommand, AudioEngine, AudioPlayRequest, PositionUpdate};
+use crate::audio::fx_bus::{CompiledSend, FxReturnMeterSnapshot, FxReturnRuntimeSpec};
 use crate::audio::OutputChannelInfo;
 use crate::config::{AudioBackend, AudioPerformanceSettings, PlaybackEngine};
 use crate::cue::{
@@ -28,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-pub(crate) const WORKER_PROTOCOL_VERSION: u32 = 12;
+pub(crate) const WORKER_PROTOCOL_VERSION: u32 = 16;
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const WORKER_FORCE_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -327,6 +329,8 @@ enum WorkerCommand {
         loop_count: i32,
         #[serde(default)]
         inserts: Vec<CueInsertSlot>,
+        #[serde(default)]
+        sends: Vec<CompiledSend>,
     },
     PlayBatch {
         transaction_id: Uuid,
@@ -371,8 +375,31 @@ enum WorkerCommand {
         id: Uuid,
         inserts: Vec<CueInsertSlot>,
     },
+    SetCueSends {
+        id: Uuid,
+        sends: Vec<CompiledSend>,
+    },
+    SetMasterVolume(f32),
+    ConfigureEndpointFxReturns {
+        returns: Vec<FxReturnRuntimeSpec>,
+    },
+    UpdateFxReturnMix {
+        return_id: Uuid,
+        volume: f32,
+        muted: bool,
+    },
+    UpdateFxReturnInserts {
+        return_id: Uuid,
+        inserts: Vec<CueInsertSlot>,
+    },
+    FlushFxReturn {
+        return_id: Uuid,
+    },
     SetRtaTarget {
         cue_id: Option<Uuid>,
+    },
+    SetDynamicsTarget {
+        target: Option<DynamicsTelemetryTarget>,
     },
     SetPlaybackFade {
         id: Uuid,
@@ -467,6 +494,7 @@ fn audio_play_request_from_command(
             loop_end,
             loop_count,
             inserts,
+            sends,
         } => Ok(AudioPlayRequest {
             id,
             generation,
@@ -490,6 +518,7 @@ fn audio_play_request_from_command(
             loop_end,
             loop_count,
             inserts,
+            sends,
         }),
         other => Err(other),
     }
@@ -582,6 +611,7 @@ fn worker_play_command_from_request(cue: AudioPlayRequest) -> WorkerCommand {
         loop_end: cue.loop_end,
         loop_count: cue.loop_count,
         inserts: cue.inserts,
+        sends: cue.sends,
     }
 }
 
@@ -680,6 +710,8 @@ pub(crate) enum AudioWorkerManagerEvent {
         peak: f32,
     },
     RtaSpectrum(RtaSpectrumFrame),
+    DynamicsMeter(DynamicsMeterSnapshot),
+    FxReturnMeters(Vec<FxReturnMeterSnapshot>),
     EndpointLost {
         backend: AudioBackend,
         endpoint_id: String,
@@ -722,6 +754,8 @@ enum WorkerEvent {
     },
     Position(PositionUpdate),
     RtaSpectrum(RtaSpectrumFrame),
+    DynamicsMeter(DynamicsMeterSnapshot),
+    FxReturnMeters(Vec<FxReturnMeterSnapshot>),
     OutputMeter {
         peak: f32,
     },
@@ -797,6 +831,8 @@ pub(crate) struct SpawnedAudioWorker {
     pub command_tx: Sender<AudioCommand>,
     pub position_rx: Receiver<PositionUpdate>,
     pub rta_rx: Receiver<RtaSpectrumFrame>,
+    pub dynamics_meter_rx: Receiver<DynamicsMeterSnapshot>,
+    pub fx_return_meter_rx: Receiver<Vec<FxReturnMeterSnapshot>>,
     pub output_meter_rx: Receiver<f32>,
     pub process: AudioWorkerProcess,
     health: Arc<Mutex<WorkerHealth>>,
@@ -1180,6 +1216,8 @@ pub(crate) fn spawn_audio_worker(
     let (command_tx, command_rx) = bounded::<AudioCommand>(256);
     let (position_tx, position_rx) = bounded::<PositionUpdate>(1024);
     let (rta_tx, rta_rx) = bounded::<RtaSpectrumFrame>(16);
+    let (dynamics_meter_tx, dynamics_meter_rx) = bounded::<DynamicsMeterSnapshot>(16);
+    let (fx_return_meter_tx, fx_return_meter_rx) = bounded::<Vec<FxReturnMeterSnapshot>>(16);
     let (output_meter_tx, output_meter_rx) = bounded::<f32>(8);
     let pending_replies: PendingReplies = Arc::new(Mutex::new(HashMap::new()));
     let next_request_id = Arc::new(AtomicU64::new(1));
@@ -1199,6 +1237,12 @@ pub(crate) fn spawn_audio_worker(
                     }
                     WorkerEvent::RtaSpectrum(frame) => {
                         let _ = rta_tx.try_send(frame);
+                    }
+                    WorkerEvent::DynamicsMeter(snap) => {
+                        let _ = dynamics_meter_tx.try_send(snap);
+                    }
+                    WorkerEvent::FxReturnMeters(snapshots) => {
+                        let _ = fx_return_meter_tx.try_send(snapshots);
                     }
                     WorkerEvent::OutputMeter { peak } => {
                         let peak = if peak.is_finite() { peak.max(0.0) } else { 0.0 };
@@ -1430,6 +1474,7 @@ pub(crate) fn spawn_audio_worker(
                         loop_end,
                         loop_count,
                         inserts,
+                        sends,
                     } => WorkerCommand::Play {
                         id,
                         generation,
@@ -1454,6 +1499,7 @@ pub(crate) fn spawn_audio_worker(
                         loop_end,
                         loop_count,
                         inserts,
+                        sends,
                     },
                     AudioCommand::PlayBatch { transaction_id, cues } => {
                         WorkerCommand::PlayBatch { transaction_id, cues }
@@ -1500,8 +1546,35 @@ pub(crate) fn spawn_audio_worker(
                     AudioCommand::UpdateCueInserts { id, inserts } => {
                         WorkerCommand::UpdateCueInserts { id, inserts }
                     }
+                    AudioCommand::SetCueSends { id, sends } => {
+                        WorkerCommand::SetCueSends { id, sends }
+                    }
+                    AudioCommand::SetMasterVolume(linear_gain) => {
+                        WorkerCommand::SetMasterVolume(linear_gain)
+                    }
+                    AudioCommand::ConfigureEndpointFxReturns { returns } => {
+                        WorkerCommand::ConfigureEndpointFxReturns { returns }
+                    }
+                    AudioCommand::UpdateFxReturnMix {
+                        return_id,
+                        volume,
+                        muted,
+                    } => WorkerCommand::UpdateFxReturnMix {
+                        return_id,
+                        volume,
+                        muted,
+                    },
+                    AudioCommand::UpdateFxReturnInserts { return_id, inserts } => {
+                        WorkerCommand::UpdateFxReturnInserts { return_id, inserts }
+                    }
+                    AudioCommand::FlushFxReturn { return_id } => {
+                        WorkerCommand::FlushFxReturn { return_id }
+                    }
                     AudioCommand::SetRtaTarget { cue_id } => {
                         WorkerCommand::SetRtaTarget { cue_id }
+                    }
+                    AudioCommand::SetDynamicsTarget { target } => {
+                        WorkerCommand::SetDynamicsTarget { target }
                     }
                     AudioCommand::SetPlaybackFade {
                         id,
@@ -1595,6 +1668,7 @@ pub(crate) fn spawn_audio_worker(
                     | AudioCommand::EndLaunchTransaction { .. }
                     | AudioCommand::SetEndpointPreferences { .. }
                     | AudioCommand::UpdateDeviceRegistry { .. }
+                    | AudioCommand::SyncFxReturns { .. }
                     | AudioCommand::ProbeExhaustedRecoveries => {
                         warn!("Manager-only audio command reached child IPC writer; ignoring it");
                         continue;
@@ -1635,6 +1709,8 @@ pub(crate) fn spawn_audio_worker(
         command_tx,
         position_rx,
         rta_rx,
+        dynamics_meter_rx,
+        fx_return_meter_rx,
         output_meter_rx,
         process: AudioWorkerProcess::new(child, worker_label, worker_job),
         health,
@@ -1653,6 +1729,11 @@ struct ManagedAudioWorker {
     position_rx: Receiver<PositionUpdate>,
     rta_rx: Receiver<RtaSpectrumFrame>,
     rta_target_sent: Option<Uuid>,
+    dynamics_meter_rx: Receiver<DynamicsMeterSnapshot>,
+    dynamics_target_sent: Option<DynamicsTelemetryTarget>,
+    fx_return_meter_rx: Receiver<Vec<FxReturnMeterSnapshot>>,
+    fx_returns_synced: bool,
+    master_gain_sent_bits: u32,
     output_meter_rx: Receiver<f32>,
     latest_output_peak: f32,
     last_output_meter_at: Instant,
@@ -1693,6 +1774,11 @@ impl ManagedAudioWorker {
             position_rx: spawned.position_rx,
             rta_rx: spawned.rta_rx,
             rta_target_sent: None,
+            dynamics_meter_rx: spawned.dynamics_meter_rx,
+            dynamics_target_sent: None,
+            fx_return_meter_rx: spawned.fx_return_meter_rx,
+            fx_returns_synced: false,
+            master_gain_sent_bits: 1.0_f32.to_bits(),
             output_meter_rx: spawned.output_meter_rx,
             latest_output_peak: 0.0,
             last_output_meter_at: Instant::now(),
@@ -1855,7 +1941,7 @@ fn schedule_recovery_after_reconnect(
     schedule_next_recovery_attempt(key, attempts_started, retry_after)
 }
 
-fn endpoint_worker_key(backend: AudioBackend, endpoint_id: &str) -> String {
+pub(crate) fn endpoint_worker_key(backend: AudioBackend, endpoint_id: &str) -> String {
     format!("{}::{}", backend.short_label(), endpoint_id)
 }
 
@@ -2385,6 +2471,9 @@ pub(crate) fn run_audio_worker_manager(
     let mut next_output_meter_event = Instant::now() + Duration::from_millis(100);
     let mut next_performance_snapshot = Instant::now() + Duration::from_secs(1);
     let mut rta_target_cue: Option<Uuid> = None;
+    let mut dynamics_target: Option<DynamicsTelemetryTarget> = None;
+    let mut fx_returns_by_endpoint: HashMap<String, Vec<FxReturnRuntimeSpec>> = HashMap::new();
+    let mut master_gain_linear: f32 = 1.0;
     let (recovery_tx, recovery_rx) = unbounded::<EndpointRecoveryResult>();
     let mut recovery_profiles: HashMap<String, EndpointRecoveryProfile> = HashMap::new();
     let mut recovering_endpoints: HashSet<String> = HashSet::new();
@@ -2409,12 +2498,34 @@ pub(crate) fn run_audio_worker_manager(
         );
         drain_worker_output_meters(&mut workers, &event_tx, &mut next_output_meter_event);
         drain_worker_rta(&workers, rta_target_cue, &event_tx);
-        for worker in workers.values_mut() {
+        drain_worker_dynamics(&workers, dynamics_target, &event_tx);
+        drain_worker_fx_meters(&workers, &event_tx);
+        let master_bits = master_gain_linear.to_bits();
+        for (key, worker) in workers.iter_mut() {
             if worker.rta_target_sent != rta_target_cue {
                 let _ = worker.command_tx.try_send(AudioCommand::SetRtaTarget {
                     cue_id: rta_target_cue,
                 });
                 worker.rta_target_sent = rta_target_cue;
+            }
+            if worker.dynamics_target_sent != dynamics_target {
+                let _ = worker.command_tx.try_send(AudioCommand::SetDynamicsTarget {
+                    target: dynamics_target,
+                });
+                worker.dynamics_target_sent = dynamics_target;
+            }
+            if !worker.fx_returns_synced {
+                let returns = fx_returns_by_endpoint.get(key).cloned().unwrap_or_default();
+                let _ = worker
+                    .command_tx
+                    .try_send(AudioCommand::ConfigureEndpointFxReturns { returns });
+                worker.fx_returns_synced = true;
+            }
+            if worker.master_gain_sent_bits != master_bits {
+                let _ = worker
+                    .command_tx
+                    .try_send(AudioCommand::SetMasterVolume(master_gain_linear));
+                worker.master_gain_sent_bits = master_bits;
             }
         }
         let performance_now = Instant::now();
@@ -2914,6 +3025,7 @@ pub(crate) fn run_audio_worker_manager(
                 loop_end,
                 loop_count,
                 inserts,
+                sends,
             }) => {
                 let (target_backend, target_id, target_name, target_key) = if output_device
                     .is_some()
@@ -3310,6 +3422,7 @@ pub(crate) fn run_audio_worker_manager(
                     loop_end,
                     loop_count,
                     inserts,
+                    sends,
                 };
 
                 if let Some(worker) = workers.get(&actual_key) {
@@ -3551,8 +3664,79 @@ pub(crate) fn run_audio_worker_manager(
                     AudioCommand::UpdateCueInserts { id, inserts },
                 );
             }
+            Ok(AudioCommand::SetCueSends { id, sends }) => {
+                let key = cue_owners
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| global_key.clone());
+                send_to_worker(&workers, &key, AudioCommand::SetCueSends { id, sends });
+            }
+            Ok(AudioCommand::SetMasterVolume(linear_gain)) => {
+                master_gain_linear = if linear_gain.is_finite() {
+                    linear_gain.clamp(0.0, 2.0)
+                } else {
+                    1.0
+                };
+            }
+            Ok(AudioCommand::SyncFxReturns { buses_by_endpoint }) => {
+                fx_returns_by_endpoint = buses_by_endpoint;
+                for worker in workers.values_mut() {
+                    worker.fx_returns_synced = false;
+                }
+            }
+            Ok(AudioCommand::ConfigureEndpointFxReturns { returns }) => {
+                send_to_worker(
+                    &workers,
+                    &global_key,
+                    AudioCommand::ConfigureEndpointFxReturns { returns },
+                );
+            }
+            Ok(AudioCommand::UpdateFxReturnMix {
+                return_id,
+                volume,
+                muted,
+            }) => {
+                for specs in fx_returns_by_endpoint.values_mut() {
+                    for spec in specs.iter_mut().filter(|r| r.id == return_id) {
+                        spec.volume = volume;
+                        spec.muted = muted;
+                    }
+                }
+                for worker in workers.values() {
+                    let _ = worker.command_tx.try_send(AudioCommand::UpdateFxReturnMix {
+                        return_id,
+                        volume,
+                        muted,
+                    });
+                }
+            }
+            Ok(AudioCommand::UpdateFxReturnInserts { return_id, inserts }) => {
+                for specs in fx_returns_by_endpoint.values_mut() {
+                    for spec in specs.iter_mut().filter(|r| r.id == return_id) {
+                        spec.inserts = inserts.clone();
+                    }
+                }
+                for worker in workers.values() {
+                    let _ = worker
+                        .command_tx
+                        .try_send(AudioCommand::UpdateFxReturnInserts {
+                            return_id,
+                            inserts: inserts.clone(),
+                        });
+                }
+            }
+            Ok(AudioCommand::FlushFxReturn { return_id }) => {
+                for worker in workers.values() {
+                    let _ = worker
+                        .command_tx
+                        .try_send(AudioCommand::FlushFxReturn { return_id });
+                }
+            }
             Ok(AudioCommand::SetRtaTarget { cue_id }) => {
                 rta_target_cue = cue_id;
+            }
+            Ok(AudioCommand::SetDynamicsTarget { target }) => {
+                dynamics_target = target;
             }
             Ok(AudioCommand::SetPlaybackFade {
                 id,
@@ -4495,6 +4679,59 @@ fn drain_worker_rta(
     }
 }
 
+fn drain_worker_dynamics(
+    workers: &HashMap<String, ManagedAudioWorker>,
+    dynamics_target: Option<DynamicsTelemetryTarget>,
+    event_tx: &Sender<AudioWorkerManagerEvent>,
+) {
+    let Some(target) = dynamics_target else {
+        for worker in workers.values() {
+            while worker.dynamics_meter_rx.try_recv().is_ok() {}
+        }
+        return;
+    };
+    let mut merged: Option<DynamicsMeterSnapshot> = None;
+    for worker in workers.values() {
+        while let Ok(snap) = worker.dynamics_meter_rx.try_recv() {
+            if snap.target == target {
+                merged = Some(match merged {
+                    None => snap,
+                    Some(prev) => DynamicsMeterSnapshot {
+                        target,
+                        gr_db: prev.gr_db.min(snap.gr_db),
+                        input_peak_db: prev.input_peak_db.max(snap.input_peak_db),
+                        output_peak_db: prev.output_peak_db.max(snap.output_peak_db),
+                        out_tp_db: prev.out_tp_db.max(snap.out_tp_db),
+                        out_lufs_db: prev.out_lufs_db.max(snap.out_lufs_db),
+                    },
+                });
+            }
+        }
+    }
+    if let Some(snap) = merged {
+        let _ = event_tx.send(AudioWorkerManagerEvent::DynamicsMeter(snap));
+    }
+}
+
+fn drain_worker_fx_meters(
+    workers: &HashMap<String, ManagedAudioWorker>,
+    event_tx: &Sender<AudioWorkerManagerEvent>,
+) {
+    let mut combined = Vec::new();
+    for worker in workers.values() {
+        let mut latest_for_worker: Option<Vec<FxReturnMeterSnapshot>> = None;
+        while let Ok(batch) = worker.fx_return_meter_rx.try_recv() {
+            latest_for_worker = Some(batch);
+        }
+        if let Some(batch) = latest_for_worker {
+            combined.extend(batch);
+        }
+    }
+    if !combined.is_empty() {
+        let _ = event_tx.send(AudioWorkerManagerEvent::FxReturnMeters(combined));
+    }
+}
+
 fn drain_worker_output_meters(
     workers: &mut HashMap<String, ManagedAudioWorker>,
     event_tx: &Sender<AudioWorkerManagerEvent>,
@@ -4736,6 +4973,12 @@ pub(crate) fn run_worker_child_stdio() -> Result<()> {
         for frame in engine.drain_rta_updates() {
             write_json_line(&mut writer, &WorkerEvent::RtaSpectrum(frame))?;
         }
+        for snap in engine.drain_dynamics_meters() {
+            write_json_line(&mut writer, &WorkerEvent::DynamicsMeter(snap))?;
+        }
+        for batch in engine.drain_fx_return_meters() {
+            write_json_line(&mut writer, &WorkerEvent::FxReturnMeters(batch))?;
+        }
 
         if engine.audio_thread_finished() {
             let message = "Audio render thread exited unexpectedly after a native output-stream failure or panic".to_string();
@@ -4812,6 +5055,7 @@ fn handle_worker_command(
             loop_end,
             loop_count,
             inserts,
+            sends,
         } => {
             engine.send(AudioCommand::Play {
                 id,
@@ -4839,6 +5083,7 @@ fn handle_worker_command(
                 loop_end,
                 loop_count,
                 inserts,
+                sends,
             });
             None
         }
@@ -4940,8 +5185,44 @@ fn handle_worker_command(
             engine.send(AudioCommand::UpdateCueInserts { id, inserts });
             None
         }
+        WorkerCommand::SetCueSends { id, sends } => {
+            engine.send(AudioCommand::SetCueSends { id, sends });
+            None
+        }
+        WorkerCommand::SetMasterVolume(linear_gain) => {
+            engine.send(AudioCommand::SetMasterVolume(linear_gain));
+            None
+        }
+        WorkerCommand::ConfigureEndpointFxReturns { returns } => {
+            engine.send(AudioCommand::ConfigureEndpointFxReturns { returns });
+            None
+        }
+        WorkerCommand::UpdateFxReturnMix {
+            return_id,
+            volume,
+            muted,
+        } => {
+            engine.send(AudioCommand::UpdateFxReturnMix {
+                return_id,
+                volume,
+                muted,
+            });
+            None
+        }
+        WorkerCommand::UpdateFxReturnInserts { return_id, inserts } => {
+            engine.send(AudioCommand::UpdateFxReturnInserts { return_id, inserts });
+            None
+        }
+        WorkerCommand::FlushFxReturn { return_id } => {
+            engine.send(AudioCommand::FlushFxReturn { return_id });
+            None
+        }
         WorkerCommand::SetRtaTarget { cue_id } => {
             engine.send(AudioCommand::SetRtaTarget { cue_id });
+            None
+        }
+        WorkerCommand::SetDynamicsTarget { target } => {
+            engine.send(AudioCommand::SetDynamicsTarget { target });
             None
         }
         WorkerCommand::SetPlaybackFade {
@@ -5255,6 +5536,7 @@ mod protocol_tests {
             loop_end: 0.0,
             loop_count: -1,
             inserts: Vec::new(),
+            sends: Vec::new(),
         };
         let encoded = serde_json::to_string(&command).expect("command serializes");
         let decoded: WorkerCommand = serde_json::from_str(&encoded).expect("command deserializes");
@@ -5985,6 +6267,7 @@ mod play_batch_tests {
             loop_end: 0.0,
             loop_count: 0,
             inserts: Vec::new(),
+            sends: Vec::new(),
         }
     }
 

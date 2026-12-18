@@ -2220,7 +2220,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
 
     /// A mixer channel card. Fixed inner dimensions keep MASTER, OUT and SOURCE
     /// strips identical in width, height, border and spacing across both tabs.
-    fn mixer_strip(ui: &mut Ui, height: f32, contents: impl FnOnce(&mut Ui)) {
+    pub(crate) fn mixer_strip(ui: &mut Ui, height: f32, contents: impl FnOnce(&mut Ui)) {
         Frame::group(ui.style()).show(ui, |strip_ui| {
             strip_ui.set_min_width(116.0);
             strip_ui.set_max_width(116.0);
@@ -2235,7 +2235,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
     /// In practice that makes a double-click reset difficult because the thumb
     /// moves between clicks. Expand the hit target horizontally while keeping
     /// the action confined to the fader track (not the dB editor or checkboxes).
-    fn fader_double_clicked(ui: &Ui, slider_response: &Response) -> bool {
+    pub(crate) fn fader_double_clicked(ui: &Ui, slider_response: &Response) -> bool {
         if slider_response.double_clicked() {
             return true;
         }
@@ -2259,7 +2259,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
     /// `sync_text` refreshes the edit buffer after the adjacent fader is moved.
     /// When the field is not focused, it also follows external value changes
     /// from other inspector tabs without overwriting text currently being edited.
-    fn gain_db_input(
+    pub(crate) fn gain_db_input(
         ui: &mut Ui,
         id: Id,
         value: &mut f32,
@@ -2344,7 +2344,7 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
     }
 }
 
-fn vol_to_db(vol: f32) -> f32 {
+pub(crate) fn vol_to_db(vol: f32) -> f32 {
     if vol <= 0.001 {
         -60.0
     } else {
@@ -2352,7 +2352,7 @@ fn vol_to_db(vol: f32) -> f32 {
     }
 }
 
-fn db_to_vol(db: f32) -> f32 {
+pub(crate) fn db_to_vol(db: f32) -> f32 {
     if db <= -60.0 {
         0.0
     } else {

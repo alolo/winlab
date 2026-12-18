@@ -16,14 +16,111 @@
 //! This is an isolated contract prototype, not a hard-real-time certification
 //! of the queue implementation or the eventual endpoint shutdown adapter.
 
+use super::delay::{
+    DelayProcessor, DELAY_PARAM_BPM, DELAY_PARAM_BYPASS, DELAY_PARAM_CROSS_FEED,
+    DELAY_PARAM_DELAY_MS, DELAY_PARAM_DIVISION, DELAY_PARAM_DRIVE, DELAY_PARAM_DRY_DB,
+    DELAY_PARAM_FEEDBACK, DELAY_PARAM_HPF_HZ, DELAY_PARAM_LINK_CHANNELS, DELAY_PARAM_LPF_HZ,
+    DELAY_PARAM_MIX, DELAY_PARAM_MOD_DEPTH_MS, DELAY_PARAM_MOD_RATE_HZ,
+    DELAY_PARAM_PARTICIPATION_BASE, DELAY_PARAM_ROUTING_MODE, DELAY_PARAM_SECONDARY_DELAY_MS,
+    DELAY_PARAM_SECONDARY_DIVISION, DELAY_PARAM_SPREAD_MS, DELAY_PARAM_TIME_MODE,
+    DELAY_PARAM_WET_DB,
+};
+use super::dynamics::{
+    CompressorProcessor, DynamicsMeterAtomics, DynamicsMeterReading, LimiterProcessor,
+    COMP_PARAM_ATTACK_MS, COMP_PARAM_AUTO_MAKEUP, COMP_PARAM_AUTO_RELEASE, COMP_PARAM_BYPASS,
+    COMP_PARAM_DETECTOR, COMP_PARAM_HOLD_MS, COMP_PARAM_KNEE_DB, COMP_PARAM_LINK,
+    COMP_PARAM_LOOKAHEAD_MS, COMP_PARAM_MAKEUP_DB, COMP_PARAM_MIX, COMP_PARAM_RANGE_DB,
+    COMP_PARAM_RATIO, COMP_PARAM_RELEASE_MS, COMP_PARAM_SC_AUDITION, COMP_PARAM_SC_HPF_ENABLED,
+    COMP_PARAM_SC_HPF_HZ, COMP_PARAM_SC_LPF_ENABLED, COMP_PARAM_SC_LPF_HZ, COMP_PARAM_STYLE,
+    COMP_PARAM_THRESHOLD_DB, LIM_PARAM_ATTACK_MS, LIM_PARAM_AUDITION_DELTA, LIM_PARAM_BYPASS,
+    LIM_PARAM_CEILING_DB, LIM_PARAM_INPUT_GAIN_DB, LIM_PARAM_LINK, LIM_PARAM_LOOKAHEAD_MS,
+    LIM_PARAM_OVERSAMPLING, LIM_PARAM_RELEASE_MS, LIM_PARAM_SOFT_CLIP, LIM_PARAM_STYLE,
+    LIM_PARAM_TRUE_PEAK,
+};
 use super::parametric_eq::{
     eq_band_param_id, ParametricEqProcessor, EQ_BAND_FIELD_ENABLED, EQ_BAND_FIELD_FREQ_HZ,
     EQ_BAND_FIELD_GAIN_DB, EQ_BAND_FIELD_Q, EQ_PARAM_GLOBAL_BYPASS, EQ_PARAM_POLARITY,
 };
 use super::{DspAudioBlock, DspChain, DspNode, DspParameterError, DspProcessError, DspProcessSpec};
-use crate::cue::{CueInsertEffect, CueInsertSlot, ParametricEqSettings};
+use crate::cue::{
+    CueInsertEffect, CueInsertSlot, DynamicsDetectorMode, DynamicsLinkMode, ParametricEqSettings,
+};
 use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError, TrySendError};
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+struct CueTailInner {
+    drain_requested: AtomicBool,
+    dry_paused: AtomicBool,
+    source_eof_reached: AtomicBool,
+    tail_active: AtomicBool,
+}
+
+/// Lock-free bridge coordinating Cue EOF/Stop/Pause with spatial Insert tail ringing.
+#[derive(Clone)]
+pub struct CueTailControl {
+    inner: Arc<CueTailInner>,
+}
+
+impl CueTailControl {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(CueTailInner {
+                drain_requested: AtomicBool::new(false),
+                dry_paused: AtomicBool::new(false),
+                source_eof_reached: AtomicBool::new(false),
+                tail_active: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    #[inline]
+    pub fn request_drain(&self) {
+        self.inner.drain_requested.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_drain_requested(&self) -> bool {
+        self.inner.drain_requested.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_dry_paused(&self, paused: bool) {
+        self.inner.dry_paused.store(paused, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_dry_paused(&self) -> bool {
+        self.inner.dry_paused.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn mark_source_eof(&self) {
+        self.inner.source_eof_reached.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_source_eof(&self) -> bool {
+        self.inner.source_eof_reached.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_tail_active(&self, active: bool) {
+        self.inner.tail_active.store(active, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn has_active_tail(&self) -> bool {
+        self.inner.tail_active.load(Ordering::Acquire)
+    }
+}
+
+impl Default for CueTailControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct DspControlLimits {
@@ -119,6 +216,7 @@ pub struct DspRenderOwner {
     receipts: Sender<DspReceipt>,
     pending: Option<DspReceipt>,
     per_block: usize,
+    tail_control: CueTailControl,
 }
 
 /// Allocate both bounded queues and the render owner off the audio callback.
@@ -141,13 +239,23 @@ pub fn prepare_control(
             receipts: receipt_tx,
             pending: None,
             per_block: limits.per_block.get(),
+            tail_control: CueTailControl::new(),
         },
     )
 }
 
 impl DspRenderOwner {
+    pub fn tail_control(&self) -> &CueTailControl {
+        &self.tail_control
+    }
+
     pub fn has_active_chain(&self) -> bool {
         self.active.is_some()
+    }
+
+    #[inline]
+    pub fn has_active_tail_now(&self) -> bool {
+        self.first_tail_node_index().is_some() && !self.is_active_chain_quiescent()
     }
 
     pub fn service_commands_now(&mut self) {
@@ -156,6 +264,12 @@ impl DspRenderOwner {
 
     pub fn take_active_for_reaper(&mut self) -> Option<DspChain> {
         self.active.take()
+    }
+
+    pub fn reset_active_state(&mut self) {
+        if let Some(chain) = &mut self.active {
+            chain.reset_all();
+        }
     }
 
     /// Processes an already-serviced active chain without polling commands on every 1-frame pull.
@@ -168,6 +282,75 @@ impl DspRenderOwner {
             chain.process(block)?;
         }
         Ok(())
+    }
+
+    #[inline]
+    pub fn first_tail_node_index(&self) -> Option<usize> {
+        self.active
+            .as_ref()
+            .and_then(DspChain::first_tail_node_index)
+    }
+
+    #[inline]
+    pub fn is_active_chain_quiescent(&self) -> bool {
+        self.active.as_ref().is_none_or(DspChain::is_quiescent)
+    }
+
+    #[inline]
+    pub fn process_active_until(
+        &mut self,
+        block: &mut DspAudioBlock<'_>,
+        end_exclusive: usize,
+    ) -> Result<(), DspProcessError> {
+        self.spec.validate_block(block)?;
+        if let Some(chain) = &mut self.active {
+            chain.process_until(block, end_exclusive)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn process_active_from(
+        &mut self,
+        block: &mut DspAudioBlock<'_>,
+        start_inclusive: usize,
+    ) -> Result<(), DspProcessError> {
+        self.spec.validate_block(block)?;
+        if let Some(chain) = &mut self.active {
+            chain.process_from(block, start_inclusive)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn process_cue_frame_with_gain_stage<F>(
+        &mut self,
+        block: &mut DspAudioBlock<'_>,
+        poll_control_now: bool,
+        apply_sends_and_gain: F,
+    ) where
+        F: FnOnce(&mut [f32]),
+    {
+        if poll_control_now {
+            self.service_commands();
+        }
+        let tail_idx = self.first_tail_node_index();
+        match tail_idx {
+            None => {
+                if self.active.is_some() {
+                    let _ = self.process_active_block(block);
+                }
+                apply_sends_and_gain(block.samples_mut());
+                self.tail_control.set_tail_active(false);
+            }
+            Some(idx) => {
+                let _ = self.process_active_until(block, idx);
+                apply_sends_and_gain(block.samples_mut());
+                let _ = self.process_active_from(block, idx);
+                let active = self.has_active_tail_now();
+                self.tail_control.set_tail_active(active);
+            }
+        }
     }
 
     /// Handle commands before processing the entire interleaved block.
@@ -312,15 +495,21 @@ pub fn normalize_cue_inserts(inserts: &mut [CueInsertSlot]) {
     for slot in inserts {
         match &mut slot.effect {
             CueInsertEffect::ParametricEq(eq) => eq.normalize(),
+            CueInsertEffect::Compressor(comp) => comp.normalize(),
+            CueInsertEffect::Limiter(lim) => lim.normalize(),
+            CueInsertEffect::Delay(delay) => delay.normalize(),
         }
     }
 }
 
+type DynamicsMeterBindings = Vec<(u64, Arc<DynamicsMeterAtomics>)>;
+
 fn build_cue_insert_chain(
     spec: DspProcessSpec,
     inserts: &[CueInsertSlot],
-) -> Result<DspChain, super::DspChainBuildError> {
+) -> Result<(DspChain, DynamicsMeterBindings), super::DspChainBuildError> {
     let mut nodes = Vec::with_capacity(inserts.len());
+    let mut meters = Vec::new();
     for slot in inserts {
         match &slot.effect {
             CueInsertEffect::ParametricEq(eq) => {
@@ -329,9 +518,37 @@ fn build_cue_insert_chain(
                     slot.bypass,
                 )));
             }
+            CueInsertEffect::Compressor(comp) => {
+                let meter = Arc::new(DynamicsMeterAtomics::new());
+                meters.push((slot.id, meter.clone()));
+                nodes.push(DspNode::new(CompressorProcessor::new(
+                    comp.clone(),
+                    slot.bypass,
+                    meter,
+                )));
+            }
+            CueInsertEffect::Limiter(lim) => {
+                let meter = Arc::new(DynamicsMeterAtomics::new());
+                meters.push((slot.id, meter.clone()));
+                nodes.push(DspNode::new(LimiterProcessor::new(
+                    lim.clone(),
+                    slot.bypass,
+                    meter,
+                )));
+            }
+            CueInsertEffect::Delay(delay) => {
+                let meter = Arc::new(DynamicsMeterAtomics::new());
+                meters.push((slot.id, meter.clone()));
+                nodes.push(DspNode::new(DelayProcessor::new(
+                    delay.clone(),
+                    slot.bypass,
+                    Some(meter),
+                )));
+            }
         }
     }
-    DspChain::prepare(spec, nodes)
+    let chain = DspChain::prepare(spec, nodes)?;
+    Ok((chain, meters))
 }
 
 fn eq_topology_matches(a: &ParametricEqSettings, b: &ParametricEqSettings) -> bool {
@@ -350,21 +567,28 @@ fn inserts_topology_matches(a: &[CueInsertSlot], b: &[CueInsertSlot]) -> bool {
                     (CueInsertEffect::ParametricEq(ea), CueInsertEffect::ParametricEq(eb)) => {
                         eq_topology_matches(ea, eb)
                     }
+                    (CueInsertEffect::Compressor(_), CueInsertEffect::Compressor(_)) => true,
+                    (CueInsertEffect::Limiter(_), CueInsertEffect::Limiter(_)) => true,
+                    (CueInsertEffect::Delay(_), CueInsertEffect::Delay(_)) => true,
+                    _ => false,
                 }
         })
 }
 
 /// Control-thread owner for one live Cue Insert chain.
 ///
-/// Continuous parameter edits (dragging EQ bands, toggling bypass or polarity)
-/// translate to bounded `SetParameter` commands without rebuilding the chain.
-/// Structural edits rebuild and prepare a replacement chain off the audio
-/// thread and swap ownership cleanly, destroying retired chains via receipts.
+/// Continuous parameter edits (dragging EQ bands, toggling bypass or polarity,
+/// or adjusting Compressor / Limiter controls) translate to bounded `SetParameter`
+/// commands without rebuilding the chain. Structural edits rebuild and prepare
+/// a replacement chain off the audio thread and swap ownership cleanly,
+/// destroying retired chains via receipts.
 pub struct CueInsertControl {
     spec: DspProcessSpec,
     port: DspControlPort,
     generation: u64,
     installed: Vec<CueInsertSlot>,
+    dynamics_meters: Vec<(u64, Arc<DynamicsMeterAtomics>)>,
+    tail_control: CueTailControl,
 }
 
 impl CueInsertControl {
@@ -375,11 +599,14 @@ impl CueInsertControl {
         normalize_cue_inserts(&mut initial_inserts);
         let limits = DspControlLimits::new(128, 128, 32).expect("non-zero DSP control limits");
         let (port, mut owner) = prepare_control(spec, limits);
+        let tail_control = owner.tail_control().clone();
         let mut control = Self {
             spec,
             port,
             generation: 0,
             installed: Vec::new(),
+            dynamics_meters: Vec::new(),
+            tail_control,
         };
         if !initial_inserts.is_empty() {
             control.apply_inserts(initial_inserts);
@@ -388,10 +615,36 @@ impl CueInsertControl {
         (control, owner)
     }
 
+    pub fn tail_control(&self) -> &CueTailControl {
+        &self.tail_control
+    }
+
+    pub fn take_dynamics_meter(&self, slot_id: u64) -> Option<DynamicsMeterReading> {
+        self.dynamics_meters
+            .iter()
+            .find(|(id, _)| *id == slot_id)
+            .map(|(_, meter)| meter.take_reading())
+    }
+
     pub fn drain_receipts(&mut self) {
         while let Ok(receipt) = self.port.try_receive() {
             drop(receipt);
         }
+    }
+
+    fn send_param_on(
+        port: &mut DspControlPort,
+        generation: u64,
+        node_index: usize,
+        parameter_id: u32,
+        value: f32,
+    ) {
+        let _ = port.try_submit(DspCommand::SetParameter {
+            generation,
+            node_index,
+            parameter_id,
+            value,
+        });
     }
 
     pub fn apply_inserts(&mut self, mut next_inserts: Vec<CueInsertSlot>) {
@@ -403,16 +656,26 @@ impl CueInsertControl {
         }
 
         if !self.installed.is_empty() && inserts_topology_matches(&self.installed, &next_inserts) {
-            for (node_index, (old_slot, new_slot)) in
-                self.installed.iter().zip(&next_inserts).enumerate()
-            {
+            let gen = self.generation;
+            let port = &mut self.port;
+            let installed = &self.installed;
+            for node_index in 0..next_inserts.len() {
+                let old_slot = &installed[node_index];
+                let new_slot = &next_inserts[node_index];
                 if old_slot.bypass != new_slot.bypass {
-                    let _ = self.port.try_submit(DspCommand::SetParameter {
-                        generation: self.generation,
+                    let bypass_param_id = match &new_slot.effect {
+                        CueInsertEffect::ParametricEq(_) => EQ_PARAM_GLOBAL_BYPASS,
+                        CueInsertEffect::Compressor(_) => COMP_PARAM_BYPASS,
+                        CueInsertEffect::Limiter(_) => LIM_PARAM_BYPASS,
+                        CueInsertEffect::Delay(_) => DELAY_PARAM_BYPASS,
+                    };
+                    Self::send_param_on(
+                        port,
+                        gen,
                         node_index,
-                        parameter_id: EQ_PARAM_GLOBAL_BYPASS,
-                        value: if new_slot.bypass { 1.0 } else { 0.0 },
-                    });
+                        bypass_param_id,
+                        if new_slot.bypass { 1.0 } else { 0.0 },
+                    );
                 }
                 match (&old_slot.effect, &new_slot.effect) {
                     (
@@ -420,12 +683,13 @@ impl CueInsertControl {
                         CueInsertEffect::ParametricEq(new_eq),
                     ) => {
                         if old_eq.invert_polarity != new_eq.invert_polarity {
-                            let _ = self.port.try_submit(DspCommand::SetParameter {
-                                generation: self.generation,
+                            Self::send_param_on(
+                                port,
+                                gen,
                                 node_index,
-                                parameter_id: EQ_PARAM_POLARITY,
-                                value: if new_eq.invert_polarity { 1.0 } else { 0.0 },
-                            });
+                                EQ_PARAM_POLARITY,
+                                if new_eq.invert_polarity { 1.0 } else { 0.0 },
+                            );
                         }
                         for (band_index, (ob, nb)) in
                             old_eq.bands.iter().zip(&new_eq.bands).enumerate()
@@ -434,52 +698,483 @@ impl CueInsertControl {
                                 if let Some(param_id) =
                                     eq_band_param_id(band_index, EQ_BAND_FIELD_ENABLED)
                                 {
-                                    let _ = self.port.try_submit(DspCommand::SetParameter {
-                                        generation: self.generation,
+                                    Self::send_param_on(
+                                        port,
+                                        gen,
                                         node_index,
-                                        parameter_id: param_id,
-                                        value: if nb.enabled { 1.0 } else { 0.0 },
-                                    });
+                                        param_id,
+                                        if nb.enabled { 1.0 } else { 0.0 },
+                                    );
                                 }
                             }
                             if (ob.freq_hz - nb.freq_hz).abs() > 1e-4 {
                                 if let Some(param_id) =
                                     eq_band_param_id(band_index, EQ_BAND_FIELD_FREQ_HZ)
                                 {
-                                    let _ = self.port.try_submit(DspCommand::SetParameter {
-                                        generation: self.generation,
-                                        node_index,
-                                        parameter_id: param_id,
-                                        value: nb.freq_hz,
-                                    });
+                                    Self::send_param_on(
+                                        port, gen, node_index, param_id, nb.freq_hz,
+                                    );
                                 }
                             }
                             if (ob.gain_db - nb.gain_db).abs() > 1e-4 {
                                 if let Some(param_id) =
                                     eq_band_param_id(band_index, EQ_BAND_FIELD_GAIN_DB)
                                 {
-                                    let _ = self.port.try_submit(DspCommand::SetParameter {
-                                        generation: self.generation,
-                                        node_index,
-                                        parameter_id: param_id,
-                                        value: nb.gain_db,
-                                    });
+                                    Self::send_param_on(
+                                        port, gen, node_index, param_id, nb.gain_db,
+                                    );
                                 }
                             }
                             if (ob.q - nb.q).abs() > 1e-4 {
                                 if let Some(param_id) =
                                     eq_band_param_id(band_index, EQ_BAND_FIELD_Q)
                                 {
-                                    let _ = self.port.try_submit(DspCommand::SetParameter {
-                                        generation: self.generation,
-                                        node_index,
-                                        parameter_id: param_id,
-                                        value: nb.q,
-                                    });
+                                    Self::send_param_on(port, gen, node_index, param_id, nb.q);
                                 }
                             }
                         }
                     }
+                    (CueInsertEffect::Compressor(oc), CueInsertEffect::Compressor(nc)) => {
+                        if (oc.threshold_db - nc.threshold_db).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_THRESHOLD_DB,
+                                nc.threshold_db,
+                            );
+                        }
+                        if (oc.ratio - nc.ratio).abs() > 1e-4 {
+                            Self::send_param_on(port, gen, node_index, COMP_PARAM_RATIO, nc.ratio);
+                        }
+                        if (oc.knee_db - nc.knee_db).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_KNEE_DB,
+                                nc.knee_db,
+                            );
+                        }
+                        if (oc.attack_ms - nc.attack_ms).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_ATTACK_MS,
+                                nc.attack_ms,
+                            );
+                        }
+                        if (oc.release_ms - nc.release_ms).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_RELEASE_MS,
+                                nc.release_ms,
+                            );
+                        }
+                        if (oc.makeup_db - nc.makeup_db).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_MAKEUP_DB,
+                                nc.makeup_db,
+                            );
+                        }
+                        if oc.auto_makeup != nc.auto_makeup {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_AUTO_MAKEUP,
+                                if nc.auto_makeup { 1.0 } else { 0.0 },
+                            );
+                        }
+                        if (oc.mix - nc.mix).abs() > 1e-4 {
+                            Self::send_param_on(port, gen, node_index, COMP_PARAM_MIX, nc.mix);
+                        }
+                        if oc.detector != nc.detector {
+                            let val = match nc.detector {
+                                DynamicsDetectorMode::Rms => 0.0,
+                                DynamicsDetectorMode::Peak => 1.0,
+                            };
+                            Self::send_param_on(port, gen, node_index, COMP_PARAM_DETECTOR, val);
+                        }
+                        if oc.link != nc.link {
+                            let val = match nc.link {
+                                DynamicsLinkMode::Linked => 0.0,
+                                DynamicsLinkMode::PerChannel => 1.0,
+                            };
+                            Self::send_param_on(port, gen, node_index, COMP_PARAM_LINK, val);
+                        }
+                        if oc.style != nc.style {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_STYLE,
+                                nc.style.to_index() as f32,
+                            );
+                        }
+                        if (oc.range_db - nc.range_db).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_RANGE_DB,
+                                nc.range_db,
+                            );
+                        }
+                        if (oc.hold_ms - nc.hold_ms).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_HOLD_MS,
+                                nc.hold_ms,
+                            );
+                        }
+                        if oc.auto_release != nc.auto_release {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_AUTO_RELEASE,
+                                if nc.auto_release { 1.0 } else { 0.0 },
+                            );
+                        }
+                        if (oc.lookahead_ms - nc.lookahead_ms).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_LOOKAHEAD_MS,
+                                nc.lookahead_ms,
+                            );
+                        }
+                        if oc.sc_hpf_enabled != nc.sc_hpf_enabled {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_SC_HPF_ENABLED,
+                                if nc.sc_hpf_enabled { 1.0 } else { 0.0 },
+                            );
+                        }
+                        if (oc.sc_hpf_hz - nc.sc_hpf_hz).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_SC_HPF_HZ,
+                                nc.sc_hpf_hz,
+                            );
+                        }
+                        if oc.sc_lpf_enabled != nc.sc_lpf_enabled {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_SC_LPF_ENABLED,
+                                if nc.sc_lpf_enabled { 1.0 } else { 0.0 },
+                            );
+                        }
+                        if (oc.sc_lpf_hz - nc.sc_lpf_hz).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_SC_LPF_HZ,
+                                nc.sc_lpf_hz,
+                            );
+                        }
+                        if oc.sc_audition != nc.sc_audition {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                COMP_PARAM_SC_AUDITION,
+                                if nc.sc_audition { 1.0 } else { 0.0 },
+                            );
+                        }
+                    }
+                    (CueInsertEffect::Limiter(ol), CueInsertEffect::Limiter(nl)) => {
+                        if (ol.ceiling_db - nl.ceiling_db).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                LIM_PARAM_CEILING_DB,
+                                nl.ceiling_db,
+                            );
+                        }
+                        if (ol.input_gain_db - nl.input_gain_db).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                LIM_PARAM_INPUT_GAIN_DB,
+                                nl.input_gain_db,
+                            );
+                        }
+                        if (ol.release_ms - nl.release_ms).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                LIM_PARAM_RELEASE_MS,
+                                nl.release_ms,
+                            );
+                        }
+                        if ol.soft_clip != nl.soft_clip {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                LIM_PARAM_SOFT_CLIP,
+                                if nl.soft_clip { 1.0 } else { 0.0 },
+                            );
+                        }
+                        if ol.link != nl.link {
+                            let val = match nl.link {
+                                DynamicsLinkMode::Linked => 0.0,
+                                DynamicsLinkMode::PerChannel => 1.0,
+                            };
+                            Self::send_param_on(port, gen, node_index, LIM_PARAM_LINK, val);
+                        }
+                        if ol.style != nl.style {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                LIM_PARAM_STYLE,
+                                nl.style.to_index() as f32,
+                            );
+                        }
+                        if (ol.attack_ms - nl.attack_ms).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                LIM_PARAM_ATTACK_MS,
+                                nl.attack_ms,
+                            );
+                        }
+                        if (ol.lookahead_ms - nl.lookahead_ms).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                LIM_PARAM_LOOKAHEAD_MS,
+                                nl.lookahead_ms,
+                            );
+                        }
+                        if ol.true_peak != nl.true_peak {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                LIM_PARAM_TRUE_PEAK,
+                                if nl.true_peak { 1.0 } else { 0.0 },
+                            );
+                        }
+                        if ol.oversampling != nl.oversampling {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                LIM_PARAM_OVERSAMPLING,
+                                nl.oversampling.to_index() as f32,
+                            );
+                        }
+                        if ol.audition_delta != nl.audition_delta {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                LIM_PARAM_AUDITION_DELTA,
+                                if nl.audition_delta { 1.0 } else { 0.0 },
+                            );
+                        }
+                    }
+                    (CueInsertEffect::Delay(od), CueInsertEffect::Delay(nd)) => {
+                        if od.time_mode != nd.time_mode {
+                            let val = match nd.time_mode {
+                                crate::cue::DelayTimeMode::Ms => 0.0,
+                                crate::cue::DelayTimeMode::BpmSync => 1.0,
+                            };
+                            Self::send_param_on(port, gen, node_index, DELAY_PARAM_TIME_MODE, val);
+                        }
+                        if (od.delay_ms - nd.delay_ms).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_DELAY_MS,
+                                nd.delay_ms,
+                            );
+                        }
+                        if (od.bpm - nd.bpm).abs() > 1e-4 {
+                            Self::send_param_on(port, gen, node_index, DELAY_PARAM_BPM, nd.bpm);
+                        }
+                        if od.division != nd.division {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_DIVISION,
+                                nd.division.to_index() as f32,
+                            );
+                        }
+                        if od.link_channels != nd.link_channels {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_LINK_CHANNELS,
+                                if nd.link_channels { 1.0 } else { 0.0 },
+                            );
+                        }
+                        if (od.secondary_delay_ms - nd.secondary_delay_ms).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_SECONDARY_DELAY_MS,
+                                nd.secondary_delay_ms,
+                            );
+                        }
+                        if od.secondary_division != nd.secondary_division {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_SECONDARY_DIVISION,
+                                nd.secondary_division.to_index() as f32,
+                            );
+                        }
+                        if (od.spread_ms - nd.spread_ms).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_SPREAD_MS,
+                                nd.spread_ms,
+                            );
+                        }
+                        if od.routing_mode != nd.routing_mode {
+                            let val = match nd.routing_mode {
+                                crate::cue::DelayRoutingMode::Parallel => 0.0,
+                                crate::cue::DelayRoutingMode::PingPong => 1.0,
+                            };
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_ROUTING_MODE,
+                                val,
+                            );
+                        }
+                        if (od.feedback - nd.feedback).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_FEEDBACK,
+                                nd.feedback,
+                            );
+                        }
+                        if (od.cross_feed - nd.cross_feed).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_CROSS_FEED,
+                                nd.cross_feed,
+                            );
+                        }
+                        if (od.hpf_hz - nd.hpf_hz).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_HPF_HZ,
+                                nd.hpf_hz,
+                            );
+                        }
+                        if (od.lpf_hz - nd.lpf_hz).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_LPF_HZ,
+                                nd.lpf_hz,
+                            );
+                        }
+                        if (od.drive - nd.drive).abs() > 1e-4 {
+                            Self::send_param_on(port, gen, node_index, DELAY_PARAM_DRIVE, nd.drive);
+                        }
+                        if (od.mod_rate_hz - nd.mod_rate_hz).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_MOD_RATE_HZ,
+                                nd.mod_rate_hz,
+                            );
+                        }
+                        if (od.mod_depth_ms - nd.mod_depth_ms).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_MOD_DEPTH_MS,
+                                nd.mod_depth_ms,
+                            );
+                        }
+                        if (od.dry_db - nd.dry_db).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_DRY_DB,
+                                nd.dry_db,
+                            );
+                        }
+                        if (od.wet_db - nd.wet_db).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                DELAY_PARAM_WET_DB,
+                                nd.wet_db,
+                            );
+                        }
+                        if (od.mix - nd.mix).abs() > 1e-4 {
+                            Self::send_param_on(port, gen, node_index, DELAY_PARAM_MIX, nd.mix);
+                        }
+                        let ch_count = od
+                            .channel_participation
+                            .len()
+                            .max(nd.channel_participation.len())
+                            .min(crate::cue::MAX_SPATIAL_PARTICIPATION_CHANNELS);
+                        for ch in 0..ch_count {
+                            let ow = od.channel_weight(ch);
+                            let nw = nd.channel_weight(ch);
+                            if (ow - nw).abs() > 1e-4 {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    DELAY_PARAM_PARTICIPATION_BASE + ch as u32,
+                                    nw,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             self.installed = next_inserts;
@@ -497,11 +1192,12 @@ impl CueInsertControl {
             {
                 self.generation = next_gen;
                 self.installed = next_inserts;
+                self.dynamics_meters.clear();
             }
             return;
         }
 
-        if let Ok(chain) = build_cue_insert_chain(self.spec, &next_inserts) {
+        if let Ok((chain, meters)) = build_cue_insert_chain(self.spec, &next_inserts) {
             let next_gen = self.generation.saturating_add(1);
             if self
                 .port
@@ -513,6 +1209,7 @@ impl CueInsertControl {
             {
                 self.generation = next_gen;
                 self.installed = next_inserts;
+                self.dynamics_meters = meters;
             }
         }
     }

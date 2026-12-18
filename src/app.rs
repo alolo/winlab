@@ -2,19 +2,20 @@
 
 use crate::audio::device_registry::DeviceRegistryMonitor;
 use crate::audio::engine::{AudioCommand, AudioEngine};
+use crate::audio::fx_bus::{CompiledSend, FxReturnRuntimeSpec};
 use crate::audio::waveform::{
     audio_analysis_cache_stats, AudioAnalysisCacheStats, AudioImportKind, AudioImportManager,
     WaveformAnalysisManager,
 };
-use crate::audio::worker::AudioWorkerManagerEvent;
+use crate::audio::worker::{endpoint_worker_key, AudioWorkerManagerEvent};
 use crate::config::{
     AppAction, AppSettings, AudioBackend, AudioPerformanceSettings, IconOverride,
     MidiControlBinding, MidiControlKind, PlaybackEngine, ThemePreset, UiDesign, UiScalePreset,
     MAX_RECENT_PROJECTS,
 };
 use crate::cue::{
-    ContinueMode, Cue, CueList, CueState, CueType, FadeCurve, GroupMode, MidiMessageKind,
-    OscCueArg, WaitPhase,
+    derive_stereo_return_routes, fx_route_signature, ChannelRoute, ContinueMode, Cue, CueList,
+    CueSendSlot, CueState, CueType, FadeCurve, GroupMode, MidiMessageKind, OscCueArg, WaitPhase,
 };
 use crate::dispatch::DispatchTiming;
 use crate::export::session_report::SessionReport;
@@ -624,6 +625,8 @@ enum Panel {
     IoRouting,
     Trim,
     CueInsert,
+    CueSends,
+    FxReturns,
     Midi,
     Report,
     Performance,
@@ -1238,6 +1241,8 @@ pub struct TheatreShowCueApp {
     native_dialog_elapsed_this_update: Duration,
     cue_insert_ui: crate::ui::cue_insert::CueInsertUiState,
     active_rta_cue: Option<Uuid>,
+    active_dynamics_target: Option<crate::audio::dsp::dynamics::DynamicsTelemetryTarget>,
+    fx_returns_ui: crate::ui::fx_bus::FxReturnsUiState,
 }
 
 impl TheatreShowCueApp {
@@ -1488,7 +1493,7 @@ impl TheatreShowCueApp {
         let playback_engine_prompt_open = playback_engine_error.is_some();
         info!("Theatre Show Cue initialization complete; creating the main window");
 
-        Self {
+        let app = Self {
             audio,
             icons,
             device_registry_monitor,
@@ -1548,6 +1553,8 @@ impl TheatreShowCueApp {
             native_dialog_elapsed_this_update: Duration::ZERO,
             cue_insert_ui: crate::ui::cue_insert::CueInsertUiState::default(),
             active_rta_cue: None,
+            active_dynamics_target: None,
+            fx_returns_ui: crate::ui::fx_bus::FxReturnsUiState::default(),
             cue_column_widths,
             bottom_panel_height,
             bottom_panel_visible: true,
@@ -1582,7 +1589,13 @@ impl TheatreShowCueApp {
             waveform_scheduled_cues: HashSet::new(),
             waveform_total_cues: 0,
             waveform_cache_stats_before,
-        }
+        };
+        app.audio
+            .send(AudioCommand::SetMasterVolume(master_volume_linear_gain(
+                app.master_vol,
+            )));
+        app.sync_fx_returns_to_audio();
+        app
     }
 
     // ── Запуск и диспетчеризация всех типов событий ──────────────────────────
@@ -3257,6 +3270,236 @@ impl TheatreShowCueApp {
         }
     }
 
+    fn cue_fx_return_routing(&self, cue: &Cue) -> (String, Vec<ChannelRoute>, u64) {
+        let (route_backend, route_endpoint_id, route_device_name, _) =
+            self.cue_output_endpoint_context(cue);
+        let endpoint_id = route_endpoint_id
+            .clone()
+            .unwrap_or_else(|| format!("name:{route_device_name}"));
+        let endpoint_key = endpoint_worker_key(route_backend, &endpoint_id);
+
+        let source_channels = cue.audio_channels.max(1);
+        let output_channels = self.audio.output_channels_for_endpoint(
+            route_backend,
+            route_endpoint_id.as_deref(),
+            Some(&route_device_name),
+        );
+        let mut routing = cue.io.clone();
+        let default_route_channels = self.audio.default_route_channels_for_source_endpoint(
+            route_backend,
+            route_endpoint_id.as_deref(),
+            Some(&route_device_name),
+            source_channels,
+        );
+        routing.ensure_channel_routes_with_defaults(
+            source_channels,
+            output_channels,
+            &default_route_channels,
+        );
+        let native_routes = self.audio.cue_routes_for_endpoint(
+            route_backend,
+            route_endpoint_id.as_deref(),
+            Some(&route_device_name),
+            &routing.channel_routes,
+        );
+        let stereo_return_routes = derive_stereo_return_routes(&native_routes, output_channels);
+        let route_signature = fx_route_signature(&stereo_return_routes, output_channels);
+        (endpoint_key, stereo_return_routes, route_signature)
+    }
+
+    fn cue_effective_return_ids(&self, cue_id: Uuid) -> Vec<Uuid> {
+        let mut ids = Vec::new();
+        for group_id in self.ancestor_group_ids_of(cue_id) {
+            if let Some(group) = self.cue_list.find(group_id) {
+                for slot in &group.sends {
+                    if !ids.contains(&slot.target_return_id) {
+                        ids.push(slot.target_return_id);
+                    }
+                }
+            }
+        }
+        if let Some(cue) = self.cue_list.find(cue_id) {
+            for slot in &cue.sends {
+                if !ids.contains(&slot.target_return_id) {
+                    ids.push(slot.target_return_id);
+                }
+            }
+        }
+        ids
+    }
+
+    fn ancestor_group_ids_of(&self, cue_id: Uuid) -> Vec<Uuid> {
+        let mut ancestors = Vec::new();
+        let mut cur = cue_id;
+        while let Some(parent_id) = self.parent_group_of(cur) {
+            if ancestors.contains(&parent_id) {
+                break;
+            }
+            ancestors.push(parent_id);
+            cur = parent_id;
+        }
+        ancestors.reverse();
+        ancestors
+    }
+
+    fn inherited_sends_for_cue(&self, cue_id: Uuid) -> Vec<(String, CueSendSlot)> {
+        let mut out = Vec::new();
+        for group_id in self.ancestor_group_ids_of(cue_id) {
+            if let Some(group) = self.cue_list.find(group_id) {
+                let label = if group.number.trim().is_empty() {
+                    group.name.clone()
+                } else {
+                    format!("{} · {}", group.number, group.name)
+                };
+                for send in &group.sends {
+                    out.push((label.clone(), send.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    fn compiled_sends_for_cue(&self, cue_id: Uuid) -> Vec<CompiledSend> {
+        let Some(cue) = self.cue_list.find(cue_id) else {
+            return Vec::new();
+        };
+        if !matches!(&cue.cue_type, CueType::Audio) {
+            return Vec::new();
+        }
+        let (_, _, route_signature) = self.cue_fx_return_routing(cue);
+
+        let mut compiled = Vec::new();
+        let mut append_if_active = |slot: &CueSendSlot| {
+            let gain = slot.linear_gain();
+            if gain <= 0.0 {
+                return;
+            }
+            if !self
+                .project
+                .fx_returns
+                .iter()
+                .any(|b| b.id == slot.target_return_id)
+            {
+                return;
+            }
+            compiled.push(CompiledSend {
+                return_id: slot.target_return_id,
+                route_signature,
+                gain_linear: gain,
+                tap: slot.tap,
+            });
+        };
+
+        for group_id in self.ancestor_group_ids_of(cue_id) {
+            if let Some(group) = self.cue_list.find(group_id) {
+                for slot in &group.sends {
+                    append_if_active(slot);
+                }
+            }
+        }
+        for slot in &cue.sends {
+            append_if_active(slot);
+        }
+        compiled
+    }
+
+    fn sync_fx_returns_to_audio(&self) {
+        let mut buses_by_endpoint: HashMap<String, Vec<FxReturnRuntimeSpec>> = HashMap::new();
+        let mut seen_slots: std::collections::HashSet<(String, Uuid, u64)> =
+            std::collections::HashSet::new();
+        let mut assigned_bus_ids: std::collections::HashSet<Uuid> =
+            std::collections::HashSet::new();
+
+        for cue in &self.cue_list.cues {
+            if !matches!(&cue.cue_type, CueType::Audio) {
+                continue;
+            }
+            let target_ids = self.cue_effective_return_ids(cue.id);
+            if target_ids.is_empty() {
+                continue;
+            }
+            let (ep_key, stereo_routes, route_signature) = self.cue_fx_return_routing(cue);
+            for return_id in target_ids {
+                let Some(bus) = self.project.fx_returns.iter().find(|b| b.id == return_id) else {
+                    continue;
+                };
+                assigned_bus_ids.insert(bus.id);
+                if seen_slots.insert((ep_key.clone(), bus.id, route_signature)) {
+                    buses_by_endpoint.entry(ep_key.clone()).or_default().push(
+                        FxReturnRuntimeSpec {
+                            id: bus.id,
+                            route_signature,
+                            volume: bus.sanitized_volume(),
+                            muted: bus.muted,
+                            inserts: bus.inserts.clone(),
+                            channel_routes: stereo_routes.clone(),
+                            output_gains_db: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+
+        if !self.project.fx_returns.is_empty() {
+            let global_key = endpoint_worker_key(self.audio.backend, &self.audio.current_device_id);
+            let default_routes = derive_stereo_return_routes(&[], self.audio.output_channels);
+            let default_sig = fx_route_signature(&default_routes, self.audio.output_channels);
+            for bus in &self.project.fx_returns {
+                if !assigned_bus_ids.contains(&bus.id)
+                    && seen_slots.insert((global_key.clone(), bus.id, default_sig))
+                {
+                    buses_by_endpoint
+                        .entry(global_key.clone())
+                        .or_default()
+                        .push(FxReturnRuntimeSpec {
+                            id: bus.id,
+                            route_signature: default_sig,
+                            volume: bus.sanitized_volume(),
+                            muted: bus.muted,
+                            inserts: bus.inserts.clone(),
+                            channel_routes: default_routes.clone(),
+                            output_gains_db: Vec::new(),
+                        });
+                }
+            }
+        }
+
+        self.audio
+            .send(AudioCommand::SyncFxReturns { buses_by_endpoint });
+    }
+
+    fn sync_sends_for_cue_or_group(&self, id: Uuid) {
+        self.sync_fx_returns_to_audio();
+        if let Some(cue) = self.cue_list.find(id) {
+            if matches!(&cue.cue_type, CueType::Group { .. }) {
+                for child_id in self.audio_targets_in(id) {
+                    if self.cue_list.find(child_id).is_some_and(Cue::is_active) {
+                        self.audio.send(AudioCommand::SetCueSends {
+                            id: child_id,
+                            sends: self.compiled_sends_for_cue(child_id),
+                        });
+                    }
+                }
+            } else if cue.is_active() {
+                self.audio.send(AudioCommand::SetCueSends {
+                    id,
+                    sends: self.compiled_sends_for_cue(id),
+                });
+            }
+        }
+    }
+
+    fn sync_all_active_cue_sends(&self) {
+        for cue in &self.cue_list.cues {
+            if matches!(&cue.cue_type, CueType::Audio) && cue.is_active() {
+                self.audio.send(AudioCommand::SetCueSends {
+                    id: cue.id,
+                    sends: self.compiled_sends_for_cue(cue.id),
+                });
+            }
+        }
+    }
+
     /// Resolve a saved Cue endpoint by stable ID. For older projects, migrate
     /// the legacy (backend, display name) pair to the registry ID when available.
     fn normalize_cue_output_endpoint(&mut self, cue_id: Uuid, cue: &mut Cue) {
@@ -3565,6 +3808,9 @@ impl TheatreShowCueApp {
                 Some(&route_device_name),
             ),
         );
+        if !self.project.fx_returns.is_empty() {
+            self.sync_fx_returns_to_audio();
+        }
         let generation = self.bump_audio_generation(snapshot.id);
         self.audio.send(AudioCommand::Play {
             id: snapshot.id,
@@ -3594,6 +3840,7 @@ impl TheatreShowCueApp {
             loop_end: snapshot.loop_region.end_secs,
             loop_count: snapshot.loop_region.count,
             inserts: snapshot.inserts.clone(),
+            sends: self.compiled_sends_for_cue(snapshot.id),
         });
         true
     }
@@ -3855,6 +4102,9 @@ impl TheatreShowCueApp {
                             Some(&route_device_name),
                         ),
                     );
+                    if !self.project.fx_returns.is_empty() {
+                        self.sync_fx_returns_to_audio();
+                    }
                     let generation = self.bump_audio_generation(cue_snapshot.id);
                     self.audio.send(AudioCommand::Play {
                         id: cue_snapshot.id,
@@ -3883,7 +4133,8 @@ impl TheatreShowCueApp {
                         loop_start: cue_snapshot.loop_region.start_secs,
                         loop_end: cue_snapshot.loop_region.end_secs,
                         loop_count: cue_snapshot.loop_region.count,
-                        inserts: Vec::new(),
+                        inserts: cue_snapshot.inserts.clone(),
+                        sends: self.compiled_sends_for_cue(cue_snapshot.id),
                     });
                 }
                 if !started_audio {
@@ -7570,6 +7821,9 @@ impl TheatreShowCueApp {
                 self.selected = None;
                 self.selected_ids.clear();
                 self.selection_anchor = None;
+                self.cue_insert_ui.open_eq_window = None;
+                self.fx_returns_ui.meters.clear();
+                self.sync_fx_returns_to_audio();
                 info!(
                     "Project opened: path='{}', cues={}, audio_cues={}, waveform_jobs={}, queued_waveform_cues={}; analysis continues in background",
                     path.display(),
@@ -7632,6 +7886,9 @@ impl TheatreShowCueApp {
         self.selected = None;
         self.selected_ids.clear();
         self.selection_anchor = None;
+        self.cue_insert_ui.open_eq_window = None;
+        self.fx_returns_ui.meters.clear();
+        self.sync_fx_returns_to_audio();
         self.last_backup_at = Instant::now();
         self.last_media_scan_at = Instant::now();
         self.status_msg = "New project".to_string();
@@ -8648,6 +8905,11 @@ impl TheatreShowCueApp {
         self.audio = replacement;
         self.audio.set_playback_blocked(false);
         self.active_output_needs_reopen = false;
+        self.audio
+            .send(AudioCommand::SetMasterVolume(master_volume_linear_gain(
+                self.master_vol,
+            )));
+        self.sync_fx_returns_to_audio();
         Ok(())
     }
 
@@ -9152,12 +9414,17 @@ impl TheatreShowCueApp {
             backend.short_label(),
             active_device_name
         );
+        self.sync_fx_returns_to_audio();
         true
     }
 
     fn mark_master_volume_changed(&mut self) {
         self.master_vol = self.master_vol.min(100);
         self.settings.master_volume_percent = self.master_vol;
+        self.audio
+            .send(AudioCommand::SetMasterVolume(master_volume_linear_gain(
+                self.master_vol,
+            )));
         // MIDI faders can send many CC messages per second. Persist once the
         // control has been idle briefly instead of writing settings per message.
         self.master_volume_save_deadline = Some(Instant::now() + Duration::from_millis(500));
@@ -11225,6 +11492,7 @@ impl TheatreShowCueApp {
             .and_then(|id| self.cue_list.find(id))
             .map(|cue| cue.cue_type.clone());
         let selected_is_audio = matches!(selected_type.as_ref(), Some(CueType::Audio));
+        let selected_is_group = matches!(selected_type.as_ref(), Some(CueType::Group { .. }));
         let selected_is_midi = matches!(selected_type.as_ref(), Some(CueType::Midi { .. }));
         let selected_timeline_group = self.timeline_context_group();
         if let Some(group_id) = selected_timeline_group {
@@ -11246,6 +11514,9 @@ impl TheatreShowCueApp {
                     | Panel::CueInsert
             )
         {
+            self.active_panel = Panel::Inspector;
+        }
+        if !(selected_is_audio || selected_is_group) && self.active_panel == Panel::CueSends {
             self.active_panel = Panel::Inspector;
         }
         if !selected_is_midi && self.active_panel == Panel::Midi {
@@ -11388,6 +11659,27 @@ impl TheatreShowCueApp {
                 {
                     self.active_panel = Panel::CueInsert;
                 }
+            }
+            if (selected_is_audio || selected_is_group)
+                && icon_selectable_label(
+                    ui,
+                    tab_routing_icon,
+                    "Send",
+                    self.active_panel == Panel::CueSends,
+                )
+                .clicked()
+            {
+                self.active_panel = Panel::CueSends;
+            }
+            if icon_selectable_label(
+                ui,
+                tab_trim_icon,
+                "FX Returns",
+                self.active_panel == Panel::FxReturns,
+            )
+            .clicked()
+            {
+                self.active_panel = Panel::FxReturns;
             }
             if selected_is_midi
                 && icon_selectable_label(
@@ -11825,6 +12117,7 @@ impl TheatreShowCueApp {
                                         ),
                                     });
                                     self.audio.send(AudioCommand::SetVolume(id, volume));
+                                    self.sync_sends_for_cue_or_group(id);
                                 }
                             }
                         }
@@ -11863,6 +12156,7 @@ impl TheatreShowCueApp {
                                     // actual playback level, so propagate it live just
                                     // like the Playback and I/O Routing master faders.
                                     self.audio.send(AudioCommand::SetVolume(id, volume));
+                                    self.sync_sends_for_cue_or_group(id);
                                 }
                             }
                         }
@@ -11900,6 +12194,87 @@ impl TheatreShowCueApp {
                                     });
                                 }
                             }
+                        }
+                    }
+
+                    Panel::CueSends => {
+                        let selected_id = self.selected;
+                        let inherited = selected_id
+                            .map(|id| self.inherited_sends_for_cue(id))
+                            .unwrap_or_default();
+                        let action = if let Some(id) = selected_id {
+                            if let Some(cue) = self.cue_list.find_mut(id) {
+                                crate::ui::fx_bus::show_cue_sends_panel(
+                                    ui,
+                                    Some(cue),
+                                    &inherited,
+                                    &self.project.fx_returns,
+                                )
+                            } else {
+                                crate::ui::fx_bus::CueSendsPanelAction::default()
+                            }
+                        } else {
+                            crate::ui::fx_bus::show_cue_sends_panel(
+                                ui,
+                                None,
+                                &inherited,
+                                &self.project.fx_returns,
+                            )
+                        };
+                        if action.changed {
+                            if let Some(id) = selected_id {
+                                self.sync_sends_for_cue_or_group(id);
+                            }
+                        }
+                        if action.open_fx_returns_tab {
+                            self.active_panel = Panel::FxReturns;
+                        }
+                    }
+
+                    Panel::FxReturns => {
+                        let outcome = crate::ui::fx_bus::show_fx_returns_panel(
+                            ui,
+                            &mut self.project.fx_returns,
+                            &mut self.cue_insert_ui,
+                            &self.fx_returns_ui,
+                        );
+                        if outcome.topology_changed {
+                            let valid_ids: std::collections::HashSet<Uuid> =
+                                self.project.fx_returns.iter().map(|b| b.id).collect();
+                            for cue in &mut self.cue_list.cues {
+                                cue.sends.retain(|s| valid_ids.contains(&s.target_return_id));
+                            }
+                            self.sync_fx_returns_to_audio();
+                            self.sync_all_active_cue_sends();
+                        } else {
+                            if let Some(bus_id) = outcome.mix_changed_bus {
+                                if let Some(bus) =
+                                    self.project.fx_returns.iter().find(|b| b.id == bus_id)
+                                {
+                                    self.audio.send(AudioCommand::UpdateFxReturnMix {
+                                        return_id: bus.id,
+                                        volume: bus.sanitized_volume(),
+                                        muted: bus.muted,
+                                    });
+                                }
+                            }
+                            if let Some(bus_id) = outcome.inserts_changed_bus {
+                                if let Some(bus) =
+                                    self.project.fx_returns.iter().find(|b| b.id == bus_id)
+                                {
+                                    self.audio.send(AudioCommand::UpdateFxReturnInserts {
+                                        return_id: bus.id,
+                                        inserts: bus.inserts.clone(),
+                                    });
+                                }
+                            }
+                            if let Some(bus_id) = outcome.flush_bus {
+                                self.audio
+                                    .send(AudioCommand::FlushFxReturn { return_id: bus_id });
+                            }
+                        }
+                        if self.fx_returns_ui.meters.values().any(|&v| v > 0.001) {
+                            ui.ctx().request_repaint_after(Duration::from_millis(50));
                         }
                     }
 
@@ -12061,6 +12436,16 @@ impl eframe::App for TheatreShowCueApp {
         for frame in self.audio.drain_rta_updates() {
             self.cue_insert_ui.rta.push_frame(&frame, rta_now);
         }
+        for snap in self.audio.drain_dynamics_meters() {
+            self.cue_insert_ui.dynamics.push_snapshot(&snap, rta_now);
+        }
+        let mut received_fx_meters = false;
+        for batch in self.audio.drain_fx_return_meters() {
+            received_fx_meters = true;
+            for snap in batch {
+                self.fx_returns_ui.record_peak(snap.return_id, snap.peak);
+            }
+        }
 
         for event in self.audio.drain_worker_manager_events() {
             match event {
@@ -12071,6 +12456,22 @@ impl eframe::App for TheatreShowCueApp {
                 }
                 AudioWorkerManagerEvent::RtaSpectrum(frame) => {
                     self.cue_insert_ui.rta.push_frame(&frame, rta_now);
+                }
+                AudioWorkerManagerEvent::DynamicsMeter(snap) => {
+                    self.cue_insert_ui.dynamics.push_snapshot(&snap, rta_now);
+                }
+                AudioWorkerManagerEvent::FxReturnMeters(batch) => {
+                    received_fx_meters = true;
+                    let mut merged: HashMap<Uuid, f32> = HashMap::new();
+                    for snap in batch {
+                        merged
+                            .entry(snap.return_id)
+                            .and_modify(|p| *p = p.max(snap.peak))
+                            .or_insert(snap.peak);
+                    }
+                    for (return_id, peak) in merged {
+                        self.fx_returns_ui.record_peak(return_id, peak);
+                    }
                 }
                 AudioWorkerManagerEvent::PerformanceSnapshot {
                     worker_pids,
@@ -12188,6 +12589,9 @@ impl eframe::App for TheatreShowCueApp {
                     );
                 }
             }
+        }
+        if !received_fx_meters {
+            self.fx_returns_ui.decay_idle();
         }
 
         self.poll_pending_triggers();
@@ -13132,37 +13536,65 @@ impl eframe::App for TheatreShowCueApp {
                 );
             });
         self.show_settings_window(ctx);
-        if let Some((eq_cue_id, _)) = self.cue_insert_ui.open_eq_window {
-            let changed = if let Some(cue) = self.cue_list.find_mut(eq_cue_id) {
-                crate::ui::cue_insert::show_parametric_eq_window(
-                    ctx,
-                    Some(cue),
-                    &mut self.cue_insert_ui,
-                )
-            } else {
-                crate::ui::cue_insert::show_parametric_eq_window(ctx, None, &mut self.cue_insert_ui)
-            };
-            if changed {
-                if let Some(cue) = self.cue_list.find(eq_cue_id) {
-                    self.audio.send(AudioCommand::UpdateCueInserts {
-                        id: eq_cue_id,
-                        inserts: cue.inserts.clone(),
-                    });
+        if let Some(target) = self.cue_insert_ui.open_eq_window {
+            match target {
+                crate::ui::cue_insert::EqWindowTarget::Cue { cue_id, .. } => {
+                    let changed = if let Some(cue) = self.cue_list.find_mut(cue_id) {
+                        crate::ui::cue_insert::show_parametric_eq_window(
+                            ctx,
+                            Some(cue),
+                            None,
+                            &mut self.cue_insert_ui,
+                        )
+                    } else {
+                        crate::ui::cue_insert::show_parametric_eq_window(
+                            ctx,
+                            None,
+                            None,
+                            &mut self.cue_insert_ui,
+                        )
+                    };
+                    if changed {
+                        if let Some(cue) = self.cue_list.find(cue_id) {
+                            self.audio.send(AudioCommand::UpdateCueInserts {
+                                id: cue_id,
+                                inserts: cue.inserts.clone(),
+                            });
+                        }
+                    }
+                    if let Some(cue) = self.cue_list.find(cue_id) {
+                        let is_rendering_audio = matches!(
+                            cue.state,
+                            CueState::Playing | CueState::FadingIn | CueState::FadingOut
+                        );
+                        if (self.cue_insert_ui.rta.enabled && is_rendering_audio)
+                            || self.cue_insert_ui.rta.has_visible_activity()
+                        {
+                            ctx.request_repaint_after(Duration::from_millis(33));
+                        }
+                    }
                 }
-            }
-            if let Some(cue) = self.cue_list.find(eq_cue_id) {
-                let is_rendering_audio = matches!(
-                    cue.state,
-                    CueState::Playing | CueState::FadingIn | CueState::FadingOut
-                );
-                if (self.cue_insert_ui.rta.enabled && is_rendering_audio)
-                    || self.cue_insert_ui.rta.has_visible_activity()
-                {
-                    ctx.request_repaint_after(Duration::from_millis(33));
+                crate::ui::cue_insert::EqWindowTarget::FxReturn { bus_id, .. } => {
+                    let bus = self.project.fx_returns.iter_mut().find(|b| b.id == bus_id);
+                    let changed = crate::ui::cue_insert::show_parametric_eq_window(
+                        ctx,
+                        None,
+                        bus,
+                        &mut self.cue_insert_ui,
+                    );
+                    if changed {
+                        if let Some(bus) = self.project.fx_returns.iter().find(|b| b.id == bus_id) {
+                            self.audio.send(AudioCommand::UpdateFxReturnInserts {
+                                return_id: bus.id,
+                                inserts: bus.inserts.clone(),
+                            });
+                        }
+                    }
                 }
             }
         } else {
             self.cue_insert_ui.rta.reset_for_cue(None);
+            self.cue_insert_ui.dynamics.reset();
             ctx.data_mut(|d| {
                 d.insert_temp(
                     egui::Id::new("parametric_eq_window_rect"),
@@ -13175,6 +13607,13 @@ impl eframe::App for TheatreShowCueApp {
             self.active_rta_cue = desired_rta_cue;
             self.audio.send(AudioCommand::SetRtaTarget {
                 cue_id: desired_rta_cue,
+            });
+        }
+        let desired_dynamics_target = self.cue_insert_ui.active_dynamics_target();
+        if self.active_dynamics_target != desired_dynamics_target {
+            self.active_dynamics_target = desired_dynamics_target;
+            self.audio.send(AudioCommand::SetDynamicsTarget {
+                target: desired_dynamics_target,
             });
         }
         self.show_playback_engine_error_dialog(ctx);

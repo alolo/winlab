@@ -1,7 +1,7 @@
 // src/project/save_load.rs — сохранение и загрузка проектов .tsq
 
 use crate::config::PlaybackEngine;
-use crate::cue::{CueList, CueType};
+use crate::cue::{CueList, CueType, FxReturnBus};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -75,6 +75,9 @@ pub struct Project {
     /// stored per project. The app migrates it from workstation defaults once.
     #[serde(default)]
     pub audio_routing: Option<ProjectAudioRouting>,
+    /// Project-scoped FX Return buses shared across Audio Cue and Group Sends.
+    #[serde(default)]
+    pub fx_returns: Vec<FxReturnBus>,
 }
 
 impl Default for Project {
@@ -85,6 +88,7 @@ impl Default for Project {
             settings: ProjectSettings::default(),
             cue_list: CueList::new("Main"),
             audio_routing: Some(ProjectAudioRouting::default()),
+            fx_returns: Vec::new(),
         }
     }
 }
@@ -437,5 +441,42 @@ mod project_version_tests {
             .remove("playback_engine");
         let legacy: Project = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(legacy.settings.playback_engine, None);
+    }
+
+    #[test]
+    fn fx_returns_and_cue_sends_round_trip_with_legacy_compatibility() {
+        use crate::cue::{CueSendSlot, FxReturnBus, SendTap};
+
+        let mut project = Project::default();
+        let return_bus = FxReturnBus::new("Stage Hall".to_string());
+        let return_id = return_bus.id;
+        project.fx_returns.push(return_bus);
+
+        let mut cue = Cue::new_audio(PathBuf::from("audio/test.wav"));
+        cue.sends.push(CueSendSlot {
+            id: 1,
+            target_return_id: return_id,
+            level_db: -3.5,
+            tap: SendTap::PreFader,
+            enabled: true,
+        });
+        project.cue_list.cues.push(cue);
+
+        let path =
+            std::env::temp_dir().join(format!("tasq-fx-returns-roundtrip-{}.tsq", Uuid::new_v4()));
+        project.save(&path).unwrap();
+        let loaded = Project::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(loaded.fx_returns.len(), 1);
+        assert_eq!(loaded.fx_returns[0].name, "Stage Hall");
+        assert_eq!(loaded.cue_list.cues[0].sends.len(), 1);
+        assert_eq!(loaded.cue_list.cues[0].sends[0].target_return_id, return_id);
+        assert_eq!(loaded.cue_list.cues[0].sends[0].tap, SendTap::PreFader);
+
+        let mut legacy_json = serde_json::to_value(Project::default()).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("fx_returns");
+        let legacy: Project = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.fx_returns.is_empty());
     }
 }

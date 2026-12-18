@@ -1063,9 +1063,713 @@ pub fn biquad_coefficients_f64(
     ]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DynamicsDetectorMode {
+    #[default]
+    Rms,
+    Peak,
+}
+
+impl DynamicsDetectorMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rms => "RMS",
+            Self::Peak => "Peak",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DynamicsLinkMode {
+    #[default]
+    Linked,
+    PerChannel,
+}
+
+impl DynamicsLinkMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Linked => "Linked",
+            Self::PerChannel => "Per-Ch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CompStyle {
+    #[default]
+    Clean,
+    Classic,
+    Opto,
+    Vocal,
+    Mastering,
+    Bus,
+    Punch,
+    Pumping,
+}
+
+impl CompStyle {
+    pub const ALL: [Self; 8] = [
+        Self::Clean,
+        Self::Classic,
+        Self::Opto,
+        Self::Vocal,
+        Self::Mastering,
+        Self::Bus,
+        Self::Punch,
+        Self::Pumping,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clean => "Clean",
+            Self::Classic => "Classic",
+            Self::Opto => "Opto",
+            Self::Vocal => "Vocal",
+            Self::Mastering => "Mastering",
+            Self::Bus => "Bus",
+            Self::Punch => "Punch",
+            Self::Pumping => "Pumping",
+        }
+    }
+
+    pub fn to_index(self) -> usize {
+        Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or(Self::Clean)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompressorSettings {
+    pub style: CompStyle,
+    pub threshold_db: f32,
+    pub ratio: f32,
+    pub knee_db: f32,
+    pub range_db: f32,
+    pub attack_ms: f32,
+    pub hold_ms: f32,
+    pub release_ms: f32,
+    pub auto_release: bool,
+    pub lookahead_ms: f32,
+    pub makeup_db: f32,
+    pub auto_makeup: bool,
+    pub mix: f32,
+    pub detector: DynamicsDetectorMode,
+    pub link: DynamicsLinkMode,
+    pub sc_hpf_enabled: bool,
+    pub sc_hpf_hz: f32,
+    pub sc_lpf_enabled: bool,
+    pub sc_lpf_hz: f32,
+    pub sc_audition: bool,
+}
+
+impl Default for CompressorSettings {
+    fn default() -> Self {
+        Self {
+            style: CompStyle::Clean,
+            threshold_db: -18.0,
+            ratio: 3.0,
+            knee_db: 6.0,
+            range_db: 60.0,
+            attack_ms: 12.0,
+            hold_ms: 0.0,
+            release_ms: 150.0,
+            auto_release: false,
+            lookahead_ms: 0.0,
+            makeup_db: 0.0,
+            auto_makeup: false,
+            mix: 1.0,
+            detector: DynamicsDetectorMode::Rms,
+            link: DynamicsLinkMode::Linked,
+            sc_hpf_enabled: false,
+            sc_hpf_hz: 100.0,
+            sc_lpf_enabled: false,
+            sc_lpf_hz: 8_000.0,
+            sc_audition: false,
+        }
+    }
+}
+
+impl CompressorSettings {
+    pub fn normalize(&mut self) {
+        self.threshold_db = if self.threshold_db.is_finite() {
+            self.threshold_db.clamp(-60.0, 0.0)
+        } else {
+            -18.0
+        };
+        self.ratio = if self.ratio.is_finite() {
+            self.ratio.clamp(1.0, 20.0)
+        } else {
+            3.0
+        };
+        self.knee_db = if self.knee_db.is_finite() {
+            self.knee_db.clamp(0.0, 24.0)
+        } else {
+            6.0
+        };
+        self.range_db = if self.range_db.is_finite() {
+            self.range_db.clamp(0.0, 60.0)
+        } else {
+            60.0
+        };
+        self.attack_ms = if self.attack_ms.is_finite() {
+            self.attack_ms.clamp(0.05, 250.0)
+        } else {
+            12.0
+        };
+        self.hold_ms = if self.hold_ms.is_finite() {
+            self.hold_ms.clamp(0.0, 500.0)
+        } else {
+            0.0
+        };
+        self.release_ms = if self.release_ms.is_finite() {
+            self.release_ms.clamp(5.0, 2500.0)
+        } else {
+            150.0
+        };
+        self.lookahead_ms = if self.lookahead_ms.is_finite() {
+            self.lookahead_ms.clamp(0.0, 20.0)
+        } else {
+            0.0
+        };
+        self.makeup_db = if self.makeup_db.is_finite() {
+            self.makeup_db.clamp(-12.0, 24.0)
+        } else {
+            0.0
+        };
+        self.mix = if self.mix.is_finite() {
+            self.mix.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.sc_hpf_hz = if self.sc_hpf_hz.is_finite() {
+            self.sc_hpf_hz.clamp(20.0, 2_000.0)
+        } else {
+            100.0
+        };
+        self.sc_lpf_hz = if self.sc_lpf_hz.is_finite() {
+            self.sc_lpf_hz.clamp(1_000.0, 20_000.0)
+        } else {
+            8_000.0
+        };
+        if self.sc_hpf_hz > self.sc_lpf_hz * 0.85 {
+            self.sc_hpf_hz = (self.sc_lpf_hz * 0.85).clamp(20.0, 2_000.0);
+        }
+    }
+
+    /// Evaluates static gain reduction (<= 0 dB) for an input detector level in dBFS.
+    #[inline]
+    pub fn static_gain_reduction_db(
+        input_db: f32,
+        threshold_db: f32,
+        ratio: f32,
+        knee_db: f32,
+    ) -> f32 {
+        let ratio = ratio.max(1.0);
+        let slope_minus_one = 1.0 / ratio - 1.0;
+        let half_knee = (knee_db * 0.5).max(0.0);
+        let diff = input_db - threshold_db;
+        if half_knee > 1e-4 && diff > -half_knee && diff < half_knee {
+            let over = diff + half_knee;
+            slope_minus_one * (over * over) / (2.0 * knee_db)
+        } else if diff > 0.0 {
+            slope_minus_one * diff
+        } else {
+            0.0
+        }
+    }
+
+    /// Evaluates static gain reduction capped by `Range (dB)` (`<= 0 dB`, `>= -range_db`).
+    #[inline]
+    pub fn static_gain_reduction_with_range_db(
+        input_db: f32,
+        threshold_db: f32,
+        ratio: f32,
+        knee_db: f32,
+        range_db: f32,
+    ) -> f32 {
+        Self::static_gain_reduction_db(input_db, threshold_db, ratio, knee_db)
+            .max(-range_db.clamp(0.0, 60.0))
+    }
+
+    #[inline]
+    pub fn auto_makeup_db(threshold_db: f32, ratio: f32) -> f32 {
+        let ratio = ratio.max(1.0);
+        0.5 * (1.0 - 1.0 / ratio) * (-threshold_db).max(0.0)
+    }
+
+    #[inline]
+    pub fn effective_makeup_db(&self) -> f32 {
+        let auto = if self.auto_makeup {
+            Self::auto_makeup_db(self.threshold_db, self.ratio)
+        } else {
+            0.0
+        };
+        self.makeup_db + auto
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LimStyle {
+    Transparent,
+    Punchy,
+    Dynamic,
+    #[default]
+    Allround,
+    Aggressive,
+    Modern,
+    Bus,
+    Safe,
+}
+
+impl LimStyle {
+    pub const ALL: [Self; 8] = [
+        Self::Transparent,
+        Self::Punchy,
+        Self::Dynamic,
+        Self::Allround,
+        Self::Aggressive,
+        Self::Modern,
+        Self::Bus,
+        Self::Safe,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Transparent => "Transparent",
+            Self::Punchy => "Punchy",
+            Self::Dynamic => "Dynamic",
+            Self::Allround => "Allround",
+            Self::Aggressive => "Aggressive",
+            Self::Modern => "Modern",
+            Self::Bus => "Bus",
+            Self::Safe => "Safe",
+        }
+    }
+
+    pub fn to_index(self) -> usize {
+        Self::ALL.iter().position(|&s| s == self).unwrap_or(3)
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or(Self::Allround)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LimOversampling {
+    #[default]
+    Off,
+    X2,
+    X4,
+}
+
+impl LimOversampling {
+    pub const ALL: [Self; 3] = [Self::Off, Self::X2, Self::X4];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "1x",
+            Self::X2 => "2x",
+            Self::X4 => "4x",
+        }
+    }
+
+    pub fn factor(self) -> usize {
+        match self {
+            Self::Off => 1,
+            Self::X2 => 2,
+            Self::X4 => 4,
+        }
+    }
+
+    pub fn to_index(self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::X2 => 1,
+            Self::X4 => 2,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::X2,
+            2 => Self::X4,
+            _ => Self::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimiterSettings {
+    pub style: LimStyle,
+    pub ceiling_db: f32,
+    pub input_gain_db: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub lookahead_ms: f32,
+    pub true_peak: bool,
+    pub oversampling: LimOversampling,
+    pub soft_clip: bool,
+    pub link: DynamicsLinkMode,
+    pub audition_delta: bool,
+}
+
+impl Default for LimiterSettings {
+    fn default() -> Self {
+        Self {
+            style: LimStyle::Allround,
+            ceiling_db: -1.0,
+            input_gain_db: 0.0,
+            attack_ms: 0.5,
+            release_ms: 100.0,
+            lookahead_ms: 1.5,
+            true_peak: true,
+            oversampling: LimOversampling::Off,
+            soft_clip: true,
+            link: DynamicsLinkMode::Linked,
+            audition_delta: false,
+        }
+    }
+}
+
+impl LimiterSettings {
+    pub fn normalize(&mut self) {
+        self.ceiling_db = if self.ceiling_db.is_finite() {
+            self.ceiling_db.clamp(-24.0, 0.0)
+        } else {
+            -1.0
+        };
+        self.input_gain_db = if self.input_gain_db.is_finite() {
+            self.input_gain_db.clamp(-12.0, 24.0)
+        } else {
+            0.0
+        };
+        self.attack_ms = if self.attack_ms.is_finite() {
+            self.attack_ms.clamp(0.05, 50.0)
+        } else {
+            0.5
+        };
+        self.release_ms = if self.release_ms.is_finite() {
+            self.release_ms.clamp(5.0, 1000.0)
+        } else {
+            100.0
+        };
+        self.lookahead_ms = if self.lookahead_ms.is_finite() {
+            self.lookahead_ms.clamp(0.0, 10.0)
+        } else {
+            1.5
+        };
+    }
+}
+
+pub const MIN_DELAY_MS: f32 = 5.0;
+pub const MAX_DELAY_MS: f32 = 4000.0;
+pub const MAX_SPATIAL_PARTICIPATION_CHANNELS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DelayTimeMode {
+    #[default]
+    Ms,
+    BpmSync,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DelayNoteDivision {
+    Whole,
+    Half,
+    #[default]
+    Quarter,
+    Eighth,
+    Sixteenth,
+    EighthDotted,
+    QuarterDotted,
+    EighthTriplet,
+    QuarterTriplet,
+}
+
+impl DelayNoteDivision {
+    pub const ALL: [Self; 9] = [
+        Self::Whole,
+        Self::Half,
+        Self::Quarter,
+        Self::Eighth,
+        Self::Sixteenth,
+        Self::EighthDotted,
+        Self::QuarterDotted,
+        Self::EighthTriplet,
+        Self::QuarterTriplet,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Whole => "1/1",
+            Self::Half => "1/2",
+            Self::Quarter => "1/4",
+            Self::Eighth => "1/8",
+            Self::Sixteenth => "1/16",
+            Self::EighthDotted => "1/8 D",
+            Self::QuarterDotted => "1/4 D",
+            Self::EighthTriplet => "1/8 T",
+            Self::QuarterTriplet => "1/4 T",
+        }
+    }
+
+    pub fn beats(self) -> f32 {
+        match self {
+            Self::Whole => 4.0,
+            Self::Half => 2.0,
+            Self::Quarter => 1.0,
+            Self::Eighth => 0.5,
+            Self::Sixteenth => 0.25,
+            Self::EighthDotted => 0.75,
+            Self::QuarterDotted => 1.5,
+            Self::EighthTriplet => 1.0 / 3.0,
+            Self::QuarterTriplet => 2.0 / 3.0,
+        }
+    }
+
+    pub fn to_index(self) -> usize {
+        Self::ALL.iter().position(|&d| d == self).unwrap_or(2)
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or(Self::Quarter)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DelayRoutingMode {
+    #[default]
+    Parallel,
+    PingPong,
+}
+
+impl DelayRoutingMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Parallel => "Parallel",
+            Self::PingPong => "Ping-Pong",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DelaySettings {
+    pub time_mode: DelayTimeMode,
+    pub delay_ms: f32,
+    pub bpm: f32,
+    pub division: DelayNoteDivision,
+    pub link_channels: bool,
+    pub secondary_delay_ms: f32,
+    pub secondary_division: DelayNoteDivision,
+    pub spread_ms: f32,
+    pub routing_mode: DelayRoutingMode,
+    pub feedback: f32,
+    pub cross_feed: f32,
+    pub hpf_hz: f32,
+    pub lpf_hz: f32,
+    pub drive: f32,
+    pub mod_rate_hz: f32,
+    pub mod_depth_ms: f32,
+    pub channel_participation: Vec<f32>,
+    pub dry_db: f32,
+    pub wet_db: f32,
+    pub mix: f32,
+}
+
+impl Default for DelaySettings {
+    fn default() -> Self {
+        Self {
+            time_mode: DelayTimeMode::Ms,
+            delay_ms: 360.0,
+            bpm: 120.0,
+            division: DelayNoteDivision::Quarter,
+            link_channels: true,
+            secondary_delay_ms: 240.0,
+            secondary_division: DelayNoteDivision::EighthDotted,
+            spread_ms: 0.0,
+            routing_mode: DelayRoutingMode::Parallel,
+            feedback: 0.35,
+            cross_feed: 0.0,
+            hpf_hz: 120.0,
+            lpf_hz: 6_500.0,
+            drive: 0.0,
+            mod_rate_hz: 0.6,
+            mod_depth_ms: 0.0,
+            channel_participation: Vec::new(),
+            dry_db: 0.0,
+            wet_db: 0.0,
+            mix: 0.35,
+        }
+    }
+}
+
+impl DelaySettings {
+    pub fn default_for_fx_return() -> Self {
+        Self {
+            dry_db: -60.0,
+            wet_db: 0.0,
+            mix: 1.0,
+            ..Self::default()
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        self.delay_ms = if self.delay_ms.is_finite() {
+            self.delay_ms.clamp(MIN_DELAY_MS, MAX_DELAY_MS)
+        } else {
+            360.0
+        };
+        self.bpm = if self.bpm.is_finite() {
+            self.bpm.clamp(20.0, 300.0)
+        } else {
+            120.0
+        };
+        self.secondary_delay_ms = if self.secondary_delay_ms.is_finite() {
+            self.secondary_delay_ms.clamp(MIN_DELAY_MS, MAX_DELAY_MS)
+        } else {
+            240.0
+        };
+        self.spread_ms = if self.spread_ms.is_finite() {
+            self.spread_ms.clamp(0.0, 250.0)
+        } else {
+            0.0
+        };
+        self.feedback = if self.feedback.is_finite() {
+            self.feedback.clamp(0.0, 0.98)
+        } else {
+            0.35
+        };
+        self.cross_feed = if self.cross_feed.is_finite() {
+            self.cross_feed.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self.hpf_hz = if self.hpf_hz.is_finite() {
+            self.hpf_hz.clamp(20.0, 2_000.0)
+        } else {
+            120.0
+        };
+        self.lpf_hz = if self.lpf_hz.is_finite() {
+            self.lpf_hz.clamp(200.0, 20_000.0)
+        } else {
+            6_500.0
+        };
+        if self.hpf_hz > self.lpf_hz * 0.9 {
+            self.hpf_hz = (self.lpf_hz * 0.9).clamp(20.0, 2_000.0);
+        }
+        self.drive = if self.drive.is_finite() {
+            self.drive.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.mod_rate_hz = if self.mod_rate_hz.is_finite() {
+            self.mod_rate_hz.clamp(0.05, 8.0)
+        } else {
+            0.6
+        };
+        self.mod_depth_ms = if self.mod_depth_ms.is_finite() {
+            self.mod_depth_ms.clamp(0.0, 15.0)
+        } else {
+            0.0
+        };
+        if self.channel_participation.len() > MAX_SPATIAL_PARTICIPATION_CHANNELS {
+            self.channel_participation
+                .truncate(MAX_SPATIAL_PARTICIPATION_CHANNELS);
+        }
+        for p in &mut self.channel_participation {
+            *p = if p.is_finite() {
+                p.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+        }
+        self.dry_db = if self.dry_db.is_finite() {
+            self.dry_db.clamp(-60.0, 12.0)
+        } else {
+            0.0
+        };
+        self.wet_db = if self.wet_db.is_finite() {
+            self.wet_db.clamp(-60.0, 12.0)
+        } else {
+            0.0
+        };
+        self.mix = if self.mix.is_finite() {
+            self.mix.clamp(0.0, 1.0)
+        } else {
+            0.35
+        };
+    }
+
+    #[inline]
+    pub fn effective_primary_ms(&self) -> f32 {
+        match self.time_mode {
+            DelayTimeMode::Ms => self.delay_ms.clamp(MIN_DELAY_MS, MAX_DELAY_MS),
+            DelayTimeMode::BpmSync => {
+                let beat_ms = 60_000.0 / self.bpm.clamp(20.0, 300.0);
+                (beat_ms * self.division.beats()).clamp(MIN_DELAY_MS, MAX_DELAY_MS)
+            }
+        }
+    }
+
+    #[inline]
+    pub fn effective_secondary_ms(&self) -> f32 {
+        if self.link_channels {
+            return self.effective_primary_ms();
+        }
+        match self.time_mode {
+            DelayTimeMode::Ms => self.secondary_delay_ms.clamp(MIN_DELAY_MS, MAX_DELAY_MS),
+            DelayTimeMode::BpmSync => {
+                let beat_ms = 60_000.0 / self.bpm.clamp(20.0, 300.0);
+                (beat_ms * self.secondary_division.beats()).clamp(MIN_DELAY_MS, MAX_DELAY_MS)
+            }
+        }
+    }
+
+    #[inline]
+    pub fn channel_weight(&self, channel_index: usize) -> f32 {
+        self.channel_participation
+            .get(channel_index)
+            .copied()
+            .map(|v| {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            })
+            .unwrap_or(1.0)
+    }
+
+    #[inline]
+    pub fn channel_delay_ms(&self, active_rank: usize, active_total: usize) -> f32 {
+        let base = if !self.link_channels && active_rank % 2 == 1 {
+            self.effective_secondary_ms()
+        } else {
+            self.effective_primary_ms()
+        };
+        let spread = if active_total > 1 && self.spread_ms > 0.0 {
+            self.spread_ms * (active_rank as f32 / (active_total - 1) as f32)
+        } else {
+            0.0
+        };
+        (base + spread).clamp(MIN_DELAY_MS, MAX_DELAY_MS)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CueInsertEffect {
     ParametricEq(ParametricEqSettings),
+    Compressor(CompressorSettings),
+    Limiter(LimiterSettings),
+    Delay(DelaySettings),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1080,6 +1784,9 @@ impl CueInsertSlot {
     pub fn label(&self) -> &'static str {
         match &self.effect {
             CueInsertEffect::ParametricEq(_) => "Parametric EQ",
+            CueInsertEffect::Compressor(_) => "Compressor",
+            CueInsertEffect::Limiter(_) => "Limiter",
+            CueInsertEffect::Delay(_) => "Delay",
         }
     }
 }
@@ -1123,6 +1830,9 @@ pub struct Cue {
     /// Per-Audio-Cue serial Insert chain (empty on legacy cues and Groups).
     #[serde(default)]
     pub inserts: Vec<CueInsertSlot>,
+    /// Sends targeting project FX Return buses (used by Audio Cues and Groups).
+    #[serde(default)]
+    pub sends: Vec<crate::cue::CueSendSlot>,
     /// Per-cue volume envelope as [absolute source time in seconds, linear gain 0..1].
     #[serde(default)]
     pub volume_automation_enabled: bool,
@@ -1183,6 +1893,7 @@ impl Cue {
             volume: 1.0,
             time_pitch: TimePitchSettings::default(),
             inserts: Vec::new(),
+            sends: Vec::new(),
             volume_automation_enabled: false,
             volume_automation: Vec::new(),
             fade_in_secs: 0.0,
@@ -1228,6 +1939,7 @@ impl Cue {
             volume: 1.0,
             time_pitch: TimePitchSettings::default(),
             inserts: Vec::new(),
+            sends: Vec::new(),
             volume_automation_enabled: false,
             volume_automation: Vec::new(),
             fade_in_secs: 0.0,
@@ -1253,15 +1965,6 @@ impl Cue {
         self.wait_paused_at = None;
         self.wait_duration_secs = 0.0;
         self.paused_from_waiting = false;
-    }
-
-    pub fn next_insert_slot_id(&self) -> u64 {
-        self.inserts
-            .iter()
-            .map(|slot| slot.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1)
     }
 
     pub fn is_active(&self) -> bool {

@@ -347,6 +347,22 @@ impl DspProcessor for ParametricEqProcessor {
             }
         }
     }
+
+    fn reset_state(&mut self) {
+        for band in &mut self.bands {
+            band.reset_states();
+        }
+    }
+
+    fn is_quiescent(&self) -> bool {
+        self.bands.iter().all(|band| {
+            !band.enabled
+                || band
+                    .states
+                    .iter()
+                    .all(|s| s.z1.abs() < 1e-6 && s.z2.abs() < 1e-6)
+        })
+    }
 }
 
 #[cfg(test)]

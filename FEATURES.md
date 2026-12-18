@@ -38,8 +38,10 @@
 **DSP и эффекты**
 
 - Панель `Insert` для `Audio Cue` с кнопкой `+` для добавления эффектов; обработка выполняется после громкости события (`Cue Volume` / `Fade`) и до `Channel Routing` в `Legacy` и `Sparse Runtime`.
-- `Parametric EQ` с переворотом фазы (`Ø Polarity`), `Bypass`, произвольным числом полос (`Bell`, `Low Shelf`, `High Shelf`, `Notch`; крайние полосы могут работать как `HPF` / `LPF`), интерактивным редактированием графика и защитой окна от сквозных кликов.
-- Встроенный в окно `Parametric EQ` анализатор спектра `RTA` в реальном времени (`20 Hz .. 20 kHz`, `-90 .. 0 dBFS`, пост-EQ сигнал в `Legacy` и `Sparse Runtime`) с тонкой полосой `Peak Hold` и кнопками `RTA` / `Clear Peaks`.
+- Посылы `Send` (`Audio Cue` и `Group`, `Pre-Fader` / `Post-Fader`) и логические шины `FX Returns` с вертикальными канальными фейдерами (`I/O Routing` / `Trim`), пиковыми индикаторами, `Mute`, `Flush` и автоматическим возвратом на аудиоустройство и выходы исходной `Cue`.
+- `Parametric EQ` с переворотом фазы (`Ø Polarity`), `Bypass`, произвольным числом полос (`Bell`, `Low Shelf`, `High Shelf`, `Notch`; крайние полосы могут работать как `HPF` / `LPF`), интерактивным графиком, встроенным `RTA` (`20 Hz .. 20 kHz`, `-90 .. 0 dBFS`, `Peak Hold`, `Clear Peaks`) и защитой окна от сквозных кликов.
+- `Compressor` (стиль Pro-C 2: 8 алгоритмов, `Range`, `Hold`, `Auto-Release`, `Auto-Makeup`, `Lookahead`, Sidechain `HPF`/`LPF`/`Audition`, `Mix`, `Linked` / `Per-Ch`) и `Limiter` (стиль Pro-L 2: 8 алгоритмов, `Attack`, `Lookahead`, `1x..4x Oversampling`, `4x True Peak (ISP)`, `LUFS-M`, `Soft-Clip`, `Audition Δ`, `Linked` / `Per-Ch`) с живыми графиками, осциллографом и компактными окнами.
+- Пространственный N-канальный `Delay` (стиль Timeless 3: `ms` / `BPM Sync`, `Tap Tempo`, `Parallel` / `Ping-Pong`, `Cross-Feed`, `HPF`/`LPF` и `Drive` в обратной связи, модуляция, `Dry` / `Wet` / `Mix`, выборочное участие каналов `Ch 1..N`). Пространственные хвосты в `Cue Insert` и `FX Returns` доигрывают до конца при `EOF`, `Cue End`, `Pause` (с бесшовным `Resume`), `Stop`, `Fade Out + Stop target when fade finished` и `Stop All` в `Legacy` и `Sparse Runtime`.
 
 **Inspector и управление**
 
@@ -66,7 +68,7 @@
 
 ### В разработке и планах
 
-- **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Gate и Limiter; `Send` на группах и `Master Insert` / `Return`; сохранение хвостов Reverb / Delay после завершения исходной Cue.
+- **Native DSP Effects & Routing:** `Reverb` (стиль FabFilter Pro-R 2), `Gate`, а также мультибэнд-компрессор / динамический подавитель резонансов (стиль `oeksound soothe3`).
 - **Generic MIDI Learn / MIDI Map Mode:** назначение MIDI-сообщений на фейдеры, потенциометры, кнопки, команды и параметры эффектов независимо от производителя контроллера.
 - **Playlist:** случайный порядок, бесконечный цикл группы и Crossfade между аудиособытиями.
 - Undo / Redo.
@@ -84,7 +86,7 @@
 - macOS-версия.
 - Полная синхронизация независимых аудиоустройств.
 - Универсальная гарантия производительности для любого количества Cue и любой Dante / ASIO-конфигурации.
-- Перечисленные выше незавершённые DSP-эффекты (`Reverb`, `Delay`, `Compressor`, `Gate`, `Limiter`, `Send` / `Return`), универсальный MIDI Map Mode и функции, отмеченные как находящиеся в разработке.
+- Перечисленные выше незавершённые DSP-эффекты (`Reverb`, `Gate`, динамический подавитель резонансов), универсальный MIDI Map Mode и функции, отмеченные как находящиеся в разработке.
 
 Подробные ограничения приведены в [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
@@ -128,8 +130,10 @@ This document describes the features available in TaSQ 0.9.27 Beta and capabilit
 **DSP & Effects**
 
 - `Insert` panel for `Audio Cue` events with a `+` menu button; insert processing runs post-Cue Volume/Fade and pre-Channel Routing in both `Legacy` and `Sparse Runtime`.
-- Built-in `Parametric EQ` with `Ø Polarity` phase inversion, `Bypass`, arbitrary bands (`Bell`, `Low Shelf`, `High Shelf`, `Notch`, with `HPF` / `LPF` allowed at the outermost frequency edges), interactive plot editing, and click-through protection across the EQ window.
-- Built-in live `RTA` spectrum analyzer inside the `Parametric EQ` window (`20 Hz .. 20 kHz`, `-90 .. 0 dBFS`, post-EQ signal in both `Legacy` and `Sparse Runtime`) with a thin `Peak Hold` trace, `RTA` toggle, and `Clear Peaks`.
+- `Send` routing (`Audio Cue` and `Group`, `Pre-Fader` / `Post-Fader`) and logical `FX Returns` buses with vertical channel faders matching `I/O Routing` / `Trim`, peak meters, `Mute`, `Flush`, and automatic return to each sending Cue's output endpoint and channels.
+- Built-in `Parametric EQ` with `Ø Polarity` phase inversion, `Bypass`, arbitrary bands (`Bell`, `Low Shelf`, `High Shelf`, `Notch`, with `HPF` / `LPF` at the outermost frequency edges), interactive plot editing, live post-EQ `RTA` (`20 Hz .. 20 kHz`, `-90 .. 0 dBFS`, `Peak Hold`, `Clear Peaks`), and click-through protection across the EQ window.
+- `Compressor` (Pro-C 2-style: 8 styles, `Range`, `Hold`, `Auto-Release`, `Auto-Makeup`, `Lookahead`, sidechain `HPF`/`LPF`/`Audition`, `Mix`, `Linked` / `Per-Ch`) and `Limiter` (Pro-L 2-style: 8 styles, `Attack`, `Lookahead`, `1x..4x Oversampling`, `4x True Peak (ISP)`, `LUFS-M`, `Soft-Clip`, `Audition Δ`, `Linked` / `Per-Ch`) with live graphs, history scope, and compact stable windows.
+- Spatial N-channel `Delay` (Timeless 3-style: `ms` / `BPM Sync`, `Tap Tempo`, `Parallel` / `Ping-Pong`, feedback `Cross-Feed`, `HPF`/`LPF`, `Drive`, modulation, `Dry` / `Wet` / `Mix`, per-channel participation `Ch 1..N`). Spatial tails in both `Cue Insert` and `FX Returns` continue ringing out across `EOF`, `Cue End`, `Pause` (with seamless `Resume`), `Stop`, `Fade Out + Stop target when fade finished`, and `Stop All` in `Legacy` and `Sparse Runtime`.
 
 **Inspector and controls**
 
@@ -156,7 +160,7 @@ A long-duration Loop test used TASCAM US-366 ASIO: 12 simultaneously sounding Cu
 
 ### In development and planned
 
-- **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Gate, and Limiter; Group `Send` and `Master Insert` / `Return`; Reverb / Delay tails that continue after the source Cue ends.
+- **Native DSP Effects & Routing:** `Reverb` (FabFilter Pro-R 2-style), `Gate`, and a multiband compressor / dynamic resonance suppressor (`oeksound soothe3`-style).
 - **Generic MIDI Learn / MIDI Map Mode:** map MIDI messages to faders, knobs, buttons, commands, and effect parameters independently of controller brand.
 - **Playlist:** random playback order, infinite group loop, and crossfade between audio events.
 - Undo / Redo.
@@ -174,6 +178,6 @@ A long-term engine target is support for up to 256 simultaneously sounding Audio
 - macOS version.
 - Full synchronization between independent audio devices.
 - A universal performance guarantee for any number of Cues or any Dante / ASIO configuration.
-- The planned DSP effects and routing listed above (`Reverb`, `Delay`, `Compressor`, `Gate`, `Limiter`, `Send` / `Return`), generic MIDI Map Mode, and other features listed above as in development.
+- The planned DSP effects listed above (`Reverb`, `Gate`, dynamic resonance suppressor), generic MIDI Map Mode, and other features listed above as in development.
 
 See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for detailed limitations.

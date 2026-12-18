@@ -320,7 +320,37 @@ impl SparseRuntimeEndpointControl {
         dsp_owner: Option<crate::audio::dsp::control::DspRenderOwner>,
         rta_tap: Option<Arc<crate::audio::dsp::rta::RtaTap>>,
     ) -> SparseRendererPayload {
-        let resources = SparseCueRenderResources::new_live_with_dsp_and_rta(
+        Self::prepare_payload_with_dsp_rta_and_fx(
+            source,
+            source_channels,
+            output_channels,
+            routes,
+            cue_output_gains_db,
+            control,
+            sample_rate_hz,
+            dsp_owner,
+            rta_tap,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_payload_with_dsp_rta_and_fx(
+        source: SparseSource,
+        source_channels: usize,
+        output_channels: usize,
+        routes: Arc<RwLock<Vec<ChannelRoute>>>,
+        cue_output_gains_db: Arc<RwLock<Vec<f32>>>,
+        control: super::sparse_runtime_control::SparseCueRenderControl,
+        sample_rate_hz: u32,
+        dsp_owner: Option<crate::audio::dsp::control::DspRenderOwner>,
+        rta_tap: Option<Arc<crate::audio::dsp::rta::RtaTap>>,
+        fx_sends: Option<(
+            Arc<crate::audio::fx_bus::EndpointReturnSendAccum>,
+            crate::audio::fx_bus::CueSendsReader,
+        )>,
+    ) -> SparseRendererPayload {
+        let resources = SparseCueRenderResources::new_live_with_dsp_rta_and_fx(
             source_channels,
             output_channels,
             routes,
@@ -330,6 +360,7 @@ impl SparseRuntimeEndpointControl {
             sample_rate_hz,
             dsp_owner,
             rta_tap,
+            fx_sends,
         );
         CueSourcePayload::new(source, resources)
     }

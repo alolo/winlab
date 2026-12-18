@@ -1,14 +1,19 @@
+use crate::audio::dsp::dynamics::{DynamicsMeterSnapshot, DynamicsTelemetryTarget};
 use crate::audio::dsp::rta::{
     rta_bin_band_hz, RtaSpectrumFrame, RTA_BIN_COUNT, RTA_MAX_DB, RTA_MIN_DB,
 };
 use crate::cue::{
-    Cue, CueInsertEffect, CueInsertSlot, CueState, CueType, EqBand, EqFilterType,
-    ParametricEqSettings,
+    CompStyle, CompressorSettings, Cue, CueInsertEffect, CueInsertSlot, CueState, CueType,
+    DynamicsDetectorMode, DynamicsLinkMode, EqBand, EqFilterType, FxReturnBus, LimOversampling,
+    LimStyle, LimiterSettings, ParametricEqSettings,
 };
 use crate::ui::theme::Theme;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+const DYNAMICS_HISTORY_LEN: usize = 160;
 
 const RTA_PEAK_HOLD_DURATION: Duration = Duration::from_millis(700);
 const RTA_MAIN_DECAY_DB_PER_SEC: f32 = 26.0;
@@ -131,21 +136,204 @@ impl RtaVisualState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EqWindowTarget {
+    Cue { cue_id: Uuid, slot_id: u64 },
+    FxReturn { bus_id: Uuid, slot_id: u64 },
+}
+
+impl EqWindowTarget {
+    pub fn cue_id(self) -> Option<Uuid> {
+        match self {
+            Self::Cue { cue_id, .. } => Some(cue_id),
+            Self::FxReturn { .. } => None,
+        }
+    }
+
+    fn slot_id(self) -> u64 {
+        match self {
+            Self::Cue { slot_id, .. } | Self::FxReturn { slot_id, .. } => slot_id,
+        }
+    }
+
+    fn with_slot(self, slot_id: u64) -> Self {
+        match self {
+            Self::Cue { cue_id, .. } => Self::Cue { cue_id, slot_id },
+            Self::FxReturn { bus_id, .. } => Self::FxReturn { bus_id, slot_id },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DynamicsVisualState {
+    pub active_target: Option<DynamicsTelemetryTarget>,
+    pub gr_db: f32,
+    pub input_peak_db: f32,
+    pub output_peak_db: f32,
+    pub out_tp_db: f32,
+    pub out_lufs_db: f32,
+    pub history: VecDeque<(f32, f32, f32)>,
+    last_incoming_at: Option<Instant>,
+    last_tick_at: Option<Instant>,
+}
+
+impl Default for DynamicsVisualState {
+    fn default() -> Self {
+        Self {
+            active_target: None,
+            gr_db: 0.0,
+            input_peak_db: -60.0,
+            output_peak_db: -60.0,
+            out_tp_db: -60.0,
+            out_lufs_db: -70.0,
+            history: VecDeque::with_capacity(DYNAMICS_HISTORY_LEN),
+            last_incoming_at: None,
+            last_tick_at: None,
+        }
+    }
+}
+
+impl DynamicsVisualState {
+    pub fn reset(&mut self) {
+        self.active_target = None;
+        self.gr_db = 0.0;
+        self.input_peak_db = -60.0;
+        self.output_peak_db = -60.0;
+        self.out_tp_db = -60.0;
+        self.out_lufs_db = -70.0;
+        self.history.clear();
+        self.last_incoming_at = None;
+        self.last_tick_at = None;
+    }
+
+    pub fn push_snapshot(&mut self, snap: &DynamicsMeterSnapshot, now: Instant) {
+        if self.active_target != Some(snap.target) {
+            self.reset();
+            self.active_target = Some(snap.target);
+        }
+        let gr = if snap.gr_db.is_finite() {
+            snap.gr_db.clamp(-60.0, 0.0)
+        } else {
+            0.0
+        };
+        let in_db = if snap.input_peak_db.is_finite() {
+            snap.input_peak_db.clamp(-60.0, 12.0)
+        } else {
+            -60.0
+        };
+        let out_db = if snap.output_peak_db.is_finite() {
+            snap.output_peak_db.clamp(-60.0, 12.0)
+        } else {
+            -60.0
+        };
+        let tp_db = if snap.out_tp_db.is_finite() {
+            snap.out_tp_db.clamp(-60.0, 12.0)
+        } else {
+            out_db
+        };
+        let lufs_db = if snap.out_lufs_db.is_finite() {
+            snap.out_lufs_db.clamp(-70.0, 0.0)
+        } else {
+            -70.0
+        };
+        self.gr_db = self.gr_db.min(gr);
+        self.input_peak_db = self.input_peak_db.max(in_db);
+        self.output_peak_db = self.output_peak_db.max(out_db);
+        self.out_tp_db = self.out_tp_db.max(tp_db);
+        self.out_lufs_db = lufs_db;
+        self.last_incoming_at = Some(now);
+    }
+
+    pub fn tick(&mut self, target: DynamicsTelemetryTarget, is_active: bool, now: Instant) {
+        if self.active_target != Some(target) {
+            self.reset();
+            self.active_target = Some(target);
+        }
+        let dt = self
+            .last_tick_at
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+            .clamp(0.0, 0.2);
+        self.last_tick_at = Some(now);
+
+        if is_active || self.has_visible_activity() {
+            if self.history.len() >= DYNAMICS_HISTORY_LEN {
+                self.history.pop_front();
+            }
+            self.history
+                .push_back((self.input_peak_db, self.output_peak_db, self.gr_db));
+        }
+
+        let decay = if is_active
+            && self
+                .last_incoming_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(180))
+        {
+            24.0 * dt
+        } else {
+            42.0 * dt
+        };
+        self.gr_db = (self.gr_db + decay).min(0.0);
+        self.input_peak_db = (self.input_peak_db - decay).max(-60.0);
+        self.output_peak_db = (self.output_peak_db - decay).max(-60.0);
+        self.out_tp_db = (self.out_tp_db - decay).max(-60.0);
+        if !is_active {
+            self.out_lufs_db = (self.out_lufs_db - 24.0 * dt).max(-70.0);
+        }
+    }
+
+    pub fn has_visible_activity(&self) -> bool {
+        self.gr_db < -0.05
+            || self.input_peak_db > -59.5
+            || self.output_peak_db > -59.5
+            || self.out_tp_db > -59.5
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DynamicsDragHandle {
+    CompThreshold,
+    CompRatio,
+    CompMakeup,
+    CompKnee,
+    LimCeiling,
+    LimDrive {
+        start_drive_db: f32,
+        start_x_db: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelayDragHandle {
+    PrimaryTap,
+    SecondaryTap,
+    Hpf,
+    Lpf,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CueInsertUiState {
-    pub open_eq_window: Option<(Uuid, u64)>,
+    pub open_eq_window: Option<EqWindowTarget>,
     pub selected_band_id: Option<u64>,
     pub dragging_band_id: Option<u64>,
     pub rta: RtaVisualState,
+    pub dynamics: DynamicsVisualState,
+    pub dragging_dynamics_handle: Option<DynamicsDragHandle>,
+    pub delay_tap_times: Vec<Instant>,
+    pub dragging_delay_handle: Option<DelayDragHandle>,
 }
 
 impl CueInsertUiState {
     pub fn active_rta_cue_id(&self) -> Option<Uuid> {
         if self.rta.enabled {
-            self.open_eq_window.map(|(cue_id, _)| cue_id)
+            self.open_eq_window.and_then(EqWindowTarget::cue_id)
         } else {
             None
         }
+    }
+
+    pub fn active_dynamics_target(&self) -> Option<DynamicsTelemetryTarget> {
+        self.dynamics.active_target
     }
 }
 
@@ -190,234 +378,561 @@ pub fn show_cue_insert_panel(
                     .color(Theme::text()),
             );
             ui.label(
-                egui::RichText::new("Post-Volume / Fade → Insert → I/O Routing")
+                egui::RichText::new("Post-Insert → Cue Volume / Fade → I/O Routing")
                     .small()
                     .color(Theme::text_dim()),
             );
         });
         ui.add_space(8.0);
 
-        let mut remove_slot_idx: Option<usize> = None;
-        let slot_count = cue.inserts.len();
-        egui::ScrollArea::horizontal()
-            .id_salt(("cue_insert_chain", cue_id))
+        changed = show_insert_slots_strip(
+            ui,
+            &mut cue.inserts,
+            EqWindowTarget::Cue { cue_id, slot_id: 0 },
+            state,
+        );
+    });
+
+    changed
+}
+
+/// Shared horizontal Insert chain editor reused for both Audio Cue Inserts and FX Return Buses.
+fn show_add_effect_menu_items(
+    ui: &mut egui::Ui,
+    inserts: &mut Vec<CueInsertSlot>,
+    owner_template: EqWindowTarget,
+    state: &mut CueInsertUiState,
+) -> bool {
+    let mut changed = false;
+    let next_id = inserts
+        .iter()
+        .map(|s| s.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    if ui.button("Parametric EQ").clicked() {
+        inserts.push(CueInsertSlot {
+            id: next_id,
+            bypass: false,
+            effect: CueInsertEffect::ParametricEq(ParametricEqSettings::default()),
+        });
+        state.open_eq_window = Some(owner_template.with_slot(next_id));
+        state.selected_band_id = None;
+        changed = true;
+        ui.close_menu();
+    }
+    if ui.button("Parametric EQ (HPF + 3 Bands)").clicked() {
+        let mut eq = ParametricEqSettings {
+            bands: vec![
+                EqBand::new(1, EqFilterType::Hpf, 80.0, 0.0, 0.707),
+                EqBand::new(2, EqFilterType::Bell, 350.0, 0.0, 1.0),
+                EqBand::new(3, EqFilterType::Bell, 2_500.0, 0.0, 1.0),
+            ],
+            invert_polarity: false,
+        };
+        eq.normalize();
+        inserts.push(CueInsertSlot {
+            id: next_id,
+            bypass: false,
+            effect: CueInsertEffect::ParametricEq(eq),
+        });
+        state.open_eq_window = Some(owner_template.with_slot(next_id));
+        state.selected_band_id = Some(2);
+        changed = true;
+        ui.close_menu();
+    }
+    ui.separator();
+    if ui.button("Compressor").clicked() {
+        inserts.push(CueInsertSlot {
+            id: next_id,
+            bypass: false,
+            effect: CueInsertEffect::Compressor(CompressorSettings::default()),
+        });
+        state.open_eq_window = Some(owner_template.with_slot(next_id));
+        state.selected_band_id = None;
+        changed = true;
+        ui.close_menu();
+    }
+    if ui.button("Limiter").clicked() {
+        inserts.push(CueInsertSlot {
+            id: next_id,
+            bypass: false,
+            effect: CueInsertEffect::Limiter(LimiterSettings::default()),
+        });
+        state.open_eq_window = Some(owner_template.with_slot(next_id));
+        state.selected_band_id = None;
+        changed = true;
+        ui.close_menu();
+    }
+    ui.separator();
+    if ui.button("Delay (Timeless)").clicked() {
+        let delay = if matches!(owner_template, EqWindowTarget::FxReturn { .. }) {
+            crate::cue::DelaySettings::default_for_fx_return()
+        } else {
+            crate::cue::DelaySettings::default()
+        };
+        inserts.push(CueInsertSlot {
+            id: next_id,
+            bypass: false,
+            effect: CueInsertEffect::Delay(delay),
+        });
+        state.open_eq_window = Some(owner_template.with_slot(next_id));
+        state.selected_band_id = None;
+        state.dragging_delay_handle = None;
+        changed = true;
+        ui.close_menu();
+    }
+    changed
+}
+
+fn insert_slot_summary(slot: &CueInsertSlot, compact: bool) -> String {
+    match &slot.effect {
+        CueInsertEffect::ParametricEq(eq) => {
+            let active_bands = eq.bands.iter().filter(|b| b.enabled).count();
+            let mut parts = if compact {
+                format!("EQ ({active_bands})")
+            } else {
+                format!("{} ({active_bands})", slot.label())
+            };
+            if eq.invert_polarity {
+                parts.push_str(" Ø");
+            }
+            if !compact && slot.bypass {
+                parts.push_str(" [BYPASS]");
+            }
+            parts
+        }
+        CueInsertEffect::Compressor(comp) => {
+            let mut parts = if compact {
+                format!("Comp {:.1}:1", comp.ratio)
+            } else {
+                format!(
+                    "Compressor ({:.0} dB · {:.1}:1)",
+                    comp.threshold_db, comp.ratio
+                )
+            };
+            if !compact && slot.bypass {
+                parts.push_str(" [BYPASS]");
+            }
+            parts
+        }
+        CueInsertEffect::Limiter(lim) => {
+            let mut parts = if compact {
+                format!("Lim {:.1}", lim.ceiling_db)
+            } else {
+                format!("Limiter ({:.1} dB)", lim.ceiling_db)
+            };
+            if !compact && slot.bypass {
+                parts.push_str(" [BYPASS]");
+            }
+            parts
+        }
+        CueInsertEffect::Delay(delay) => {
+            let mut parts = if compact {
+                match delay.time_mode {
+                    crate::cue::DelayTimeMode::Ms => format!("Dly {:.0}ms", delay.delay_ms),
+                    crate::cue::DelayTimeMode::BpmSync => {
+                        format!("Dly {}", delay.division.label())
+                    }
+                }
+            } else {
+                match delay.time_mode {
+                    crate::cue::DelayTimeMode::Ms => format!(
+                        "Delay ({:.0}ms · {:.0}%)",
+                        delay.delay_ms,
+                        delay.feedback * 100.0
+                    ),
+                    crate::cue::DelayTimeMode::BpmSync => format!(
+                        "Delay ({} · {:.0}%)",
+                        delay.division.label(),
+                        delay.feedback * 100.0
+                    ),
+                }
+            };
+            if !compact && slot.bypass {
+                parts.push_str(" [BYPASS]");
+            }
+            parts
+        }
+    }
+}
+
+/// Compact vertical FX rack used inside narrow `FX Returns` channel strips above the fader.
+pub fn show_fx_return_insert_slots_compact(
+    ui: &mut egui::Ui,
+    inserts: &mut Vec<CueInsertSlot>,
+    owner_template: EqWindowTarget,
+    state: &mut CueInsertUiState,
+) -> bool {
+    let mut changed = false;
+    let mut remove_slot_idx: Option<usize> = None;
+
+    let add_menu = ui
+        .scope(|ui| {
+            ui.style_mut().spacing.button_padding = Vec2::new(8.0, 2.0);
+            ui.menu_button(
+                egui::RichText::new("+ FX")
+                    .small()
+                    .strong()
+                    .color(Theme::text()),
+                |ui| {
+                    ui.set_min_width(180.0);
+                    changed |= show_add_effect_menu_items(ui, inserts, owner_template, state);
+                },
+            )
+        })
+        .inner;
+    add_menu
+        .response
+        .on_hover_text("Add effect to FX Return bus");
+
+    if !inserts.is_empty() {
+        let bus_id = match owner_template {
+            EqWindowTarget::FxReturn { bus_id, .. } => bus_id,
+            EqWindowTarget::Cue { cue_id, .. } => cue_id,
+        };
+        egui::ScrollArea::vertical()
+            .id_salt(("fx_return_inserts_vscroll", bus_id))
+            .max_height(64.0)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (idx, slot) in cue.inserts.iter_mut().enumerate() {
-                        let is_open = state.open_eq_window == Some((cue_id, slot.id));
-                        let frame_stroke = if is_open {
-                            Stroke::new(1.5_f32, Theme::accent())
-                        } else {
-                            Stroke::new(1.0_f32, Theme::border())
-                        };
-                        let bg = if slot.bypass {
+                ui.style_mut().spacing.item_spacing.x = 3.0;
+                ui.style_mut().spacing.button_padding = Vec2::new(4.0, 2.0);
+                for (idx, slot) in inserts.iter_mut().enumerate() {
+                    let target = owner_template.with_slot(slot.id);
+                    let is_open = state.open_eq_window == Some(target);
+                    ui.horizontal(|ui| {
+                        let bypass_label = if slot.bypass { "OFF" } else { "ON" };
+                        let bypass_color = if slot.bypass {
                             Theme::bg_dark()
                         } else {
-                            Theme::bg_panel()
+                            Theme::accent()
                         };
-
-                        egui::Frame::new()
-                            .fill(bg)
-                            .stroke(frame_stroke)
-                            .corner_radius(6.0)
-                            .inner_margin(egui::Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let bypass_label = if slot.bypass { "OFF" } else { "ON" };
-                                    let bypass_color = if slot.bypass {
-                                        Theme::bg_dark()
-                                    } else {
-                                        Theme::accent()
-                                    };
-                                    let bypass_btn = egui::Button::new(
-                                        egui::RichText::new(bypass_label)
-                                            .small()
-                                            .strong()
-                                            .color(Theme::contrasting_text_color(bypass_color)),
-                                    )
-                                    .fill(bypass_color);
-                                    if ui
-                                        .add(bypass_btn)
-                                        .on_hover_text("Bypass this Insert slot")
-                                        .clicked()
-                                    {
-                                        slot.bypass = !slot.bypass;
-                                        changed = true;
-                                    }
-
-                                    let summary = match &slot.effect {
-                                        CueInsertEffect::ParametricEq(eq) => {
-                                            let active_bands =
-                                                eq.bands.iter().filter(|b| b.enabled).count();
-                                            let mut parts =
-                                                format!("{} ({active_bands})", slot.label());
-                                            if eq.invert_polarity {
-                                                parts.push_str(" · Ø");
-                                            }
-                                            if slot.bypass {
-                                                parts.push_str(" [BYPASS]");
-                                            }
-                                            parts
-                                        }
-                                    };
-                                    let effect_btn = egui::Button::new(
-                                        egui::RichText::new(summary).color(if slot.bypass {
-                                            Theme::text_dim()
-                                        } else {
-                                            Theme::text()
-                                        }),
-                                    )
-                                    .fill(if is_open {
-                                        Theme::bg_active()
-                                    } else {
-                                        Theme::button_bg()
-                                    });
-                                    if ui
-                                        .add(effect_btn)
-                                        .on_hover_text("Open Parametric EQ window")
-                                        .clicked()
-                                    {
-                                        state.open_eq_window = Some((cue_id, slot.id));
-                                        let CueInsertEffect::ParametricEq(eq) = &slot.effect;
-                                        state.selected_band_id = eq.bands.first().map(|b| b.id);
-                                    }
-
-                                    if ui
-                                        .small_button("×")
-                                        .on_hover_text("Remove Insert")
-                                        .clicked()
-                                    {
-                                        remove_slot_idx = Some(idx);
-                                    }
-                                });
-                            });
-
-                        if idx + 1 < slot_count {
-                            ui.label(egui::RichText::new("→").color(Theme::text_dim()));
+                        let bypass_btn = egui::Button::new(
+                            egui::RichText::new(bypass_label)
+                                .small()
+                                .strong()
+                                .color(Theme::contrasting_text_color(bypass_color)),
+                        )
+                        .fill(bypass_color);
+                        if ui.add(bypass_btn).on_hover_text("Bypass effect").clicked() {
+                            slot.bypass = !slot.bypass;
+                            changed = true;
                         }
-                    }
 
-                    if !cue.inserts.is_empty() {
-                        ui.add_space(4.0);
-                    }
+                        let summary = insert_slot_summary(slot, true);
+                        let effect_btn = egui::Button::new(
+                            egui::RichText::new(summary).small().color(if slot.bypass {
+                                Theme::text_dim()
+                            } else {
+                                Theme::text()
+                            }),
+                        )
+                        .fill(if is_open {
+                            Theme::bg_active()
+                        } else {
+                            Theme::button_bg()
+                        });
+                        if ui
+                            .add(effect_btn)
+                            .on_hover_text("Open effect settings")
+                            .clicked()
+                        {
+                            state.open_eq_window = Some(target);
+                            state.selected_band_id = match &slot.effect {
+                                CueInsertEffect::ParametricEq(eq) => eq.bands.first().map(|b| b.id),
+                                CueInsertEffect::Compressor(_)
+                                | CueInsertEffect::Limiter(_)
+                                | CueInsertEffect::Delay(_) => None,
+                            };
+                        }
 
-                    let add_menu = ui
-                        .scope(|ui| {
-                            ui.style_mut().spacing.button_padding = Vec2::new(12.0, 4.0);
-                            ui.menu_button(
-                                egui::RichText::new("+")
-                                    .size(20.0_f32)
-                                    .strong()
-                                    .color(Theme::text()),
-                                |ui| {
-                                    ui.set_min_width(180.0);
-                                    if ui.button("Parametric EQ").clicked() {
-                                        let slot_id = cue.next_insert_slot_id();
-                                        cue.inserts.push(CueInsertSlot {
-                                            id: slot_id,
-                                            bypass: false,
-                                            effect: CueInsertEffect::ParametricEq(
-                                                ParametricEqSettings::default(),
-                                            ),
-                                        });
-                                        state.open_eq_window = Some((cue_id, slot_id));
-                                        state.selected_band_id = None;
-                                        changed = true;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Parametric EQ (HPF + 3 Bands)").clicked() {
-                                        let slot_id = cue.next_insert_slot_id();
-                                        let mut eq = ParametricEqSettings {
-                                            bands: vec![
-                                                EqBand::new(1, EqFilterType::Hpf, 80.0, 0.0, 0.707),
-                                                EqBand::new(2, EqFilterType::Bell, 350.0, 0.0, 1.0),
-                                                EqBand::new(
-                                                    3,
-                                                    EqFilterType::Bell,
-                                                    2_500.0,
-                                                    0.0,
-                                                    1.0,
-                                                ),
-                                            ],
-                                            invert_polarity: false,
-                                        };
-                                        eq.normalize();
-                                        cue.inserts.push(CueInsertSlot {
-                                            id: slot_id,
-                                            bypass: false,
-                                            effect: CueInsertEffect::ParametricEq(eq),
-                                        });
-                                        state.open_eq_window = Some((cue_id, slot_id));
-                                        state.selected_band_id = Some(2);
-                                        changed = true;
-                                        ui.close_menu();
-                                    }
-                                },
-                            )
-                        })
-                        .inner;
-                    add_menu
-                        .response
-                        .on_hover_text("Add effect to Insert chain");
-                });
+                        if ui
+                            .small_button("X")
+                            .on_hover_text("Remove effect")
+                            .clicked()
+                        {
+                            remove_slot_idx = Some(idx);
+                        }
+                    });
+                }
             });
+    }
 
-        if let Some(remove_idx) = remove_slot_idx {
-            let removed = cue.inserts.remove(remove_idx);
-            if state.open_eq_window == Some((cue_id, removed.id)) {
-                state.open_eq_window = None;
-                state.selected_band_id = None;
-            }
-            changed = true;
+    if let Some(remove_idx) = remove_slot_idx {
+        let removed = inserts.remove(remove_idx);
+        if state.open_eq_window == Some(owner_template.with_slot(removed.id)) {
+            state.open_eq_window = None;
+            state.selected_band_id = None;
         }
-    });
+        changed = true;
+    }
+
+    changed
+}
+
+pub fn show_insert_slots_strip(
+    ui: &mut egui::Ui,
+    inserts: &mut Vec<CueInsertSlot>,
+    owner_template: EqWindowTarget,
+    state: &mut CueInsertUiState,
+) -> bool {
+    let mut changed = false;
+    let mut remove_slot_idx: Option<usize> = None;
+    let slot_count = inserts.len();
+    let owner_salt = match owner_template {
+        EqWindowTarget::Cue { cue_id, .. } => ("cue_insert_chain", cue_id),
+        EqWindowTarget::FxReturn { bus_id, .. } => ("fx_return_insert_chain", bus_id),
+    };
+
+    egui::ScrollArea::horizontal()
+        .id_salt(owner_salt)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (idx, slot) in inserts.iter_mut().enumerate() {
+                    let target = owner_template.with_slot(slot.id);
+                    let is_open = state.open_eq_window == Some(target);
+                    let frame_stroke = if is_open {
+                        Stroke::new(1.5_f32, Theme::accent())
+                    } else {
+                        Stroke::new(1.0_f32, Theme::border())
+                    };
+                    let bg = if slot.bypass {
+                        Theme::bg_dark()
+                    } else {
+                        Theme::bg_panel()
+                    };
+
+                    egui::Frame::new()
+                        .fill(bg)
+                        .stroke(frame_stroke)
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let bypass_label = if slot.bypass { "OFF" } else { "ON" };
+                                let bypass_color = if slot.bypass {
+                                    Theme::bg_dark()
+                                } else {
+                                    Theme::accent()
+                                };
+                                let bypass_btn = egui::Button::new(
+                                    egui::RichText::new(bypass_label)
+                                        .small()
+                                        .strong()
+                                        .color(Theme::contrasting_text_color(bypass_color)),
+                                )
+                                .fill(bypass_color);
+                                if ui
+                                    .add(bypass_btn)
+                                    .on_hover_text("Bypass this Insert slot")
+                                    .clicked()
+                                {
+                                    slot.bypass = !slot.bypass;
+                                    changed = true;
+                                }
+
+                                let summary = insert_slot_summary(slot, false);
+                                let effect_btn = egui::Button::new(
+                                    egui::RichText::new(summary).color(if slot.bypass {
+                                        Theme::text_dim()
+                                    } else {
+                                        Theme::text()
+                                    }),
+                                )
+                                .fill(if is_open {
+                                    Theme::bg_active()
+                                } else {
+                                    Theme::button_bg()
+                                });
+                                if ui
+                                    .add(effect_btn)
+                                    .on_hover_text("Open effect settings window")
+                                    .clicked()
+                                {
+                                    state.open_eq_window = Some(target);
+                                    state.selected_band_id = match &slot.effect {
+                                        CueInsertEffect::ParametricEq(eq) => {
+                                            eq.bands.first().map(|b| b.id)
+                                        }
+                                        CueInsertEffect::Compressor(_)
+                                        | CueInsertEffect::Limiter(_)
+                                        | CueInsertEffect::Delay(_) => None,
+                                    };
+                                }
+
+                                if ui
+                                    .small_button("X")
+                                    .on_hover_text("Remove Insert")
+                                    .clicked()
+                                {
+                                    remove_slot_idx = Some(idx);
+                                }
+                            });
+                        });
+
+                    if idx + 1 < slot_count {
+                        ui.label(egui::RichText::new("→").color(Theme::text_dim()));
+                    }
+                }
+
+                if !inserts.is_empty() {
+                    ui.add_space(4.0);
+                }
+
+                let add_menu = ui
+                    .scope(|ui| {
+                        ui.style_mut().spacing.button_padding = Vec2::new(12.0, 4.0);
+                        ui.menu_button(
+                            egui::RichText::new("+")
+                                .size(20.0_f32)
+                                .strong()
+                                .color(Theme::text()),
+                            |ui| {
+                                ui.set_min_width(180.0);
+                                changed |=
+                                    show_add_effect_menu_items(ui, inserts, owner_template, state);
+                            },
+                        )
+                    })
+                    .inner;
+                add_menu
+                    .response
+                    .on_hover_text("Add effect to Insert chain");
+            });
+        });
+
+    if let Some(remove_idx) = remove_slot_idx {
+        let removed = inserts.remove(remove_idx);
+        if state.open_eq_window == Some(owner_template.with_slot(removed.id)) {
+            state.open_eq_window = None;
+            state.selected_band_id = None;
+        }
+        changed = true;
+    }
 
     changed
 }
 
 pub fn show_parametric_eq_window(
     ctx: &egui::Context,
-    cue: Option<&mut Cue>,
+    target_cue: Option<&mut Cue>,
+    target_fx_return: Option<&mut FxReturnBus>,
     state: &mut CueInsertUiState,
 ) -> bool {
-    let Some((target_cue_id, slot_id)) = state.open_eq_window else {
+    let Some(target) = state.open_eq_window else {
         state.rta.reset_for_cue(None);
+        state.dynamics.reset();
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("parametric_eq_window_rect"), None::<Rect>));
         return false;
     };
-    let Some(cue) = cue.filter(|c| c.id == target_cue_id && matches!(c.cue_type, CueType::Audio))
-    else {
+    let slot_id = target.slot_id();
+    let dyn_target = match target {
+        EqWindowTarget::Cue { cue_id, slot_id } => DynamicsTelemetryTarget::Cue { cue_id, slot_id },
+        EqWindowTarget::FxReturn { bus_id, slot_id } => {
+            DynamicsTelemetryTarget::FxReturn { bus_id, slot_id }
+        }
+    };
+    let (title_label, is_cue_target, is_rendering_audio, channel_count_hint, slot_opt) =
+        match target {
+            EqWindowTarget::Cue { cue_id, .. } => {
+                let Some(cue) =
+                    target_cue.filter(|c| c.id == cue_id && matches!(c.cue_type, CueType::Audio))
+                else {
+                    state.open_eq_window = None;
+                    state.rta.reset_for_cue(None);
+                    state.dynamics.reset();
+                    ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::new("parametric_eq_window_rect"), None::<Rect>)
+                    });
+                    return false;
+                };
+                let rendering = matches!(
+                    cue.state,
+                    CueState::Playing | CueState::FadingIn | CueState::FadingOut
+                );
+                state.rta.tick(cue_id, rendering, Instant::now());
+                let ch_hint = if cue.audio_channels == 0 {
+                    2
+                } else {
+                    cue.audio_channels
+                };
+                let label = if cue.number.trim().is_empty() {
+                    cue.name.clone()
+                } else {
+                    format!("{} · {}", cue.number, cue.name)
+                };
+                (
+                    label,
+                    true,
+                    rendering,
+                    ch_hint,
+                    cue.inserts.iter_mut().find(|s| s.id == slot_id),
+                )
+            }
+            EqWindowTarget::FxReturn { bus_id, .. } => {
+                state.rta.reset_for_cue(None);
+                let Some(bus) = target_fx_return.filter(|b| b.id == bus_id) else {
+                    state.open_eq_window = None;
+                    state.dynamics.reset();
+                    ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::new("parametric_eq_window_rect"), None::<Rect>)
+                    });
+                    return false;
+                };
+                (
+                    format!("FX Return: {}", bus.name),
+                    false,
+                    true,
+                    2,
+                    bus.inserts.iter_mut().find(|s| s.id == slot_id),
+                )
+            }
+        };
+    let Some(slot) = slot_opt else {
         state.open_eq_window = None;
         state.rta.reset_for_cue(None);
+        state.dynamics.reset();
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("parametric_eq_window_rect"), None::<Rect>));
         return false;
     };
-    let is_rendering_audio = matches!(
-        cue.state,
-        CueState::Playing | CueState::FadingIn | CueState::FadingOut
-    );
-    state
-        .rta
-        .tick(target_cue_id, is_rendering_audio, Instant::now());
-    let cue_title = if cue.number.trim().is_empty() {
-        cue.name.clone()
-    } else {
-        format!("{} · {}", cue.number, cue.name)
-    };
-    let Some(slot) = cue.inserts.iter_mut().find(|s| s.id == slot_id) else {
-        state.open_eq_window = None;
+
+    if matches!(
+        &slot.effect,
+        CueInsertEffect::Compressor(_) | CueInsertEffect::Limiter(_) | CueInsertEffect::Delay(_)
+    ) {
         state.rta.reset_for_cue(None);
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("parametric_eq_window_rect"), None::<Rect>));
+        state
+            .dynamics
+            .tick(dyn_target, is_rendering_audio, Instant::now());
+        if state.dynamics.has_visible_activity() || is_rendering_audio {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        if matches!(&slot.effect, CueInsertEffect::Delay(_)) {
+            return show_delay_effect_window(
+                ctx,
+                target,
+                &title_label,
+                is_cue_target,
+                channel_count_hint,
+                slot,
+                state,
+            );
+        }
+        return show_dynamics_effect_window(ctx, target, &title_label, slot, state);
+    }
+
+    state.dynamics.reset();
+    let CueInsertEffect::ParametricEq(eq) = &mut slot.effect else {
         return false;
     };
-    let CueInsertEffect::ParametricEq(eq) = &mut slot.effect;
     eq.normalize();
 
     let mut open = true;
     let mut changed = false;
 
-    let win_resp = egui::Window::new(format!("Parametric EQ — {cue_title}"))
-        .id(egui::Id::new(("parametric_eq_window", target_cue_id, slot_id)))
+    let win_resp = egui::Window::new(format!("Parametric EQ — {title_label}"))
+        .id(egui::Id::new(("parametric_eq_window", target)))
         .open(&mut open)
         .interactable(true)
         .resizable(true)
@@ -515,42 +1030,44 @@ pub fn show_parametric_eq_window(
                     changed = true;
                 }
 
-                ui.separator();
+                if is_cue_target {
+                    ui.separator();
 
-                let rta_bg = if state.rta.enabled {
-                    Theme::accent()
-                } else {
-                    Theme::button_bg()
-                };
-                let rta_btn = egui::Button::new(
-                    egui::RichText::new("RTA")
-                        .strong()
-                        .color(if state.rta.enabled {
-                            Theme::contrasting_text_color(rta_bg)
-                        } else {
-                            Theme::text()
-                        }),
-                )
-                .fill(rta_bg);
-                if ui
-                    .add(rta_btn)
-                    .on_hover_text("Toggle live post-EQ spectrum analyzer with peak hold")
-                    .clicked()
-                {
-                    state.rta.enabled = !state.rta.enabled;
-                    if !state.rta.enabled {
+                    let rta_bg = if state.rta.enabled {
+                        Theme::accent()
+                    } else {
+                        Theme::button_bg()
+                    };
+                    let rta_btn = egui::Button::new(
+                        egui::RichText::new("RTA")
+                            .strong()
+                            .color(if state.rta.enabled {
+                                Theme::contrasting_text_color(rta_bg)
+                            } else {
+                                Theme::text()
+                            }),
+                    )
+                    .fill(rta_bg);
+                    if ui
+                        .add(rta_btn)
+                        .on_hover_text("Toggle live post-EQ spectrum analyzer with peak hold")
+                        .clicked()
+                    {
+                        state.rta.enabled = !state.rta.enabled;
+                        if !state.rta.enabled {
+                            state.rta.clear_peaks();
+                        }
+                    }
+
+                    if state.rta.enabled
+                        && state.rta.has_visible_activity()
+                        && ui
+                            .button("Clear Peaks")
+                            .on_hover_text("Reset the RTA peak-hold line")
+                            .clicked()
+                    {
                         state.rta.clear_peaks();
                     }
-                }
-
-                if state.rta.enabled
-                    && state.rta.has_visible_activity()
-                    && ui
-                        .button("Clear Peaks")
-                        .on_hover_text("Reset the RTA peak-hold line")
-                        .clicked()
-                {
-                    state.rta.clear_peaks();
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -585,7 +1102,9 @@ pub fn show_parametric_eq_window(
             );
 
             draw_eq_grid(&painter, plot_rect);
-            draw_rta_spectrum(&painter, plot_rect, &state.rta);
+            if is_cue_target {
+                draw_rta_spectrum(&painter, plot_rect, &state.rta);
+            }
             draw_eq_curves(&painter, plot_rect, eq, state.selected_band_id, slot.bypass);
 
             // Handle plot interactions: select, drag, double-click add, right-click delete, wheel Q
@@ -823,6 +1342,8 @@ pub fn show_parametric_eq_window(
         state.open_eq_window = None;
         state.dragging_band_id = None;
         state.rta.reset_for_cue(None);
+        state.dynamics.reset();
+        state.dragging_dynamics_handle = None;
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("parametric_eq_window_rect"), None::<Rect>));
     } else {
         let eq_rect = win_resp.as_ref().map(|r| r.response.rect);
@@ -830,6 +1351,2440 @@ pub fn show_parametric_eq_window(
     }
 
     changed
+}
+
+fn comp_preset_apply(c: &mut CompressorSettings, idx: usize) {
+    let mut next = CompressorSettings::default();
+    match idx {
+        1 => {
+            // Vocal Smooth
+            next.style = CompStyle::Vocal;
+            next.threshold_db = -18.0;
+            next.ratio = 3.2;
+            next.knee_db = 10.0;
+            next.attack_ms = 8.0;
+            next.release_ms = 110.0;
+            next.auto_release = true;
+            next.sc_hpf_enabled = true;
+            next.sc_hpf_hz = 90.0;
+        }
+        2 => {
+            // Drum Punch
+            next.style = CompStyle::Punch;
+            next.threshold_db = -16.0;
+            next.ratio = 4.0;
+            next.knee_db = 3.0;
+            next.attack_ms = 18.0;
+            next.hold_ms = 12.0;
+            next.release_ms = 80.0;
+            next.lookahead_ms = 2.0;
+            next.detector = DynamicsDetectorMode::Peak;
+        }
+        3 => {
+            // Mix Bus Glue
+            next.style = CompStyle::Bus;
+            next.threshold_db = -14.0;
+            next.ratio = 2.0;
+            next.knee_db = 6.0;
+            next.attack_ms = 25.0;
+            next.release_ms = 160.0;
+            next.auto_release = true;
+            next.sc_hpf_enabled = true;
+            next.sc_hpf_hz = 60.0;
+        }
+        4 => {
+            // Opto Slow
+            next.style = CompStyle::Opto;
+            next.threshold_db = -20.0;
+            next.ratio = 2.5;
+            next.knee_db = 12.0;
+            next.attack_ms = 15.0;
+            next.release_ms = 280.0;
+        }
+        5 => {
+            // SFX Slam
+            next.style = CompStyle::Pumping;
+            next.threshold_db = -24.0;
+            next.ratio = 8.0;
+            next.knee_db = 2.0;
+            next.attack_ms = 1.0;
+            next.release_ms = 70.0;
+            next.sc_hpf_enabled = true;
+            next.sc_hpf_hz = 80.0;
+        }
+        _ => {}
+    }
+    next.normalize();
+    *c = next;
+}
+
+fn lim_preset_apply(l: &mut LimiterSettings, idx: usize) {
+    let mut next = LimiterSettings::default();
+    match idx {
+        1 => {
+            // Transparent Master
+            next.style = LimStyle::Transparent;
+            next.ceiling_db = -1.0;
+            next.input_gain_db = 3.0;
+            next.attack_ms = 0.5;
+            next.release_ms = 120.0;
+            next.lookahead_ms = 2.0;
+            next.true_peak = true;
+            next.oversampling = LimOversampling::X4;
+        }
+        2 => {
+            // Live Show Loud
+            next.style = LimStyle::Modern;
+            next.ceiling_db = -0.5;
+            next.input_gain_db = 4.0;
+            next.attack_ms = 0.4;
+            next.release_ms = 80.0;
+            next.lookahead_ms = 1.5;
+            next.true_peak = true;
+            next.oversampling = LimOversampling::X2;
+        }
+        3 => {
+            // Punchy Drums
+            next.style = LimStyle::Punchy;
+            next.ceiling_db = -1.0;
+            next.input_gain_db = 3.0;
+            next.attack_ms = 2.0;
+            next.release_ms = 65.0;
+            next.lookahead_ms = 1.5;
+            next.true_peak = true;
+            next.oversampling = LimOversampling::X2;
+        }
+        4 => {
+            // Broadcast Safe
+            next.style = LimStyle::Safe;
+            next.ceiling_db = -1.5;
+            next.input_gain_db = 2.0;
+            next.attack_ms = 0.2;
+            next.release_ms = 180.0;
+            next.lookahead_ms = 4.0;
+            next.true_peak = true;
+            next.oversampling = LimOversampling::X4;
+        }
+        _ => {}
+    }
+    next.normalize();
+    *l = next;
+}
+
+fn draw_dynamics_history_scope(
+    painter: &egui::Painter,
+    rect: Rect,
+    state: &DynamicsVisualState,
+    ceiling_db: Option<f32>,
+) {
+    painter.rect_filled(rect, 6.0, Theme::bg_dark());
+    let grid_col = Color32::from_rgba_unmultiplied(128, 136, 150, 34);
+    for db in [-48.0_f32, -36.0, -24.0, -12.0, -6.0, 0.0] {
+        let ny = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        let y = rect.bottom() - ny * rect.height();
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            Stroke::new(1.0_f32, grid_col),
+        );
+    }
+
+    if let Some(c_db) = ceiling_db {
+        let ny = ((c_db.clamp(-24.0, 0.0) + 60.0) / 60.0).clamp(0.0, 1.0);
+        let cy = rect.bottom() - ny * rect.height();
+        painter.line_segment(
+            [Pos2::new(rect.left(), cy), Pos2::new(rect.right(), cy)],
+            Stroke::new(1.1_f32, Theme::accent2().gamma_multiply(0.7)),
+        );
+    }
+
+    let n = state.history.len();
+    if n >= 2 {
+        let mut in_pts = Vec::with_capacity(n);
+        let mut out_pts = Vec::with_capacity(n);
+        let mut gr_pts = Vec::with_capacity(n);
+        let dx = rect.width() / (DYNAMICS_HISTORY_LEN.saturating_sub(1).max(1) as f32);
+        let start_x = rect.right() - ((n - 1) as f32) * dx;
+        for (i, &(in_db, out_db, gr_db)) in state.history.iter().enumerate() {
+            let x = start_x + (i as f32) * dx;
+            let yin = rect.bottom() - ((in_db + 60.0) / 60.0).clamp(0.0, 1.0) * rect.height();
+            let yout = rect.bottom() - ((out_db + 60.0) / 60.0).clamp(0.0, 1.0) * rect.height();
+            // GR line drops downward from rect.top() in 0..-30 dB scale
+            let gr_norm = ((-gr_db).clamp(0.0, 30.0) / 30.0).clamp(0.0, 1.0);
+            let ygr = rect.top() + gr_norm * rect.height();
+            in_pts.push(Pos2::new(x, yin));
+            out_pts.push(Pos2::new(x, yout));
+            gr_pts.push(Pos2::new(x, ygr));
+        }
+
+        let in_col = Color32::from_rgba_unmultiplied(150, 165, 190, 85);
+        painter.add(egui::Shape::line(in_pts, Stroke::new(1.0_f32, in_col)));
+
+        let out_col = Theme::accent();
+        for pair in out_pts.windows(2) {
+            let p0 = pair[0];
+            let p1 = pair[1];
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    p0,
+                    p1,
+                    Pos2::new(p1.x, rect.bottom()),
+                    Pos2::new(p0.x, rect.bottom()),
+                ],
+                Color32::from_rgba_unmultiplied(out_col.r(), out_col.g(), out_col.b(), 26),
+                Stroke::NONE,
+            ));
+        }
+        painter.add(egui::Shape::line(out_pts, Stroke::new(1.4_f32, out_col)));
+
+        let gr_col = Theme::meter_red();
+        for pair in gr_pts.windows(2) {
+            let p0 = pair[0];
+            let p1 = pair[1];
+            if p0.y > rect.top() + 0.5 || p1.y > rect.top() + 0.5 {
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        Pos2::new(p0.x, rect.top()),
+                        Pos2::new(p1.x, rect.top()),
+                        p1,
+                        p0,
+                    ],
+                    Color32::from_rgba_unmultiplied(gr_col.r(), gr_col.g(), gr_col.b(), 44),
+                    Stroke::NONE,
+                ));
+            }
+        }
+        painter.add(egui::Shape::line(gr_pts, Stroke::new(1.7_f32, gr_col)));
+    }
+
+    painter.text(
+        Pos2::new(rect.left() + 6.0, rect.top() + 4.0),
+        egui::Align2::LEFT_TOP,
+        "GR / Level History",
+        egui::FontId::proportional(9.5),
+        Theme::text_dim(),
+    );
+    painter.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0_f32, Theme::border()),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn show_dynamics_effect_window(
+    ctx: &egui::Context,
+    target: EqWindowTarget,
+    title_label: &str,
+    slot: &mut CueInsertSlot,
+    state: &mut CueInsertUiState,
+) -> bool {
+    let effect_title = match &slot.effect {
+        CueInsertEffect::Compressor(_) => "Compressor (Pro-C 2)",
+        CueInsertEffect::Limiter(_) => "Limiter (Pro-L 2)",
+        _ => slot.label(),
+    };
+    let mut open = true;
+    let mut changed = false;
+
+    let win_resp = egui::Window::new(format!("{effect_title} — {title_label}"))
+        .id(egui::Id::new(("dynamics_window", target)))
+        .open(&mut open)
+        .interactable(true)
+        .resizable(true)
+        .collapsible(false)
+        .default_size(Vec2::new(620.0, 465.0))
+        .min_size(Vec2::new(500.0, 390.0))
+        .show(ctx, |ui| {
+            ui.interact(
+                ui.max_rect(),
+                ui.id().with("dynamics_window_bg_blocker"),
+                Sense::click_and_drag(),
+            );
+
+            let is_limiter = matches!(&slot.effect, CueInsertEffect::Limiter(_));
+
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("dynamics_preset_combo")
+                    .selected_text("Presets")
+                    .width(115.0)
+                    .show_ui(ui, |ui| match &mut slot.effect {
+                        CueInsertEffect::Compressor(c) => {
+                            for (idx, name) in [
+                                (0usize, "Default"),
+                                (1, "Vocal Smooth"),
+                                (2, "Drum Punch"),
+                                (3, "Mix Bus Glue"),
+                                (4, "Opto Slow"),
+                                (5, "SFX Slam"),
+                            ] {
+                                if ui.selectable_label(false, name).clicked() {
+                                    comp_preset_apply(c, idx);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        CueInsertEffect::Limiter(l) => {
+                            for (idx, name) in [
+                                (0usize, "Default"),
+                                (1, "Transparent Master"),
+                                (2, "Live Show Loud"),
+                                (3, "Punchy Drums"),
+                                (4, "Broadcast Safe"),
+                            ] {
+                                if ui.selectable_label(false, name).clicked() {
+                                    lim_preset_apply(l, idx);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    });
+
+                let byp_bg = if slot.bypass {
+                    Theme::warning_text()
+                } else {
+                    Theme::button_bg()
+                };
+                let byp_btn = egui::Button::new(
+                    egui::RichText::new(if slot.bypass { "Bypassed" } else { "Bypass" }).color(
+                        if slot.bypass {
+                            Theme::contrasting_text_color(byp_bg)
+                        } else {
+                            Theme::text()
+                        },
+                    ),
+                )
+                .fill(byp_bg);
+                if ui.add(byp_btn).clicked() {
+                    slot.bypass = !slot.bypass;
+                    changed = true;
+                }
+
+                if ui.button("Reset").clicked() {
+                    match &mut slot.effect {
+                        CueInsertEffect::Compressor(c) => *c = CompressorSettings::default(),
+                        CueInsertEffect::Limiter(l) => *l = LimiterSettings::default(),
+                        CueInsertEffect::ParametricEq(_) | CueInsertEffect::Delay(_) => {}
+                    }
+                    changed = true;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("GR: {:+.1} dB", state.dynamics.gr_db))
+                            .monospace()
+                            .strong()
+                            .color(if state.dynamics.gr_db < -0.2 {
+                                Theme::accent2()
+                            } else {
+                                Theme::text_dim()
+                            }),
+                    );
+                    if is_limiter {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "TP: {:.1} dBTP",
+                                state.dynamics.out_tp_db
+                            ))
+                            .monospace()
+                            .color(
+                                if state.dynamics.out_tp_db > -0.3 {
+                                    Theme::meter_red()
+                                } else {
+                                    Theme::text_dim()
+                                },
+                            ),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "LUFS-M: {:.1}",
+                                state.dynamics.out_lufs_db
+                            ))
+                            .monospace()
+                            .color(Theme::text()),
+                        );
+                    }
+                });
+            });
+
+            ui.separator();
+
+            // Tier 1: Compact visual strip (Transfer Curve + Scrolling History Scope + Meters).
+            // Keep exact width <= available_width() - 2 so Resize never triggers per-frame growth.
+            let visual_h = 166.0;
+            let plot_w = 166.0;
+            let meters_box_w = if is_limiter { 100.0 } else { 74.0 };
+            let avail_w = ui.available_width();
+            let scope_w = (avail_w - plot_w - meters_box_w - 14.0).max(120.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (plot_rect, plot_response) =
+                    ui.allocate_exact_size(Vec2::new(plot_w, visual_h), Sense::click_and_drag());
+                let (curve_changed, need_repaint) = interact_and_draw_dynamics_curve(
+                    ui,
+                    plot_rect,
+                    &plot_response,
+                    &mut slot.effect,
+                    &mut state.dragging_dynamics_handle,
+                );
+                changed |= curve_changed;
+                if need_repaint {
+                    ctx.request_repaint();
+                }
+
+                let (scope_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(scope_w, visual_h), Sense::hover());
+                let ceiling_opt = match &slot.effect {
+                    CueInsertEffect::Limiter(l) => Some(l.ceiling_db),
+                    _ => None,
+                };
+                draw_dynamics_history_scope(
+                    &ui.painter_at(scope_rect),
+                    scope_rect,
+                    &state.dynamics,
+                    ceiling_opt,
+                );
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(meters_box_w, visual_h),
+                    egui::Layout::left_to_right(egui::Align::Min),
+                    |ui| {
+                        draw_dynamics_meters_trio(ui, &state.dynamics, visual_h, is_limiter);
+                    },
+                );
+            });
+
+            ui.separator();
+
+            // Tier 2: Compact two-column parameters sized strictly inside window width
+            egui::ScrollArea::vertical()
+                .id_salt("dynamics_params_scroll")
+                .auto_shrink([true, false])
+                .show(ui, |ui| match &mut slot.effect {
+                    CueInsertEffect::Compressor(comp) => {
+                        comp.normalize();
+                        let def = CompressorSettings::default();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Style").color(Theme::text_dim()));
+                            egui::ComboBox::from_id_salt("comp_style_combo")
+                                .selected_text(comp.style.label())
+                                .width(92.0)
+                                .show_ui(ui, |ui| {
+                                    for style in CompStyle::ALL {
+                                        if ui
+                                            .selectable_value(&mut comp.style, style, style.label())
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            ui.separator();
+                            for mode in [DynamicsDetectorMode::Rms, DynamicsDetectorMode::Peak] {
+                                if ui
+                                    .selectable_value(&mut comp.detector, mode, mode.label())
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                            ui.separator();
+                            ui.label(egui::RichText::new("Ch").color(Theme::text_dim()));
+                            for mode in [DynamicsLinkMode::Linked, DynamicsLinkMode::PerChannel] {
+                                if ui
+                                    .selectable_value(&mut comp.link, mode, mode.label())
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+
+                        ui.columns(2, |cols| {
+                            for col in cols.iter_mut() {
+                                let cw = col.available_width();
+                                col.spacing_mut().slider_width = (cw - 148.0).clamp(54.0, 120.0);
+                            }
+
+                            changed |= dynamics_param_slider(
+                                &mut cols[0],
+                                "Threshold",
+                                &mut comp.threshold_db,
+                                -60.0..=0.0,
+                                def.threshold_db,
+                                " dB",
+                                false,
+                            );
+                            changed |= dynamics_param_slider(
+                                &mut cols[0],
+                                "Ratio",
+                                &mut comp.ratio,
+                                1.0..=20.0,
+                                def.ratio,
+                                " :1",
+                                false,
+                            );
+                            changed |= dynamics_param_slider(
+                                &mut cols[0],
+                                "Knee",
+                                &mut comp.knee_db,
+                                0.0..=24.0,
+                                def.knee_db,
+                                " dB",
+                                false,
+                            );
+                            changed |= dynamics_param_slider(
+                                &mut cols[0],
+                                "Range",
+                                &mut comp.range_db,
+                                0.0..=60.0,
+                                def.range_db,
+                                " dB",
+                                false,
+                            );
+                            changed |= dynamics_param_slider(
+                                &mut cols[0],
+                                "Makeup",
+                                &mut comp.makeup_db,
+                                -12.0..=24.0,
+                                def.makeup_db,
+                                " dB",
+                                false,
+                            );
+                            let mut mix_pct = comp.mix * 100.0;
+                            if dynamics_param_slider(
+                                &mut cols[0],
+                                "Mix",
+                                &mut mix_pct,
+                                0.0..=100.0,
+                                def.mix * 100.0,
+                                "%",
+                                false,
+                            ) {
+                                comp.mix = (mix_pct / 100.0).clamp(0.0, 1.0);
+                                changed = true;
+                            }
+
+                            changed |= dynamics_param_slider(
+                                &mut cols[1],
+                                "Attack",
+                                &mut comp.attack_ms,
+                                0.05..=250.0,
+                                def.attack_ms,
+                                " ms",
+                                true,
+                            );
+                            changed |= dynamics_param_slider(
+                                &mut cols[1],
+                                "Hold",
+                                &mut comp.hold_ms,
+                                0.0..=500.0,
+                                def.hold_ms,
+                                " ms",
+                                false,
+                            );
+                            changed |= dynamics_param_slider(
+                                &mut cols[1],
+                                "Release",
+                                &mut comp.release_ms,
+                                5.0..=2500.0,
+                                def.release_ms,
+                                " ms",
+                                true,
+                            );
+                            changed |= dynamics_param_slider(
+                                &mut cols[1],
+                                "Lookahead",
+                                &mut comp.lookahead_ms,
+                                0.0..=20.0,
+                                def.lookahead_ms,
+                                " ms",
+                                false,
+                            );
+                            cols[1].horizontal_wrapped(|ui| {
+                                changed |=
+                                    ui.checkbox(&mut comp.auto_release, "Auto Rel").changed();
+                                changed |=
+                                    ui.checkbox(&mut comp.auto_makeup, "Auto Gain").changed();
+                            });
+                            cols[1].horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new("SC")
+                                        .small()
+                                        .strong()
+                                        .color(Theme::text()),
+                                );
+                                changed |= ui.checkbox(&mut comp.sc_hpf_enabled, "HPF").changed();
+                                changed |= ui.checkbox(&mut comp.sc_lpf_enabled, "LPF").changed();
+                                let aud_bg = if comp.sc_audition {
+                                    Theme::accent2()
+                                } else {
+                                    Theme::button_bg()
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Audition").small().color(
+                                                if comp.sc_audition {
+                                                    Theme::contrasting_text_color(aud_bg)
+                                                } else {
+                                                    Theme::text()
+                                                },
+                                            ),
+                                        )
+                                        .fill(aud_bg),
+                                    )
+                                    .on_hover_text(
+                                        "Listen to the filtered sidechain detector signal",
+                                    )
+                                    .clicked()
+                                {
+                                    comp.sc_audition = !comp.sc_audition;
+                                    changed = true;
+                                }
+                            });
+                            if comp.sc_hpf_enabled {
+                                changed |= dynamics_param_slider(
+                                    &mut cols[1],
+                                    "SC HPF",
+                                    &mut comp.sc_hpf_hz,
+                                    20.0..=2_000.0,
+                                    def.sc_hpf_hz,
+                                    " Hz",
+                                    true,
+                                );
+                            }
+                            if comp.sc_lpf_enabled {
+                                changed |= dynamics_param_slider(
+                                    &mut cols[1],
+                                    "SC LPF",
+                                    &mut comp.sc_lpf_hz,
+                                    1_000.0..=20_000.0,
+                                    def.sc_lpf_hz,
+                                    " Hz",
+                                    true,
+                                );
+                            }
+                        });
+                    }
+                    CueInsertEffect::Limiter(lim) => {
+                        lim.normalize();
+                        let def = LimiterSettings::default();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Style").color(Theme::text_dim()));
+                            egui::ComboBox::from_id_salt("lim_style_combo")
+                                .selected_text(lim.style.label())
+                                .width(98.0)
+                                .show_ui(ui, |ui| {
+                                    for style in LimStyle::ALL {
+                                        if ui
+                                            .selectable_value(&mut lim.style, style, style.label())
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            ui.separator();
+                            ui.label(egui::RichText::new("OS").color(Theme::text_dim()));
+                            for os in LimOversampling::ALL {
+                                if ui
+                                    .selectable_value(&mut lim.oversampling, os, os.label())
+                                    .on_hover_text("Oversampling for alias-free ceiling limiting")
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                            ui.separator();
+                            ui.label(egui::RichText::new("Ch").color(Theme::text_dim()));
+                            for mode in [DynamicsLinkMode::Linked, DynamicsLinkMode::PerChannel] {
+                                if ui
+                                    .selectable_value(&mut lim.link, mode, mode.label())
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+
+                        ui.columns(2, |cols| {
+                            for col in cols.iter_mut() {
+                                let cw = col.available_width();
+                                col.spacing_mut().slider_width = (cw - 148.0).clamp(54.0, 120.0);
+                            }
+
+                            changed |= dynamics_param_slider(
+                                &mut cols[0],
+                                "Ceiling",
+                                &mut lim.ceiling_db,
+                                -24.0..=0.0,
+                                def.ceiling_db,
+                                " dB",
+                                false,
+                            );
+                            changed |= dynamics_param_slider(
+                                &mut cols[0],
+                                "Drive",
+                                &mut lim.input_gain_db,
+                                -12.0..=24.0,
+                                def.input_gain_db,
+                                " dB",
+                                false,
+                            );
+                            changed |= dynamics_param_slider(
+                                &mut cols[0],
+                                "Lookahead",
+                                &mut lim.lookahead_ms,
+                                0.0..=10.0,
+                                def.lookahead_ms,
+                                " ms",
+                                false,
+                            );
+
+                            changed |= dynamics_param_slider(
+                                &mut cols[1],
+                                "Attack",
+                                &mut lim.attack_ms,
+                                0.05..=50.0,
+                                def.attack_ms,
+                                " ms",
+                                true,
+                            );
+                            changed |= dynamics_param_slider(
+                                &mut cols[1],
+                                "Release",
+                                &mut lim.release_ms,
+                                5.0..=1000.0,
+                                def.release_ms,
+                                " ms",
+                                true,
+                            );
+                            cols[1].horizontal_wrapped(|ui| {
+                                changed |= ui
+                                    .checkbox(&mut lim.true_peak, "True Peak (ISP)")
+                                    .on_hover_text(
+                                        "Detect and prevent 4x inter-sample overshoots (dBTP)",
+                                    )
+                                    .changed();
+                                changed |= ui.checkbox(&mut lim.soft_clip, "Soft-Clip").changed();
+                                let aud_bg = if lim.audition_delta {
+                                    Theme::accent2()
+                                } else {
+                                    Theme::button_bg()
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Audition Δ").small().color(
+                                                if lim.audition_delta {
+                                                    Theme::contrasting_text_color(aud_bg)
+                                                } else {
+                                                    Theme::text()
+                                                },
+                                            ),
+                                        )
+                                        .fill(aud_bg),
+                                    )
+                                    .on_hover_text(
+                                        "Listen only to the peaks removed by the limiter",
+                                    )
+                                    .clicked()
+                                {
+                                    lim.audition_delta = !lim.audition_delta;
+                                    changed = true;
+                                }
+                            });
+                        });
+                    }
+                    CueInsertEffect::ParametricEq(_) | CueInsertEffect::Delay(_) => {}
+                });
+        });
+
+    if !open {
+        state.open_eq_window = None;
+        state.dynamics.reset();
+        state.dragging_dynamics_handle = None;
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("parametric_eq_window_rect"), None::<Rect>));
+    } else {
+        let win_rect = win_resp.as_ref().map(|r| r.response.rect);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("parametric_eq_window_rect"), win_rect));
+    }
+
+    changed
+}
+
+fn delay_preset_apply(delay: &mut crate::cue::DelaySettings, is_cue_target: bool, preset: usize) {
+    let prev_dry = delay.dry_db;
+    let prev_wet = delay.wet_db;
+    let prev_mix = delay.mix;
+    let prev_part = delay.channel_participation.clone();
+
+    let mut next = if is_cue_target {
+        crate::cue::DelaySettings::default()
+    } else {
+        crate::cue::DelaySettings::default_for_fx_return()
+    };
+
+    match preset {
+        1 => {
+            // Slapback
+            next.time_mode = crate::cue::DelayTimeMode::Ms;
+            next.delay_ms = 95.0;
+            next.link_channels = true;
+            next.routing_mode = crate::cue::DelayRoutingMode::Parallel;
+            next.feedback = 0.18;
+            next.hpf_hz = 180.0;
+            next.lpf_hz = 4_500.0;
+        }
+        2 => {
+            // Warm Tape
+            next.time_mode = crate::cue::DelayTimeMode::Ms;
+            next.delay_ms = 380.0;
+            next.link_channels = true;
+            next.routing_mode = crate::cue::DelayRoutingMode::Parallel;
+            next.feedback = 0.48;
+            next.cross_feed = 0.12;
+            next.hpf_hz = 160.0;
+            next.lpf_hz = 3_200.0;
+            next.drive = 0.38;
+            next.mod_rate_hz = 0.55;
+            next.mod_depth_ms = 1.2;
+        }
+        3 => {
+            // Ping-Pong 1/8
+            next.time_mode = crate::cue::DelayTimeMode::BpmSync;
+            next.division = crate::cue::DelayNoteDivision::Eighth;
+            next.link_channels = true;
+            next.routing_mode = crate::cue::DelayRoutingMode::PingPong;
+            next.feedback = 0.42;
+            next.cross_feed = 0.15;
+            next.hpf_hz = 140.0;
+            next.lpf_hz = 7_500.0;
+        }
+        4 => {
+            // Dotted 1/8
+            next.time_mode = crate::cue::DelayTimeMode::BpmSync;
+            next.division = crate::cue::DelayNoteDivision::EighthDotted;
+            next.link_channels = false;
+            next.secondary_division = crate::cue::DelayNoteDivision::Quarter;
+            next.routing_mode = crate::cue::DelayRoutingMode::PingPong;
+            next.feedback = 0.40;
+            next.hpf_hz = 120.0;
+            next.lpf_hz = 6_800.0;
+        }
+        5 => {
+            // Wide 1/4
+            next.time_mode = crate::cue::DelayTimeMode::Ms;
+            next.delay_ms = 320.0;
+            next.link_channels = true;
+            next.spread_ms = 35.0;
+            next.routing_mode = crate::cue::DelayRoutingMode::Parallel;
+            next.feedback = 0.36;
+            next.hpf_hz = 100.0;
+            next.lpf_hz = 8_500.0;
+            next.mod_rate_hz = 0.8;
+            next.mod_depth_ms = 2.0;
+        }
+        _ => {}
+    }
+
+    if preset != 0 {
+        if is_cue_target {
+            next.dry_db = prev_dry;
+            next.wet_db = prev_wet;
+            next.mix = prev_mix;
+        }
+        next.channel_participation = prev_part;
+    }
+    next.normalize();
+    *delay = next;
+}
+
+fn show_delay_effect_window(
+    ctx: &egui::Context,
+    target: EqWindowTarget,
+    title_label: &str,
+    is_cue_target: bool,
+    channel_count_hint: usize,
+    slot: &mut CueInsertSlot,
+    state: &mut CueInsertUiState,
+) -> bool {
+    let CueInsertEffect::Delay(delay) = &mut slot.effect else {
+        return false;
+    };
+    delay.normalize();
+
+    let mut open = true;
+    let mut changed = false;
+
+    let win_resp = egui::Window::new(format!("Delay — {title_label}"))
+        .id(egui::Id::new(("parametric_eq_window", target)))
+        .open(&mut open)
+        .interactable(true)
+        .resizable(true)
+        .collapsible(false)
+        .default_size(Vec2::new(760.0, 515.0))
+        .min_size(Vec2::new(620.0, 440.0))
+        .show(ctx, |ui| {
+            ui.interact(
+                ui.max_rect(),
+                ui.id().with("delay_window_bg_blocker"),
+                Sense::click_and_drag(),
+            );
+
+            // Top bar: Presets, Kill Dry, Bypass, Reset, Live Timing Readout
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("delay_preset_combo")
+                    .selected_text("Presets")
+                    .width(105.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in [
+                            (0usize, "Default"),
+                            (1, "Slapback"),
+                            (2, "Warm Tape"),
+                            (3, "Ping-Pong 1/8"),
+                            (4, "Dotted 1/8"),
+                            (5, "Wide 1/4"),
+                        ] {
+                            if ui.selectable_label(false, name).clicked() {
+                                delay_preset_apply(delay, is_cue_target, idx);
+                                changed = true;
+                            }
+                        }
+                    });
+
+                let kill_dry = delay.dry_db <= -59.5;
+                let kd_bg = if kill_dry {
+                    Theme::accent2()
+                } else {
+                    Theme::button_bg()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("Kill Dry").color(if kill_dry {
+                            Theme::contrasting_text_color(kd_bg)
+                        } else {
+                            Theme::text()
+                        }))
+                        .fill(kd_bg),
+                    )
+                    .on_hover_text("Mute Dry path (-60 dB) for wet-only Delay / FX Return output")
+                    .clicked()
+                {
+                    delay.dry_db = if kill_dry { 0.0 } else { -60.0 };
+                    changed = true;
+                }
+
+                let byp_bg = if slot.bypass {
+                    Theme::warning_text()
+                } else {
+                    Theme::button_bg()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(if slot.bypass { "Bypassed" } else { "Bypass" })
+                                .color(if slot.bypass {
+                                    Theme::contrasting_text_color(byp_bg)
+                                } else {
+                                    Theme::text()
+                                }),
+                        )
+                        .fill(byp_bg),
+                    )
+                    .clicked()
+                {
+                    slot.bypass = !slot.bypass;
+                    changed = true;
+                }
+
+                if ui.button("Reset").clicked() {
+                    *delay = if is_cue_target {
+                        crate::cue::DelaySettings::default()
+                    } else {
+                        crate::cue::DelaySettings::default_for_fx_return()
+                    };
+                    changed = true;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let eff_a = delay.effective_primary_ms();
+                    let readout = if delay.link_channels {
+                        format!("{eff_a:.1} ms · FB {:.0}%", delay.feedback * 100.0)
+                    } else {
+                        let eff_b = delay.effective_secondary_ms();
+                        format!(
+                            "A {eff_a:.0}ms / B {eff_b:.0}ms · FB {:.0}%",
+                            delay.feedback * 100.0
+                        )
+                    };
+                    ui.label(
+                        egui::RichText::new(readout)
+                            .monospace()
+                            .strong()
+                            .color(Theme::accent()),
+                    );
+                });
+            });
+
+            ui.add_space(6.0);
+
+            // Interactive Timeless 3 Display (Echo Timeline + Feedback HPF/LPF Curve) + Live Meters
+            let canvas_height = 224.0_f32;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let meter_reserve = 62.0_f32;
+                let graph_w = (ui.available_width() - meter_reserve).max(240.0);
+                let (rect, response) = ui.allocate_exact_size(
+                    Vec2::new(graph_w, canvas_height),
+                    Sense::click_and_drag(),
+                );
+                let (c, _) = interact_and_draw_delay_display(
+                    ui,
+                    rect,
+                    &response,
+                    delay,
+                    slot.bypass,
+                    &mut state.dragging_delay_handle,
+                );
+                changed |= c;
+
+                let meter_h = (canvas_height - 18.0).max(80.0);
+                draw_level_meter_bar(ui, "IN", state.dynamics.input_peak_db, false, meter_h);
+                draw_level_meter_bar(ui, "OUT", state.dynamics.output_peak_db, false, meter_h);
+            });
+
+            ui.add_space(8.0);
+
+            // 3 Parameter Columns: Time & Sync | Feedback, Filter & Mod | Output Mix & Native Channels
+            let defaults = if is_cue_target {
+                crate::cue::DelaySettings::default()
+            } else {
+                crate::cue::DelaySettings::default_for_fx_return()
+            };
+            ui.columns(3, |cols| {
+                // Column 1: Time & BPM Sync
+                cols[0].vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Time & Sync")
+                            .strong()
+                            .color(Theme::text()),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(
+                                delay.time_mode == crate::cue::DelayTimeMode::Ms,
+                                "ms",
+                            )
+                            .clicked()
+                        {
+                            delay.time_mode = crate::cue::DelayTimeMode::Ms;
+                            changed = true;
+                        }
+                        if ui
+                            .selectable_label(
+                                delay.time_mode == crate::cue::DelayTimeMode::BpmSync,
+                                "BPM Sync",
+                            )
+                            .clicked()
+                        {
+                            delay.time_mode = crate::cue::DelayTimeMode::BpmSync;
+                            changed = true;
+                        }
+                        ui.separator();
+                        if ui.checkbox(&mut delay.link_channels, "Link").changed() {
+                            changed = true;
+                        }
+                    });
+
+                    match delay.time_mode {
+                        crate::cue::DelayTimeMode::Ms => {
+                            changed |= dynamics_param_slider(
+                                ui,
+                                if delay.link_channels {
+                                    "Delay"
+                                } else {
+                                    "Ch A Delay"
+                                },
+                                &mut delay.delay_ms,
+                                crate::cue::MIN_DELAY_MS..=crate::cue::MAX_DELAY_MS,
+                                defaults.delay_ms,
+                                " ms",
+                                true,
+                            );
+                            if !delay.link_channels {
+                                changed |= dynamics_param_slider(
+                                    ui,
+                                    "Ch B Delay",
+                                    &mut delay.secondary_delay_ms,
+                                    crate::cue::MIN_DELAY_MS..=crate::cue::MAX_DELAY_MS,
+                                    defaults.secondary_delay_ms,
+                                    " ms",
+                                    true,
+                                );
+                            }
+                        }
+                        crate::cue::DelayTimeMode::BpmSync => {
+                            ui.horizontal(|ui| {
+                                changed |= dynamics_param_slider(
+                                    ui,
+                                    "BPM",
+                                    &mut delay.bpm,
+                                    20.0..=300.0,
+                                    defaults.bpm,
+                                    "",
+                                    false,
+                                );
+                                if ui
+                                    .button("Tap")
+                                    .on_hover_text("Click repeatedly in tempo to set BPM")
+                                    .clicked()
+                                {
+                                    let now = Instant::now();
+                                    state.delay_tap_times.retain(|t| {
+                                        now.saturating_duration_since(*t)
+                                            <= Duration::from_millis(2500)
+                                    });
+                                    state.delay_tap_times.push(now);
+                                    if state.delay_tap_times.len() > 6 {
+                                        let drain = state.delay_tap_times.len() - 6;
+                                        state.delay_tap_times.drain(..drain);
+                                    }
+                                    if state.delay_tap_times.len() >= 2 {
+                                        let first = state.delay_tap_times[0];
+                                        let last = *state.delay_tap_times.last().unwrap();
+                                        let span =
+                                            last.saturating_duration_since(first).as_secs_f32();
+                                        let intervals = (state.delay_tap_times.len() - 1) as f32;
+                                        if span > 0.05 {
+                                            let bpm = (60.0 * intervals / span).clamp(20.0, 300.0);
+                                            delay.bpm = (bpm * 2.0).round() * 0.5;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [74.0, 20.0],
+                                    egui::Label::new(
+                                        egui::RichText::new(if delay.link_channels {
+                                            "Division"
+                                        } else {
+                                            "Ch A Div"
+                                        })
+                                        .color(Theme::text_dim()),
+                                    ),
+                                );
+                                egui::ComboBox::from_id_salt("delay_div_a")
+                                    .selected_text(delay.division.label())
+                                    .width(86.0)
+                                    .show_ui(ui, |ui| {
+                                        for div in crate::cue::DelayNoteDivision::ALL {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut delay.division,
+                                                    div,
+                                                    div.label(),
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:.0} ms",
+                                        delay.effective_primary_ms()
+                                    ))
+                                    .small()
+                                    .color(Theme::text_dim()),
+                                );
+                            });
+
+                            if !delay.link_channels {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [74.0, 20.0],
+                                        egui::Label::new(
+                                            egui::RichText::new("Ch B Div")
+                                                .color(Theme::text_dim()),
+                                        ),
+                                    );
+                                    egui::ComboBox::from_id_salt("delay_div_b")
+                                        .selected_text(delay.secondary_division.label())
+                                        .width(86.0)
+                                        .show_ui(ui, |ui| {
+                                            for div in crate::cue::DelayNoteDivision::ALL {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut delay.secondary_division,
+                                                        div,
+                                                        div.label(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{:.0} ms",
+                                            delay.effective_secondary_ms()
+                                        ))
+                                        .small()
+                                        .color(Theme::text_dim()),
+                                    );
+                                });
+                            }
+                        }
+                    }
+
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Spread",
+                        &mut delay.spread_ms,
+                        0.0..=250.0,
+                        defaults.spread_ms,
+                        " ms",
+                        false,
+                    );
+                });
+
+                // Column 2: Feedback, Filters & Tape Modulation
+                cols[1].vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Feedback & Tone")
+                            .strong()
+                            .color(Theme::text()),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Routing").color(Theme::text_dim()));
+                        if ui
+                            .selectable_label(
+                                delay.routing_mode == crate::cue::DelayRoutingMode::Parallel,
+                                crate::cue::DelayRoutingMode::Parallel.label(),
+                            )
+                            .clicked()
+                        {
+                            delay.routing_mode = crate::cue::DelayRoutingMode::Parallel;
+                            changed = true;
+                        }
+                        if ui
+                            .selectable_label(
+                                delay.routing_mode == crate::cue::DelayRoutingMode::PingPong,
+                                crate::cue::DelayRoutingMode::PingPong.label(),
+                            )
+                            .clicked()
+                        {
+                            delay.routing_mode = crate::cue::DelayRoutingMode::PingPong;
+                            changed = true;
+                        }
+                    });
+
+                    let mut fb_pct = delay.feedback * 100.0;
+                    if dynamics_param_slider(
+                        ui,
+                        "Feedback",
+                        &mut fb_pct,
+                        0.0..=98.0,
+                        defaults.feedback * 100.0,
+                        "%",
+                        false,
+                    ) {
+                        delay.feedback = (fb_pct / 100.0).clamp(0.0, 0.98);
+                        changed = true;
+                    }
+
+                    let mut cf_pct = delay.cross_feed * 100.0;
+                    if dynamics_param_slider(
+                        ui,
+                        "Cross-Feed",
+                        &mut cf_pct,
+                        -100.0..=100.0,
+                        defaults.cross_feed * 100.0,
+                        "%",
+                        false,
+                    ) {
+                        delay.cross_feed = (cf_pct / 100.0).clamp(-1.0, 1.0);
+                        changed = true;
+                    }
+
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "HPF",
+                        &mut delay.hpf_hz,
+                        20.0..=2_000.0,
+                        defaults.hpf_hz,
+                        " Hz",
+                        true,
+                    );
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "LPF",
+                        &mut delay.lpf_hz,
+                        200.0..=20_000.0,
+                        defaults.lpf_hz,
+                        " Hz",
+                        true,
+                    );
+
+                    let mut drive_pct = delay.drive * 100.0;
+                    if dynamics_param_slider(
+                        ui,
+                        "Drive",
+                        &mut drive_pct,
+                        0.0..=100.0,
+                        defaults.drive * 100.0,
+                        "%",
+                        false,
+                    ) {
+                        delay.drive = (drive_pct / 100.0).clamp(0.0, 1.0);
+                        changed = true;
+                    }
+
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Mod Rate",
+                        &mut delay.mod_rate_hz,
+                        0.05..=8.0,
+                        defaults.mod_rate_hz,
+                        " Hz",
+                        true,
+                    );
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Mod Depth",
+                        &mut delay.mod_depth_ms,
+                        0.0..=15.0,
+                        defaults.mod_depth_ms,
+                        " ms",
+                        false,
+                    );
+                });
+
+                // Column 3: Output Stage (Dry / Wet / Mix) & Native Channel Participation
+                cols[2].vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Output & Channels")
+                            .strong()
+                            .color(Theme::text()),
+                    );
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Dry",
+                        &mut delay.dry_db,
+                        -60.0..=12.0,
+                        defaults.dry_db,
+                        " dB",
+                        false,
+                    );
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Wet",
+                        &mut delay.wet_db,
+                        -60.0..=12.0,
+                        defaults.wet_db,
+                        " dB",
+                        false,
+                    );
+                    let mut mix_pct = delay.mix * 100.0;
+                    if dynamics_param_slider(
+                        ui,
+                        "Mix",
+                        &mut mix_pct,
+                        0.0..=100.0,
+                        defaults.mix * 100.0,
+                        "%",
+                        false,
+                    ) {
+                        delay.mix = (mix_pct / 100.0).clamp(0.0, 1.0);
+                        changed = true;
+                    }
+
+                    ui.add_space(4.0);
+                    let ch_total = channel_count_hint
+                        .max(delay.channel_participation.len())
+                        .clamp(1, crate::cue::MAX_SPATIAL_PARTICIPATION_CHANNELS);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Channels")
+                                .small()
+                                .color(Theme::text_dim()),
+                        );
+                        if ui
+                            .small_button("All")
+                            .on_hover_text("Enable Delay processing on every channel")
+                            .clicked()
+                        {
+                            delay.channel_participation.clear();
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for ch in 0..ch_total {
+                            let active = delay.channel_weight(ch) > 0.5;
+                            let bg = if active {
+                                Theme::accent()
+                            } else {
+                                Theme::button_bg()
+                            };
+                            let txt_col = if active {
+                                Theme::contrasting_text_color(bg)
+                            } else {
+                                Theme::text_dim()
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(format!("Ch {}", ch + 1))
+                                            .small()
+                                            .color(txt_col),
+                                    )
+                                    .fill(bg),
+                                )
+                                .on_hover_text(if active {
+                                    "Active in Delay (click to leave dry)"
+                                } else {
+                                    "Bypassed from Delay (click to include)"
+                                })
+                                .clicked()
+                            {
+                                if delay.channel_participation.len() <= ch {
+                                    delay.channel_participation.resize(ch + 1, 1.0);
+                                }
+                                delay.channel_participation[ch] = if active { 0.0 } else { 1.0 };
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+            });
+            delay.normalize();
+        });
+
+    if !open {
+        state.open_eq_window = None;
+        state.dynamics.reset();
+        state.dragging_delay_handle = None;
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("parametric_eq_window_rect"), None::<Rect>));
+    } else {
+        let win_rect = win_resp.as_ref().map(|r| r.response.rect);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("parametric_eq_window_rect"), win_rect));
+    }
+
+    changed
+}
+
+#[inline]
+fn delay_ms_to_x(ms: f32, rect: Rect) -> f32 {
+    let norm = ((ms.clamp(crate::cue::MIN_DELAY_MS, crate::cue::MAX_DELAY_MS)
+        - crate::cue::MIN_DELAY_MS)
+        / (crate::cue::MAX_DELAY_MS - crate::cue::MIN_DELAY_MS))
+        .clamp(0.0, 1.0)
+        .sqrt();
+    rect.left() + 10.0 + norm * (rect.width() - 20.0).max(1.0)
+}
+
+#[inline]
+fn x_to_delay_ms(x: f32, rect: Rect) -> f32 {
+    let w = (rect.width() - 20.0).max(1.0);
+    let t = ((x - (rect.left() + 10.0)) / w).clamp(0.0, 1.0);
+    (crate::cue::MIN_DELAY_MS + t * t * (crate::cue::MAX_DELAY_MS - crate::cue::MIN_DELAY_MS))
+        .clamp(crate::cue::MIN_DELAY_MS, crate::cue::MAX_DELAY_MS)
+}
+
+#[inline]
+fn feedback_to_y(fb: f32, rect: Rect) -> f32 {
+    let pad = 12.0_f32;
+    let h = (rect.height() - 2.0 * pad).max(1.0);
+    let t = (fb.clamp(0.0, 0.98) / 0.98).clamp(0.0, 1.0);
+    rect.bottom() - pad - t * h
+}
+
+#[inline]
+fn y_to_feedback(y: f32, rect: Rect) -> f32 {
+    let pad = 12.0_f32;
+    let h = (rect.height() - 2.0 * pad).max(1.0);
+    let t = ((rect.bottom() - pad - y) / h).clamp(0.0, 1.0);
+    (t * 0.98).clamp(0.0, 0.98)
+}
+
+#[inline]
+fn delay_filter_db_to_y(db: f32, rect: Rect) -> f32 {
+    let norm = ((db.clamp(-24.0, 6.0) + 24.0) / 30.0).clamp(0.0, 1.0);
+    rect.bottom() - 4.0 - norm * (rect.height() - 8.0).max(1.0)
+}
+
+fn nearest_division_for_ms(bpm: f32, target_ms: f32) -> crate::cue::DelayNoteDivision {
+    let beat_ms = 60_000.0 / bpm.clamp(20.0, 300.0);
+    let mut best = crate::cue::DelayNoteDivision::Quarter;
+    let mut best_dist = f32::MAX;
+    for div in crate::cue::DelayNoteDivision::ALL {
+        let div_ms =
+            (beat_ms * div.beats()).clamp(crate::cue::MIN_DELAY_MS, crate::cue::MAX_DELAY_MS);
+        let d = (div_ms - target_ms).abs();
+        if d < best_dist {
+            best_dist = d;
+            best = div;
+        }
+    }
+    best
+}
+
+fn biquad_magnitude_db(coeffs: [f64; 5], sr: f64, freq_hz: f64) -> f32 {
+    let w = std::f64::consts::TAU * freq_hz.clamp(10.0, 0.48 * sr) / sr;
+    let (sin_w, cos_w) = w.sin_cos();
+    let (sin_2w, cos_2w) = (2.0 * w).sin_cos();
+    let [b0, b1, b2, a1, a2] = coeffs;
+    let num_re = b0 + b1 * cos_w + b2 * cos_2w;
+    let num_im = -b1 * sin_w - b2 * sin_2w;
+    let den_re = 1.0 + a1 * cos_w + a2 * cos_2w;
+    let den_im = -a1 * sin_w - a2 * sin_2w;
+    let mag_sq =
+        (num_re * num_re + num_im * num_im) / (den_re * den_re + den_im * den_im).max(1e-30);
+    (10.0 * mag_sq.max(1e-24).log10()) as f32
+}
+
+fn interact_and_draw_delay_display(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    response: &egui::Response,
+    delay: &mut crate::cue::DelaySettings,
+    bypassed: bool,
+    dragging_handle: &mut Option<DelayDragHandle>,
+) -> (bool, bool) {
+    let mut changed = false;
+    let tap_rect = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.top() + 140.0));
+    let filter_rect = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 144.0), rect.max);
+
+    let handle_positions = |d: &crate::cue::DelaySettings| -> (Pos2, Option<Pos2>, Pos2, Pos2) {
+        let p_ms = d.effective_primary_ms();
+        let p_pos = Pos2::new(
+            delay_ms_to_x(p_ms, tap_rect),
+            feedback_to_y(d.feedback, tap_rect),
+        );
+        let s_pos = if d.link_channels {
+            None
+        } else {
+            let s_ms = d.effective_secondary_ms();
+            Some(Pos2::new(
+                delay_ms_to_x(s_ms, tap_rect),
+                feedback_to_y(d.feedback, tap_rect)
+                    .clamp(tap_rect.top() + 12.0, tap_rect.bottom() - 12.0),
+            ))
+        };
+        let hpf_pos = Pos2::new(
+            freq_to_x(d.hpf_hz, filter_rect),
+            delay_filter_db_to_y(-3.0, filter_rect),
+        );
+        let lpf_pos = Pos2::new(
+            freq_to_x(d.lpf_hz, filter_rect),
+            delay_filter_db_to_y(-3.0, filter_rect),
+        );
+        (p_pos, s_pos, hpf_pos, lpf_pos)
+    };
+
+    let hit_test = |pos: Pos2, d: &crate::cue::DelaySettings| -> Option<DelayDragHandle> {
+        const R: f32 = 12.0;
+        let (p_pos, s_pos, hpf_pos, lpf_pos) = handle_positions(d);
+        if let Some(sp) = s_pos {
+            if sp.distance(pos) <= R {
+                return Some(DelayDragHandle::SecondaryTap);
+            }
+        }
+        if p_pos.distance(pos) <= R {
+            return Some(DelayDragHandle::PrimaryTap);
+        }
+        if hpf_pos.distance(pos) <= R {
+            return Some(DelayDragHandle::Hpf);
+        }
+        if lpf_pos.distance(pos) <= R {
+            return Some(DelayDragHandle::Lpf);
+        }
+        None
+    };
+
+    let pointer_pos = response
+        .interact_pointer_pos()
+        .or_else(|| response.hover_pos());
+    let hovered = if dragging_handle.is_none() {
+        pointer_pos.and_then(|p| hit_test(p, delay))
+    } else {
+        *dragging_handle
+    };
+
+    if response.double_clicked() {
+        if let Some(pos) = pointer_pos {
+            match hit_test(pos, delay) {
+                Some(DelayDragHandle::PrimaryTap) => {
+                    delay.delay_ms = 360.0;
+                    delay.division = crate::cue::DelayNoteDivision::Quarter;
+                    delay.feedback = 0.35;
+                    changed = true;
+                }
+                Some(DelayDragHandle::SecondaryTap) => {
+                    delay.secondary_delay_ms = 240.0;
+                    delay.secondary_division = crate::cue::DelayNoteDivision::EighthDotted;
+                    delay.feedback = 0.35;
+                    changed = true;
+                }
+                Some(DelayDragHandle::Hpf) => {
+                    delay.hpf_hz = 120.0;
+                    changed = true;
+                }
+                Some(DelayDragHandle::Lpf) => {
+                    delay.lpf_hz = 6_500.0;
+                    changed = true;
+                }
+                None => {}
+            }
+        }
+    }
+
+    if response.drag_started() {
+        *dragging_handle = pointer_pos.and_then(|p| hit_test(p, delay));
+    }
+    if response.dragged() {
+        if let (Some(handle), Some(pos)) = (*dragging_handle, pointer_pos) {
+            match handle {
+                DelayDragHandle::PrimaryTap => {
+                    let ms = x_to_delay_ms(pos.x, tap_rect);
+                    match delay.time_mode {
+                        crate::cue::DelayTimeMode::Ms => delay.delay_ms = ms,
+                        crate::cue::DelayTimeMode::BpmSync => {
+                            delay.division = nearest_division_for_ms(delay.bpm, ms);
+                        }
+                    }
+                    delay.feedback = y_to_feedback(pos.y, tap_rect);
+                    changed = true;
+                }
+                DelayDragHandle::SecondaryTap => {
+                    let ms = x_to_delay_ms(pos.x, tap_rect);
+                    match delay.time_mode {
+                        crate::cue::DelayTimeMode::Ms => delay.secondary_delay_ms = ms,
+                        crate::cue::DelayTimeMode::BpmSync => {
+                            delay.secondary_division = nearest_division_for_ms(delay.bpm, ms);
+                        }
+                    }
+                    delay.feedback = y_to_feedback(pos.y, tap_rect);
+                    changed = true;
+                }
+                DelayDragHandle::Hpf => {
+                    let freq = x_to_freq(pos.x, filter_rect);
+                    delay.hpf_hz = freq.clamp(20.0, (delay.lpf_hz * 0.9).min(2_000.0));
+                    changed = true;
+                }
+                DelayDragHandle::Lpf => {
+                    let freq = x_to_freq(pos.x, filter_rect);
+                    delay.lpf_hz = freq.clamp((delay.hpf_hz / 0.9).max(200.0), 20_000.0);
+                    changed = true;
+                }
+            }
+        }
+    }
+    if response.drag_stopped() {
+        *dragging_handle = None;
+    }
+
+    delay.normalize();
+
+    if dragging_handle.is_some() || hovered.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, Theme::bg_dark());
+
+    // Time grid in top echo pane
+    let grid_col = Color32::from_rgba_unmultiplied(128, 136, 150, 36);
+    let label_col = Theme::text_dim();
+    for (ms, label) in [
+        (50.0, "50ms"),
+        (250.0, "250"),
+        (500.0, "500"),
+        (1_000.0, "1s"),
+        (2_000.0, "2s"),
+        (3_000.0, "3s"),
+        (4_000.0, "4s"),
+    ] {
+        let x = delay_ms_to_x(ms, tap_rect);
+        painter.line_segment(
+            [
+                Pos2::new(x, tap_rect.top()),
+                Pos2::new(x, tap_rect.bottom()),
+            ],
+            Stroke::new(1.0_f32, grid_col),
+        );
+        painter.text(
+            Pos2::new(x + 2.0, tap_rect.top() + 3.0),
+            egui::Align2::LEFT_TOP,
+            label,
+            egui::FontId::proportional(9.5),
+            label_col,
+        );
+    }
+
+    // Draw echoing tap decay bars
+    let p_ms = delay.effective_primary_ms();
+    let s_ms = delay.effective_secondary_ms() + delay.spread_ms;
+    let bar_base_y = tap_rect.bottom() - 4.0;
+    let max_bar_h = (tap_rect.height() - 18.0).max(20.0);
+    let bar_primary_col = if bypassed {
+        Theme::text_dim()
+    } else {
+        Theme::accent()
+    };
+    let bar_sec_col = if bypassed {
+        Theme::text_dim()
+    } else {
+        Theme::accent2()
+    };
+
+    for k in 1..=14usize {
+        let amp = if k == 1 {
+            1.0_f32
+        } else {
+            delay.feedback.powi((k - 1) as i32)
+        };
+        if amp < 0.015 {
+            break;
+        }
+        let h = (amp * max_bar_h).max(2.0);
+        let t_a = p_ms * k as f32;
+        if t_a <= crate::cue::MAX_DELAY_MS {
+            let x = delay_ms_to_x(t_a, tap_rect);
+            let alpha = ((0.30 + 0.65 * amp) * 255.0) as u8;
+            let col = Color32::from_rgba_unmultiplied(
+                bar_primary_col.r(),
+                bar_primary_col.g(),
+                bar_primary_col.b(),
+                alpha,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(x - 2.0, bar_base_y - h),
+                    Pos2::new(x + 2.0, bar_base_y),
+                ),
+                1.5,
+                col,
+            );
+        }
+
+        if !delay.link_channels || delay.spread_ms > 1.0 {
+            let t_b = if delay.link_channels {
+                (p_ms + delay.spread_ms) * k as f32
+            } else {
+                s_ms * k as f32
+            };
+            if t_b <= crate::cue::MAX_DELAY_MS {
+                let x = delay_ms_to_x(t_b, tap_rect);
+                let alpha = ((0.25 + 0.55 * amp) * 255.0) as u8;
+                let col = Color32::from_rgba_unmultiplied(
+                    bar_sec_col.r(),
+                    bar_sec_col.g(),
+                    bar_sec_col.b(),
+                    alpha,
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(x - 1.5, bar_base_y - h * 0.92),
+                        Pos2::new(x + 1.5, bar_base_y),
+                    ),
+                    1.5,
+                    col,
+                );
+            }
+        }
+    }
+
+    // Divider line between Echo Timeline & Feedback Filter pane
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + 4.0, tap_rect.bottom() + 2.0),
+            Pos2::new(rect.right() - 4.0, tap_rect.bottom() + 2.0),
+        ],
+        Stroke::new(1.0_f32, Theme::border()),
+    );
+
+    // Feedback Filter frequency curve in lower pane
+    let sr = 48_000.0_f64;
+    let hpf_c = crate::cue::biquad_coefficients_f64(
+        EqFilterType::Hpf,
+        sr,
+        f64::from(delay.hpf_hz),
+        0.0,
+        std::f64::consts::FRAC_1_SQRT_2,
+    );
+    let lpf_c = crate::cue::biquad_coefficients_f64(
+        EqFilterType::Lpf,
+        sr,
+        f64::from(delay.lpf_hz),
+        0.0,
+        std::f64::consts::FRAC_1_SQRT_2,
+    );
+    let zero_y = delay_filter_db_to_y(0.0, filter_rect);
+    let bottom_y = filter_rect.bottom() - 3.0;
+    painter.line_segment(
+        [
+            Pos2::new(filter_rect.left(), zero_y),
+            Pos2::new(filter_rect.right(), zero_y),
+        ],
+        Stroke::new(1.0_f32, grid_col),
+    );
+    for (f, lbl) in [(100.0, "100"), (1_000.0, "1k"), (10_000.0, "10k")] {
+        let fx = freq_to_x(f, filter_rect);
+        painter.text(
+            Pos2::new(fx + 2.0, filter_rect.bottom() - 2.0),
+            egui::Align2::LEFT_BOTTOM,
+            lbl,
+            egui::FontId::proportional(9.0),
+            label_col,
+        );
+    }
+
+    let steps = 140usize;
+    let mut filter_pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let x = filter_rect.left() + (i as f32 / steps as f32) * filter_rect.width();
+        let f = x_to_freq(x, filter_rect);
+        let db = (biquad_magnitude_db(hpf_c, sr, f64::from(f))
+            + biquad_magnitude_db(lpf_c, sr, f64::from(f)))
+        .clamp(-24.0, 6.0);
+        filter_pts.push(Pos2::new(x, delay_filter_db_to_y(db, filter_rect)));
+    }
+    let fill_col = Color32::from_rgba_unmultiplied(
+        bar_primary_col.r(),
+        bar_primary_col.g(),
+        bar_primary_col.b(),
+        if bypassed { 18 } else { 32 },
+    );
+    for pair in filter_pts.windows(2) {
+        let p0 = pair[0];
+        let p1 = pair[1];
+        painter.add(egui::Shape::convex_polygon(
+            vec![p0, p1, Pos2::new(p1.x, bottom_y), Pos2::new(p0.x, bottom_y)],
+            fill_col,
+            Stroke::NONE,
+        ));
+    }
+    painter.add(egui::Shape::line(
+        filter_pts,
+        Stroke::new(1.6_f32, bar_primary_col),
+    ));
+
+    // Draw draggable handles
+    let (p_pos, s_pos, hpf_pos, lpf_pos) = handle_positions(delay);
+    let active_h = (*dragging_handle).or(hovered);
+
+    let draw_knob = |pos: Pos2, col: Color32, is_active: bool, text: &str| {
+        let r = if is_active { 7.5 } else { 5.5 };
+        painter.circle_filled(pos, r, col);
+        if is_active {
+            painter.circle_stroke(pos, r + 2.0, Stroke::new(1.2_f32, Theme::text()));
+        }
+        painter.text(
+            pos,
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(8.5),
+            Theme::contrasting_text_color(col),
+        );
+    };
+
+    draw_knob(
+        p_pos,
+        bar_primary_col,
+        active_h == Some(DelayDragHandle::PrimaryTap),
+        "A",
+    );
+    if let Some(sp) = s_pos {
+        draw_knob(
+            sp,
+            bar_sec_col,
+            active_h == Some(DelayDragHandle::SecondaryTap),
+            "B",
+        );
+    }
+    draw_knob(
+        hpf_pos,
+        Theme::meter_yellow(),
+        active_h == Some(DelayDragHandle::Hpf),
+        "H",
+    );
+    draw_knob(
+        lpf_pos,
+        Theme::meter_yellow(),
+        active_h == Some(DelayDragHandle::Lpf),
+        "L",
+    );
+
+    if let Some(h) = active_h {
+        let badge = match h {
+            DelayDragHandle::PrimaryTap => format!(
+                "Delay A: {:.0} ms · Feedback: {:.0}%",
+                delay.effective_primary_ms(),
+                delay.feedback * 100.0
+            ),
+            DelayDragHandle::SecondaryTap => format!(
+                "Delay B: {:.0} ms · Feedback: {:.0}%",
+                delay.effective_secondary_ms(),
+                delay.feedback * 100.0
+            ),
+            DelayDragHandle::Hpf => format!("Feedback HPF: {:.0} Hz", delay.hpf_hz),
+            DelayDragHandle::Lpf => format!("Feedback LPF: {:.0} Hz", delay.lpf_hz),
+        };
+        painter.text(
+            Pos2::new(rect.left() + 8.0, tap_rect.bottom() - 16.0),
+            egui::Align2::LEFT_TOP,
+            badge,
+            egui::FontId::proportional(10.0),
+            Theme::text(),
+        );
+    }
+
+    painter.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0_f32, Theme::border()),
+        egui::StrokeKind::Inside,
+    );
+
+    (changed, changed)
+}
+
+fn dynamics_param_slider(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    default_val: f32,
+    suffix: &str,
+    logarithmic: bool,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let lbl_resp = ui.add_sized(
+            [74.0, 20.0],
+            egui::Label::new(egui::RichText::new(label).color(Theme::text_dim()))
+                .sense(Sense::click()),
+        );
+        let mut slider = egui::Slider::new(value, range).suffix(suffix);
+        if logarithmic {
+            slider = slider.logarithmic(true);
+        }
+        let mut slider_resp = ui.add(slider);
+        changed |= slider_resp.changed();
+
+        // egui's slider rail uses Sense::drag(), so slider_resp.double_clicked() only fires on
+        // the numeric DragValue; check double-click explicitly on the rail rect.
+        let rail_w = ui.spacing().slider_width.min(slider_resp.rect.width());
+        let mut rail_hit_rect = Rect::from_min_size(
+            slider_resp.rect.min,
+            Vec2::new(rail_w, slider_resp.rect.height()),
+        )
+        .expand2(Vec2::new(0.0, 4.0));
+        rail_hit_rect.min.x -= 4.0;
+        rail_hit_rect.max.x += (ui.spacing().item_spacing.x * 0.35).min(2.0);
+
+        let rail_double_clicked = slider_resp.enabled()
+            && ui.rect_contains_pointer(rail_hit_rect)
+            && ui.input(|i| {
+                i.pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| rail_hit_rect.contains(p))
+            });
+
+        if rail_double_clicked || lbl_resp.double_clicked() {
+            *value = default_val;
+            slider_resp.mark_changed();
+            changed = true;
+        }
+
+        let tip = format!("Double-click slider or label to reset ({default_val:.1}{suffix})");
+        slider_resp.on_hover_text(tip.clone());
+        lbl_resp.on_hover_text(tip);
+    });
+    changed
+}
+
+#[inline]
+fn dyn_db_to_pos(in_db: f32, out_db: f32, rect: Rect) -> Pos2 {
+    let nx = ((in_db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let ny = ((out_db + 60.0) / 60.0).clamp(0.0, 1.0);
+    Pos2::new(
+        rect.left() + nx * rect.width(),
+        rect.bottom() - ny * rect.height(),
+    )
+}
+
+#[inline]
+fn dyn_x_to_db(x: f32, rect: Rect) -> f32 {
+    let t = ((x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+    -60.0 + t * 60.0
+}
+
+#[inline]
+fn dyn_y_to_db(y: f32, rect: Rect) -> f32 {
+    let t = ((rect.bottom() - y) / rect.height().max(1.0)).clamp(0.0, 1.0);
+    -60.0 + t * 60.0
+}
+
+#[inline]
+fn eval_comp_display_db(c: &CompressorSettings, in_db: f32) -> f32 {
+    let gr = CompressorSettings::static_gain_reduction_with_range_db(
+        in_db,
+        c.threshold_db,
+        c.ratio,
+        c.knee_db,
+        c.range_db,
+    );
+    let wet_out = in_db + gr + c.effective_makeup_db();
+    (in_db * (1.0 - c.mix) + wet_out * c.mix).clamp(-60.0, 0.0)
+}
+
+fn interact_and_draw_dynamics_curve(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    response: &egui::Response,
+    effect: &mut CueInsertEffect,
+    dragging_handle: &mut Option<DynamicsDragHandle>,
+) -> (bool, bool) {
+    let mut changed = false;
+    let pointer_pos = response
+        .interact_pointer_pos()
+        .or_else(|| response.hover_pos());
+
+    let comp_handles = |c: &CompressorSettings| -> [(DynamicsDragHandle, Pos2); 4] {
+        let thr_pos = dyn_db_to_pos(
+            c.threshold_db,
+            eval_comp_display_db(c, c.threshold_db),
+            rect,
+        );
+        let x_ratio = (c.threshold_db + c.knee_db * 0.5 + 14.0).clamp(c.threshold_db + 4.0, -2.0);
+        let ratio_pos = dyn_db_to_pos(x_ratio, eval_comp_display_db(c, x_ratio), rect);
+        let x_makeup = (c.threshold_db - c.knee_db * 0.5 - 10.0).clamp(-55.0, -4.0);
+        let makeup_pos = dyn_db_to_pos(x_makeup, eval_comp_display_db(c, x_makeup), rect);
+        let x_knee = (c.threshold_db - c.knee_db * 0.5).clamp(-58.0, -2.0);
+        let knee_pos = dyn_db_to_pos(x_knee, eval_comp_display_db(c, x_knee), rect);
+        [
+            (DynamicsDragHandle::CompThreshold, thr_pos),
+            (DynamicsDragHandle::CompRatio, ratio_pos),
+            (DynamicsDragHandle::CompMakeup, makeup_pos),
+            (DynamicsDragHandle::CompKnee, knee_pos),
+        ]
+    };
+
+    let lim_handles = |l: &LimiterSettings| -> (Pos2, Pos2, f32) {
+        let knee_x = (l.ceiling_db - l.input_gain_db).clamp(-56.0, -3.0);
+        let drive_pos = dyn_db_to_pos(knee_x, (knee_x + l.input_gain_db).min(l.ceiling_db), rect);
+        let ceil_x = (knee_x + 14.0).clamp(-40.0, -3.0);
+        let ceil_pos = dyn_db_to_pos(ceil_x, l.ceiling_db, rect);
+        let cy = dyn_db_to_pos(0.0, l.ceiling_db, rect).y;
+        (ceil_pos, drive_pos, cy)
+    };
+
+    let hit_test = |pos: Pos2, eff: &CueInsertEffect| -> Option<DynamicsDragHandle> {
+        const R: f32 = 11.0;
+        match eff {
+            CueInsertEffect::Compressor(c) => {
+                let hs = comp_handles(c);
+                for &(h, p) in &hs {
+                    if p.distance(pos) <= R {
+                        return Some(h);
+                    }
+                }
+                let thr_x = dyn_db_to_pos(c.threshold_db, 0.0, rect).x;
+                if (pos.x - thr_x).abs() <= 6.0 {
+                    return Some(DynamicsDragHandle::CompThreshold);
+                }
+                None
+            }
+            CueInsertEffect::Limiter(l) => {
+                let (ceil_pos, drive_pos, cy) = lim_handles(l);
+                if ceil_pos.distance(pos) <= R {
+                    return Some(DynamicsDragHandle::LimCeiling);
+                }
+                if drive_pos.distance(pos) <= R {
+                    return Some(DynamicsDragHandle::LimDrive {
+                        start_drive_db: l.input_gain_db,
+                        start_x_db: dyn_x_to_db(pos.x, rect),
+                    });
+                }
+                if (pos.y - cy).abs() <= 7.0 {
+                    return Some(DynamicsDragHandle::LimCeiling);
+                }
+                let in_db = dyn_x_to_db(pos.x, rect);
+                let curve_y =
+                    dyn_db_to_pos(in_db, (in_db + l.input_gain_db).min(l.ceiling_db), rect).y;
+                if (pos.y - curve_y).abs() <= 8.0 {
+                    return Some(DynamicsDragHandle::LimDrive {
+                        start_drive_db: l.input_gain_db,
+                        start_x_db: in_db,
+                    });
+                }
+                None
+            }
+            CueInsertEffect::ParametricEq(_) | CueInsertEffect::Delay(_) => None,
+        }
+    };
+
+    let hovered_handle = if dragging_handle.is_none() {
+        pointer_pos.and_then(|p| hit_test(p, effect))
+    } else {
+        *dragging_handle
+    };
+
+    // Double-click handle on curve resets that parameter to default.
+    if response.double_clicked() {
+        if let Some(h) = hovered_handle {
+            match (&mut *effect, h) {
+                (CueInsertEffect::Compressor(c), DynamicsDragHandle::CompThreshold) => {
+                    c.threshold_db = CompressorSettings::default().threshold_db;
+                    changed = true;
+                }
+                (CueInsertEffect::Compressor(c), DynamicsDragHandle::CompRatio) => {
+                    c.ratio = CompressorSettings::default().ratio;
+                    changed = true;
+                }
+                (CueInsertEffect::Compressor(c), DynamicsDragHandle::CompMakeup) => {
+                    c.makeup_db = CompressorSettings::default().makeup_db;
+                    changed = true;
+                }
+                (CueInsertEffect::Compressor(c), DynamicsDragHandle::CompKnee) => {
+                    c.knee_db = CompressorSettings::default().knee_db;
+                    changed = true;
+                }
+                (CueInsertEffect::Limiter(l), DynamicsDragHandle::LimCeiling) => {
+                    l.ceiling_db = LimiterSettings::default().ceiling_db;
+                    changed = true;
+                }
+                (CueInsertEffect::Limiter(l), DynamicsDragHandle::LimDrive { .. }) => {
+                    l.input_gain_db = LimiterSettings::default().input_gain_db;
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if response.drag_started() {
+        *dragging_handle = pointer_pos.and_then(|p| hit_test(p, effect));
+    }
+
+    if response.dragged() {
+        if let (Some(handle), Some(pos)) = (*dragging_handle, pointer_pos) {
+            match (&mut *effect, handle) {
+                (CueInsertEffect::Compressor(c), DynamicsDragHandle::CompThreshold) => {
+                    c.threshold_db = dyn_x_to_db(pos.x, rect).clamp(-60.0, 0.0);
+                    changed = true;
+                }
+                (CueInsertEffect::Compressor(c), DynamicsDragHandle::CompKnee) => {
+                    let cur_x = dyn_x_to_db(pos.x, rect);
+                    c.knee_db = (2.0 * (c.threshold_db - cur_x)).clamp(0.0, 24.0);
+                    changed = true;
+                }
+                (CueInsertEffect::Compressor(c), DynamicsDragHandle::CompRatio) => {
+                    let x_r =
+                        (c.threshold_db + c.knee_db * 0.5 + 14.0).clamp(c.threshold_db + 4.0, -2.0);
+                    let y_db = dyn_y_to_db(pos.y, rect);
+                    let mix = c.mix.max(0.05);
+                    let y_wet = (y_db - x_r * (1.0 - mix)) / mix;
+                    let dx = (x_r - c.threshold_db).max(2.0);
+                    let slope =
+                        ((y_wet - c.effective_makeup_db() - c.threshold_db) / dx).clamp(0.05, 1.0);
+                    c.ratio = (1.0 / slope).clamp(1.0, 20.0);
+                    changed = true;
+                }
+                (CueInsertEffect::Compressor(c), DynamicsDragHandle::CompMakeup) => {
+                    let x_m = (c.threshold_db - c.knee_db * 0.5 - 10.0).clamp(-55.0, -4.0);
+                    let y_db = dyn_y_to_db(pos.y, rect);
+                    let mix = c.mix.max(0.05);
+                    let y_wet = (y_db - x_m * (1.0 - mix)) / mix;
+                    let gr_m = CompressorSettings::static_gain_reduction_db(
+                        x_m,
+                        c.threshold_db,
+                        c.ratio,
+                        c.knee_db,
+                    );
+                    let auto_m = if c.auto_makeup {
+                        CompressorSettings::auto_makeup_db(c.threshold_db, c.ratio)
+                    } else {
+                        0.0
+                    };
+                    c.makeup_db = (y_wet - x_m - gr_m - auto_m).clamp(-12.0, 24.0);
+                    changed = true;
+                }
+                (CueInsertEffect::Limiter(l), DynamicsDragHandle::LimCeiling) => {
+                    l.ceiling_db = dyn_y_to_db(pos.y, rect).clamp(-24.0, 0.0);
+                    changed = true;
+                }
+                (
+                    CueInsertEffect::Limiter(l),
+                    DynamicsDragHandle::LimDrive {
+                        start_drive_db,
+                        start_x_db,
+                    },
+                ) => {
+                    let cur_x = dyn_x_to_db(pos.x, rect);
+                    l.input_gain_db = (start_drive_db + (start_x_db - cur_x)).clamp(-12.0, 24.0);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if response.drag_stopped() {
+        *dragging_handle = None;
+    }
+
+    // Mouse-wheel adjusts Knee on Compressor graph hover.
+    if response.hovered() {
+        if let CueInsertEffect::Compressor(c) = effect {
+            let wheel_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if wheel_y.abs() > 0.01 {
+                c.knee_db = (c.knee_db + wheel_y * 0.08).clamp(0.0, 24.0);
+                changed = true;
+            }
+        }
+    }
+
+    if let Some(h) = (*dragging_handle).or(hovered_handle) {
+        let cursor = match h {
+            DynamicsDragHandle::CompThreshold
+            | DynamicsDragHandle::CompKnee
+            | DynamicsDragHandle::LimDrive { .. } => egui::CursorIcon::ResizeHorizontal,
+            DynamicsDragHandle::CompRatio
+            | DynamicsDragHandle::CompMakeup
+            | DynamicsDragHandle::LimCeiling => egui::CursorIcon::ResizeVertical,
+        };
+        ui.ctx().set_cursor_icon(cursor);
+    }
+
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, Theme::bg_dark());
+    let grid_stroke = Stroke::new(1.0_f32, Theme::border().gamma_multiply(0.45));
+    for db in [-48.0_f32, -36.0, -24.0, -12.0] {
+        let t = (db + 60.0) / 60.0;
+        let x = rect.left() + t * rect.width();
+        let y = rect.bottom() - t * rect.height();
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            grid_stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            grid_stroke,
+        );
+    }
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_top()],
+        Stroke::new(1.0_f32, Theme::text_dim().gamma_multiply(0.4)),
+    );
+
+    let mut pts = Vec::with_capacity(61);
+    for step in 0..=60 {
+        let in_db = -60.0 + step as f32;
+        let out_db = match &*effect {
+            CueInsertEffect::Compressor(c) => eval_comp_display_db(c, in_db),
+            CueInsertEffect::Limiter(l) => (in_db + l.input_gain_db).min(l.ceiling_db),
+            CueInsertEffect::ParametricEq(_) | CueInsertEffect::Delay(_) => in_db,
+        }
+        .clamp(-60.0, 0.0);
+        pts.push(dyn_db_to_pos(in_db, out_db, rect));
+    }
+    painter.add(egui::Shape::line(
+        pts,
+        Stroke::new(2.0_f32, Theme::accent()),
+    ));
+
+    match &*effect {
+        CueInsertEffect::Compressor(c) => {
+            let thr_x = dyn_db_to_pos(c.threshold_db, 0.0, rect).x;
+            painter.line_segment(
+                [
+                    Pos2::new(thr_x, rect.top()),
+                    Pos2::new(thr_x, rect.bottom()),
+                ],
+                Stroke::new(1.0_f32, Theme::accent2().gamma_multiply(0.55)),
+            );
+            for (handle, pos) in comp_handles(c) {
+                let active = (*dragging_handle).or(hovered_handle) == Some(handle);
+                let (fill, radius) = match handle {
+                    DynamicsDragHandle::CompThreshold => {
+                        (Theme::accent2(), if active { 6.0 } else { 4.5 })
+                    }
+                    DynamicsDragHandle::CompRatio => {
+                        (Theme::accent(), if active { 5.5 } else { 4.0 })
+                    }
+                    DynamicsDragHandle::CompMakeup => {
+                        (Theme::meter_green(), if active { 5.5 } else { 4.0 })
+                    }
+                    DynamicsDragHandle::CompKnee => {
+                        (Theme::meter_yellow(), if active { 5.0 } else { 3.5 })
+                    }
+                    _ => (Theme::accent(), 4.0),
+                };
+                painter.circle_filled(pos, radius, fill);
+                if active {
+                    painter.circle_stroke(pos, radius + 2.0, Stroke::new(1.2_f32, Theme::text()));
+                }
+            }
+        }
+        CueInsertEffect::Limiter(l) => {
+            let (ceil_pos, drive_pos, cy) = lim_handles(l);
+            painter.line_segment(
+                [Pos2::new(rect.left(), cy), Pos2::new(rect.right(), cy)],
+                Stroke::new(1.5_f32, Theme::accent2()),
+            );
+            let ceil_active = matches!(
+                (*dragging_handle).or(hovered_handle),
+                Some(DynamicsDragHandle::LimCeiling)
+            );
+            painter.circle_filled(
+                ceil_pos,
+                if ceil_active { 6.0 } else { 4.5 },
+                Theme::accent2(),
+            );
+            if ceil_active {
+                painter.circle_stroke(ceil_pos, 8.0, Stroke::new(1.2_f32, Theme::text()));
+            }
+            let drv_active = matches!(
+                (*dragging_handle).or(hovered_handle),
+                Some(DynamicsDragHandle::LimDrive { .. })
+            );
+            painter.circle_filled(
+                drive_pos,
+                if drv_active { 6.0 } else { 4.5 },
+                Theme::accent(),
+            );
+            if drv_active {
+                painter.circle_stroke(drive_pos, 8.0, Stroke::new(1.2_f32, Theme::text()));
+            }
+        }
+        CueInsertEffect::ParametricEq(_) | CueInsertEffect::Delay(_) => {}
+    }
+
+    if let Some(h) = (*dragging_handle).or(hovered_handle) {
+        let badge = match (&*effect, h) {
+            (CueInsertEffect::Compressor(c), DynamicsDragHandle::CompThreshold) => {
+                format!("Threshold: {:.1} dB (drag X, wheel = Knee)", c.threshold_db)
+            }
+            (CueInsertEffect::Compressor(c), DynamicsDragHandle::CompRatio) => {
+                format!("Ratio: {:.1}:1 (drag Y)", c.ratio)
+            }
+            (CueInsertEffect::Compressor(c), DynamicsDragHandle::CompMakeup) => {
+                format!("Makeup: {:+.1} dB (drag Y)", c.makeup_db)
+            }
+            (CueInsertEffect::Compressor(c), DynamicsDragHandle::CompKnee) => {
+                format!("Knee: {:.1} dB (drag X)", c.knee_db)
+            }
+            (CueInsertEffect::Limiter(l), DynamicsDragHandle::LimCeiling) => {
+                format!("Ceiling: {:.1} dB (drag Y)", l.ceiling_db)
+            }
+            (CueInsertEffect::Limiter(l), DynamicsDragHandle::LimDrive { .. }) => {
+                format!("Drive: {:+.1} dB (drag X)", l.input_gain_db)
+            }
+            _ => String::new(),
+        };
+        if !badge.is_empty() {
+            let badge_pos = Pos2::new(rect.left() + 6.0, rect.top() + 6.0);
+            painter.text(
+                badge_pos,
+                egui::Align2::LEFT_TOP,
+                badge,
+                egui::FontId::proportional(Theme::scaled_font_size(10.0)),
+                Theme::text(),
+            );
+        }
+    }
+
+    painter.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0_f32, Theme::border()),
+        egui::StrokeKind::Inside,
+    );
+
+    (changed, changed)
+}
+
+fn draw_dynamics_meters_trio(
+    ui: &mut egui::Ui,
+    meters: &DynamicsVisualState,
+    height: f32,
+    show_true_peak: bool,
+) {
+    let meter_h = (height - 18.0).max(80.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        draw_level_meter_bar(ui, "IN", meters.input_peak_db, false, meter_h);
+        draw_level_meter_bar(ui, "GR", meters.gr_db, true, meter_h);
+        draw_level_meter_bar(ui, "OUT", meters.output_peak_db, false, meter_h);
+        if show_true_peak {
+            draw_level_meter_bar(ui, "TP", meters.out_tp_db, false, meter_h);
+        }
+    });
+}
+
+fn draw_level_meter_bar(
+    ui: &mut egui::Ui,
+    label: &str,
+    db: f32,
+    is_gain_reduction: bool,
+    height: f32,
+) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(22.0, height + 18.0),
+        egui::Layout::top_down(egui::Align::Center),
+        |ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, height), Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 3.0, Theme::bg_dark());
+            if is_gain_reduction {
+                let norm = ((-db).clamp(0.0, 30.0) / 30.0).clamp(0.0, 1.0);
+                if norm > 0.005 {
+                    let fill_h = (rect.height() * norm).max(2.0);
+                    let fill =
+                        Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + fill_h));
+                    painter.rect_filled(fill, 3.0, Theme::accent2());
+                }
+            } else {
+                let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+                if norm > 0.005 {
+                    let fill_h = (rect.height() * norm).max(2.0);
+                    let fill =
+                        Rect::from_min_max(Pos2::new(rect.min.x, rect.max.y - fill_h), rect.max);
+                    let col = if db >= -1.0 {
+                        Theme::meter_red()
+                    } else if db >= -9.0 {
+                        Theme::meter_yellow()
+                    } else {
+                        Theme::meter_green()
+                    };
+                    painter.rect_filled(fill, 3.0, col);
+                }
+            }
+            painter.rect_stroke(
+                rect,
+                3.0,
+                Stroke::new(1.0_f32, Theme::border()),
+                egui::StrokeKind::Inside,
+            );
+            ui.label(egui::RichText::new(label).small().color(Theme::text_dim()));
+        },
+    );
 }
 
 fn freq_to_x(freq_hz: f32, rect: Rect) -> f32 {
@@ -1194,5 +4149,85 @@ fn draw_band_handles(
             egui::FontId::proportional(9.5),
             Theme::contrasting_text_color(fill),
         );
+    }
+}
+
+#[cfg(test)]
+mod dynamics_window_stability_tests {
+    use super::*;
+    use crate::cue::{CompressorSettings, DelaySettings, LimiterSettings};
+    use uuid::Uuid;
+
+    fn run_window_and_measure_sizes(mut slot: CueInsertSlot) -> Vec<Vec2> {
+        let ctx = egui::Context::default();
+        let target = EqWindowTarget::Cue {
+            cue_id: Uuid::new_v4(),
+            slot_id: slot.id,
+        };
+        let mut ui_state = CueInsertUiState {
+            open_eq_window: Some(target),
+            ..Default::default()
+        };
+        let mut sizes = Vec::new();
+        for frame in 0..10 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                events: vec![egui::Event::PointerMoved(Pos2::new(
+                    220.0 + (frame as f32) * 12.0,
+                    220.0 + (frame as f32) * 8.0,
+                ))],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                if matches!(slot.effect, CueInsertEffect::Delay(_)) {
+                    show_delay_effect_window(
+                        ctx,
+                        target,
+                        "Test",
+                        true,
+                        2,
+                        &mut slot,
+                        &mut ui_state,
+                    );
+                } else {
+                    show_dynamics_effect_window(ctx, target, "Test", &mut slot, &mut ui_state);
+                }
+            });
+            let win_id = egui::Id::new(("dynamics_window", target));
+            let area_id = if matches!(slot.effect, CueInsertEffect::Delay(_)) {
+                egui::Id::new(("parametric_eq_window", target))
+            } else {
+                win_id
+            };
+            let size = ctx
+                .memory(|mem| mem.area_rect(area_id))
+                .map(|r| r.size())
+                .unwrap_or(Vec2::ZERO);
+            sizes.push(size);
+        }
+        sizes
+    }
+
+    #[test]
+    fn compressor_limiter_and_delay_windows_do_not_grow_across_mouse_moves() {
+        let effects = [
+            CueInsertEffect::Compressor(CompressorSettings::default()),
+            CueInsertEffect::Limiter(LimiterSettings::default()),
+            CueInsertEffect::Delay(DelaySettings::default()),
+        ];
+        for effect in effects {
+            let sizes = run_window_and_measure_sizes(CueInsertSlot {
+                id: 1,
+                bypass: false,
+                effect,
+            });
+            let baseline = sizes[3];
+            for (idx, size) in sizes.iter().enumerate().skip(4) {
+                assert!(
+                    (size.x - baseline.x).abs() < 0.5 && (size.y - baseline.y).abs() < 0.5,
+                    "Window grew on frame {idx}: baseline={baseline:?}, current={size:?}, all={sizes:?}"
+                );
+            }
+        }
     }
 }
