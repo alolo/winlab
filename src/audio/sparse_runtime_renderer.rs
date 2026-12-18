@@ -11,6 +11,9 @@ use super::sparse_runtime_ownership::CueSourcePayload;
 use super::sparse_runtime_ownership::{
     AckReport, AddSourceError, CueSourceOwnership, RetireAllReport, RetireStatus, RetryReport,
 };
+use crate::audio::dsp::control::DspRenderOwner;
+use crate::audio::dsp::rta::RtaTap;
+use crate::audio::dsp::{DspAudioBlock, DspFormat};
 use crate::cue::ChannelRoute;
 #[cfg(test)]
 use crate::cue::OutputChannelSetting;
@@ -56,6 +59,10 @@ pub(crate) struct SparseCueRenderResources {
     cached_output_gains: Vec<f32>,
     frames_until_settings_refresh: usize,
     output_channels: usize,
+    dsp_format: DspFormat,
+    dsp_owner: Option<DspRenderOwner>,
+    dsp_poll_countdown: usize,
+    rta_tap: Option<Arc<RtaTap>>,
     finished: bool,
 }
 
@@ -124,6 +131,7 @@ impl SparseCueRenderResources {
             });
         }
 
+        let source_ch_u16 = source_channels.clamp(1, u16::MAX as usize) as u16;
         Self {
             input_frame: vec![0.0; source_channels],
             routes: prepared_routes,
@@ -134,6 +142,10 @@ impl SparseCueRenderResources {
             cached_output_gains: cue_output_gains_db.to_vec(),
             frames_until_settings_refresh: 0,
             output_channels,
+            dsp_format: DspFormat::new(48_000, source_ch_u16).expect("valid fallback dsp format"),
+            dsp_owner: None,
+            dsp_poll_countdown: 0,
+            rta_tap: None,
             finished: false,
         }
     }
@@ -146,6 +158,54 @@ impl SparseCueRenderResources {
         cue_trim: f32,
         control: SparseCueRenderControl,
     ) -> Self {
+        Self::new_live_with_dsp(
+            source_channels,
+            output_channels,
+            routes,
+            cue_output_gains_db,
+            cue_trim,
+            control,
+            48_000,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_live_with_dsp(
+        source_channels: usize,
+        output_channels: usize,
+        routes: Arc<RwLock<Vec<ChannelRoute>>>,
+        cue_output_gains_db: Arc<RwLock<Vec<f32>>>,
+        cue_trim: f32,
+        control: SparseCueRenderControl,
+        sample_rate_hz: u32,
+        dsp_owner: Option<DspRenderOwner>,
+    ) -> Self {
+        Self::new_live_with_dsp_and_rta(
+            source_channels,
+            output_channels,
+            routes,
+            cue_output_gains_db,
+            cue_trim,
+            control,
+            sample_rate_hz,
+            dsp_owner,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_live_with_dsp_and_rta(
+        source_channels: usize,
+        output_channels: usize,
+        routes: Arc<RwLock<Vec<ChannelRoute>>>,
+        cue_output_gains_db: Arc<RwLock<Vec<f32>>>,
+        cue_trim: f32,
+        control: SparseCueRenderControl,
+        sample_rate_hz: u32,
+        dsp_owner: Option<DspRenderOwner>,
+        rta_tap: Option<Arc<RtaTap>>,
+    ) -> Self {
         let route_snapshot = routes.read().clone();
         let gain_snapshot = cue_output_gains_db.read().clone();
         let mut resources = Self::new(
@@ -156,6 +216,12 @@ impl SparseCueRenderResources {
             cue_trim,
             Some(control),
         );
+        let source_ch_u16 = source_channels.clamp(1, u16::MAX as usize) as u16;
+        if let Some(format) = DspFormat::new(sample_rate_hz.max(1), source_ch_u16) {
+            resources.dsp_format = format;
+        }
+        resources.dsp_owner = dsp_owner;
+        resources.rta_tap = rta_tap;
         resources.live_routes = Some(routes);
         resources.live_output_gains = Some(cue_output_gains_db);
         resources.frames_until_settings_refresh = 0;
@@ -312,12 +378,46 @@ impl SparseCueRenderResources {
             .map(SparseCueRenderControl::volume_gain)
             .unwrap_or(1.0);
 
+        // Apply Cue Volume / Playback Fade / Dynamic Fade before Cue Insert;
+        // Cue Trim, Master Gain, and per-route gains remain post-Insert.
+        let mut post_dsp_gain = self.cue_trim * master_gain;
+        let mut dsp_applied_control_gain = false;
+        if let Some(dsp_owner) = &mut self.dsp_owner {
+            if self.dsp_poll_countdown == 0 {
+                dsp_owner.service_commands_now();
+                self.dsp_poll_countdown = 31;
+            } else {
+                self.dsp_poll_countdown -= 1;
+            }
+            if dsp_owner.has_active_chain() {
+                for sample in &mut self.input_frame {
+                    *sample *= control_gain;
+                }
+                if let Ok(mut block) = DspAudioBlock::new(&mut self.input_frame, self.dsp_format) {
+                    let _ = dsp_owner.process_active_block(&mut block);
+                }
+                dsp_applied_control_gain = true;
+            } else {
+                post_dsp_gain *= control_gain;
+            }
+        } else {
+            post_dsp_gain *= control_gain;
+        }
+        if let Some(rta_tap) = &self.rta_tap {
+            let rta_gain = if dsp_applied_control_gain {
+                1.0
+            } else {
+                control_gain
+            };
+            rta_tap.push_frame_scaled(&self.input_frame, rta_gain);
+        }
+
         for (sample, route) in self.input_frame.iter().copied().zip(self.routes.iter()) {
             if !route.active || !route.master_enabled {
                 continue;
             }
 
-            let source_gain = route.gain_linear * self.cue_trim * master_gain * control_gain;
+            let source_gain = route.gain_linear * post_dsp_gain;
             let routed_sample = sample * source_gain;
             if routed_sample == 0.0 {
                 continue;

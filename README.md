@@ -16,6 +16,7 @@
 - Master Volume, Cue Trim, маршрутизация, Speed / Pitch и Volume Automation.
 - Playback Fade In / Fade Out и выбор Fade Curve.
 - Визуализация Fade непосредственно на Waveform соответствует выбранной Fade Curve, включая Custom.
+- Панель `Insert` для `Audio Cue` и встроенный `Parametric EQ` (`Ø Polarity`, `Bypass`, произвольное число полос `Bell` / `Shelf` / `Notch` и крайние `HPF` / `LPF`) с живым `RTA`-анализатором спектра и тонкой линией `Peak Hold` (в `Legacy` и `Sparse Runtime`).
 - Waveform Seek с сохранением состояния транспорта.
 - Runtime-редактирование Fade, Loop, Loop Region, Loop Count и Custom Start / End активной Cue.
 - Два аудиодвижка: Legacy (Rodio) и Sparse Runtime.
@@ -31,6 +32,8 @@
 - Добавлены корректные `Pause` и `Resume` для `Fade In` / `Fade Out` в `Legacy` и `Sparse Runtime` с заморозкой огибающей `DynamicFade` и сохранением оставшейся длительности.
 - Устранено смешивание логики `Fade In` / `Fade Out` и цепочек `Continue`: Fade управляет громкостью только играющих событий, не блокирует `Auto-Continue` / `Auto-Follow` целевых событий и корректно выполняет собственный режим `Continue`.
 - Добавлены корректные `Pause` и `Resume` для ожиданий `Pre-Wait` и `Post-Wait` (в том числе для `Post-Wait` у событий `Fade` с `Auto-Continue`, включая сценарии `Post-Wait` длиннее длительности фейда) с заморозкой обратного отсчёта и продолжением с оставшегося времени.
+- Добавлена нижняя панель `Insert` для `Audio Cue` с кнопкой `+` и встроенным `Parametric EQ` (`Ø Polarity`, `Bypass`, произвольное число полос с ограничением `HPF` / `LPF` по краям, защита окна от сквозных кликов и общий путь обработки для `Legacy` и `Sparse Runtime`).
+- Добавлен `RTA`-анализатор спектра пост-EQ сигнала в реальном времени в окне `Parametric EQ` (`20 Hz .. 20 kHz`, `-90 .. 0 dBFS`, тонкая полоса `Peak Hold`, переключатель `RTA` и сброс пиков `Clear Peaks`).
 
 ### Изменения в 0.9.26 Beta относительно 0.9.25 Beta
 
@@ -69,7 +72,7 @@
 
 ### В разработке
 
-- **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Parametric Equalizer, Gate и Limiter; Cue / Master Insert, Send и Return.
+- **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Gate и Limiter; `Send` на группах и `Master Insert` / `Return`.
 - **Generic MIDI Learn / MIDI Map Mode:** назначение MIDI-сообщений на фейдеры, потенциометры, кнопки, команды и параметры эффектов независимо от производителя контроллера.
 - **Playlist:** случайный порядок, бесконечный цикл группы и Crossfade между аудиособытиями.
 - Undo / Redo.
@@ -136,6 +139,7 @@
 - Master Volume, Cue Trim, routing, Speed / Pitch, and Volume Automation.
 - Playback Fade In / Fade Out and Fade Curve selection.
 - The Fade visualization on the Waveform follows the selected Fade Curve, including Custom.
+- `Insert` panel for `Audio Cue` events and built-in `Parametric EQ` (`Ø Polarity`, `Bypass`, arbitrary `Bell` / `Shelf` / `Notch` bands plus outermost `HPF` / `LPF`) with a live `RTA` spectrum analyzer and thin `Peak Hold` trace (in both `Legacy` and `Sparse Runtime`).
 - Waveform Seek with transport-state preservation.
 - Runtime editing of Fade, Loop, Loop Region, Loop Count, and Custom Start / End for an active Cue.
 - Two playback engines: Legacy (Rodio) and Sparse Runtime.
@@ -151,6 +155,8 @@
 - Fixed `Pause` and `Resume` for `Fade In` / `Fade Out` in both `Legacy` and `Sparse Runtime`, freezing `DynamicFade` progress and preserving the remaining fade duration.
 - Separated `Fade In` / `Fade Out` from `Continue` chains: Fade modulates only currently playing targets, no longer suppresses target `Auto-Continue` / `Auto-Follow` chains, and follows its own `Continue` configuration (`Nothing`, `Auto-Continue`, `Auto-Follow`).
 - Fixed `Pause` and `Resume` for `Pre-Wait` and `Post-Wait` delays (including `Post-Wait` on `Fade` cues with `Auto-Continue`, even when `Post-Wait` is longer than the fade duration), freezing countdown display while paused and resuming from the remaining duration.
+- Added an `Insert` bottom panel for `Audio Cue` events with a `+` effect menu and built-in `Parametric EQ` (`Ø Polarity`, `Bypass`, arbitrary bands with `HPF` / `LPF` edge restriction, EQ window click-through guard, and unified post-Volume/pre-Routing processing in `Legacy` and `Sparse Runtime`).
+- Added a real-time post-EQ `RTA` spectrum analyzer inside the `Parametric EQ` window (`20 Hz .. 20 kHz`, `-90 .. 0 dBFS`, thin `Peak Hold` line, `RTA` toggle, and `Clear Peaks`).
 
 ### Changes in 0.9.26 Beta compared with 0.9.25 Beta
 
@@ -189,7 +195,7 @@ The application setting defines the default engine. Each project stores its own 
 
 ### In development
 
-- **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Parametric Equalizer, Gate, and Limiter; Cue / Master Insert, Send, and Return.
+- **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Gate, and Limiter; Group `Send` and `Master Insert` / `Return`.
 - **Generic MIDI Learn / MIDI Map Mode:** map MIDI messages to faders, knobs, buttons, commands, and effect parameters independently of controller brand.
 - **Playlist:** random playback order, infinite group loop, and crossfade between audio events.
 - Undo / Redo.

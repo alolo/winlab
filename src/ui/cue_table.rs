@@ -580,10 +580,23 @@ impl CueTable {
                                 .filter(|position| ui.clip_rect().contains(*position))
                         })
                         .flatten();
+                    let click_is_on_row_layer = pointer_pos.is_some_and(|pos| {
+                        let blocked_by_floating = ui.ctx().data(|d| {
+                            d.get_temp::<Option<Rect>>(egui::Id::new("parametric_eq_window_rect"))
+                                .flatten()
+                                .is_some_and(|rect| rect.expand(4.0).contains(pos))
+                        });
+                        !blocked_by_floating
+                            && ui
+                                .ctx()
+                                .layer_id_at(pos)
+                                .is_some_and(|layer| layer == ui.layer_id())
+                    });
                     let primary_pressed = interactions_enabled
                         && ui.input(|input| input.pointer.button_pressed(PointerButton::Primary));
                     if drag_state.is_none()
                         && primary_pressed
+                        && click_is_on_row_layer
                         && pointer_pos
                             .map(|position| row_rect.contains(position))
                             .unwrap_or(false)
@@ -1227,10 +1240,6 @@ impl CueTable {
                     // Do not use the row's manual pointer fallback when the click
                     // belongs to that popup, otherwise selecting a Continue mode
                     // also selects the row underneath it.
-                    let click_is_on_row_layer = pointer_position
-                        .and_then(|position| ui.ctx().layer_id_at(position))
-                        .map(|layer| layer == ui.layer_id())
-                        .unwrap_or(false);
                     let clicked_continue_control = pointer_position
                         .map(|position| continue_cell_rect.contains(position))
                         .unwrap_or(false);
@@ -1239,7 +1248,8 @@ impl CueTable {
                         .unwrap_or(false);
                     if interactions_enabled
                         && pointer_is_in_cue_viewport
-                        && (row_resp.clicked() || (pointer_clicked_in_row && click_is_on_row_layer))
+                        && click_is_on_row_layer
+                        && (row_resp.clicked() || pointer_clicked_in_row)
                         && !clicked_continue_control
                     {
                         let modifiers = ui.input(|input| input.modifiers);
@@ -1261,6 +1271,7 @@ impl CueTable {
                             .unwrap_or(false);
                     if interactions_enabled
                         && pointer_is_in_cue_viewport
+                        && click_is_on_row_layer
                         && (row_resp.double_clicked() || row_double_clicked)
                     {
                         if let Some(position) = pointer_position {
@@ -1608,8 +1619,17 @@ impl CueTable {
                 // Blank-space clicks may clear selection only inside the
                 // actually visible Cue List viewport, never inside the lower
                 // Inspector panel or any clipped/off-screen portion of a row.
-                let inside_table =
-                    table_area_rect.contains(position) && cue_list_clip_rect.contains(position);
+                let inside_table = table_area_rect.contains(position)
+                    && cue_list_clip_rect.contains(position)
+                    && ui
+                        .ctx()
+                        .layer_id_at(position)
+                        .is_some_and(|layer| layer == ui.layer_id())
+                    && !ui.ctx().data(|d| {
+                        d.get_temp::<Option<Rect>>(egui::Id::new("parametric_eq_window_rect"))
+                            .flatten()
+                            .is_some_and(|rect| rect.expand(4.0).contains(position))
+                    });
                 let on_header = header_rect.contains(position);
                 let on_row = row_rects.iter().any(|rect| rect.contains(position));
                 if inside_table && !on_header && !on_row && action.is_none() {

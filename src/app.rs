@@ -623,6 +623,7 @@ enum Panel {
     Playback,
     IoRouting,
     Trim,
+    CueInsert,
     Midi,
     Report,
     Performance,
@@ -1235,6 +1236,8 @@ pub struct TheatreShowCueApp {
     /// Time spent in intentional native file dialogs during the current GUI update.
     /// It is reported separately and excluded from active GUI frame-time metrics.
     native_dialog_elapsed_this_update: Duration,
+    cue_insert_ui: crate::ui::cue_insert::CueInsertUiState,
+    active_rta_cue: Option<Uuid>,
 }
 
 impl TheatreShowCueApp {
@@ -1543,6 +1546,8 @@ impl TheatreShowCueApp {
             last_backup_at: Instant::now(),
             last_media_scan_at: Instant::now(),
             native_dialog_elapsed_this_update: Duration::ZERO,
+            cue_insert_ui: crate::ui::cue_insert::CueInsertUiState::default(),
+            active_rta_cue: None,
             cue_column_widths,
             bottom_panel_height,
             bottom_panel_visible: true,
@@ -3588,6 +3593,7 @@ impl TheatreShowCueApp {
             loop_start: snapshot.loop_region.start_secs,
             loop_end: snapshot.loop_region.end_secs,
             loop_count: snapshot.loop_region.count,
+            inserts: snapshot.inserts.clone(),
         });
         true
     }
@@ -3877,6 +3883,7 @@ impl TheatreShowCueApp {
                         loop_start: cue_snapshot.loop_region.start_secs,
                         loop_end: cue_snapshot.loop_region.end_secs,
                         loop_count: cue_snapshot.loop_region.count,
+                        inserts: Vec::new(),
                     });
                 }
                 if !started_audio {
@@ -11168,6 +11175,15 @@ impl TheatreShowCueApp {
                     self.active_panel = Panel::Trim;
                     ui.close_menu();
                 }
+                if self
+                    .selected
+                    .and_then(|id| self.cue_list.find(id))
+                    .is_some_and(|cue| matches!(cue.cue_type, CueType::Audio))
+                    && ui.button("Insert").clicked()
+                {
+                    self.active_panel = Panel::CueInsert;
+                    ui.close_menu();
+                }
                 if ui.button("Audio Log").clicked() {
                     self.active_panel = Panel::Report;
                     ui.close_menu();
@@ -11223,7 +11239,11 @@ impl TheatreShowCueApp {
         if !selected_is_audio
             && matches!(
                 self.active_panel,
-                Panel::Waveform | Panel::Playback | Panel::IoRouting | Panel::Trim
+                Panel::Waveform
+                    | Panel::Playback
+                    | Panel::IoRouting
+                    | Panel::Trim
+                    | Panel::CueInsert
             )
         {
             self.active_panel = Panel::Inspector;
@@ -11357,6 +11377,16 @@ impl TheatreShowCueApp {
                 .clicked()
                 {
                     self.active_panel = Panel::Trim;
+                }
+                if icon_selectable_label(
+                    ui,
+                    tab_trim_icon,
+                    "Insert",
+                    self.active_panel == Panel::CueInsert,
+                )
+                .clicked()
+                {
+                    self.active_panel = Panel::CueInsert;
                 }
             }
             if selected_is_midi
@@ -11838,6 +11868,41 @@ impl TheatreShowCueApp {
                         }
                     }
 
+                    Panel::CueInsert => {
+                        let selected_id = self.selected;
+                        let changed = if let Some(id) = selected_id {
+                            if let Some(cue) = self.cue_list.find_mut(id) {
+                                crate::ui::cue_insert::show_cue_insert_panel(
+                                    ui,
+                                    Some(cue),
+                                    &mut self.cue_insert_ui,
+                                )
+                            } else {
+                                crate::ui::cue_insert::show_cue_insert_panel(
+                                    ui,
+                                    None,
+                                    &mut self.cue_insert_ui,
+                                )
+                            }
+                        } else {
+                            crate::ui::cue_insert::show_cue_insert_panel(
+                                ui,
+                                None,
+                                &mut self.cue_insert_ui,
+                            )
+                        };
+                        if changed {
+                            if let Some(id) = selected_id {
+                                if let Some(cue) = self.cue_list.find(id) {
+                                    self.audio.send(AudioCommand::UpdateCueInserts {
+                                        id,
+                                        inserts: cue.inserts.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+
                     Panel::Midi => {
                         if let Some(id) = self.selected {
                             if let Some(cue) = self.cue_list.find_mut(id) {
@@ -11992,12 +12057,20 @@ impl eframe::App for TheatreShowCueApp {
             self.audio.probe_exhausted_recoveries();
         }
 
+        let rta_now = Instant::now();
+        for frame in self.audio.drain_rta_updates() {
+            self.cue_insert_ui.rta.push_frame(&frame, rta_now);
+        }
+
         for event in self.audio.drain_worker_manager_events() {
             match event {
                 AudioWorkerManagerEvent::OutputMeter { peak } => {
                     let peak = if peak.is_finite() { peak.max(0.0) } else { 0.0 };
                     // Fast attack, gradual release keeps the meter readable between 10 Hz updates.
                     self.output_meter_peak = peak.max(self.output_meter_peak * 0.82);
+                }
+                AudioWorkerManagerEvent::RtaSpectrum(frame) => {
+                    self.cue_insert_ui.rta.push_frame(&frame, rta_now);
                 }
                 AudioWorkerManagerEvent::PerformanceSnapshot {
                     worker_pids,
@@ -13059,6 +13132,51 @@ impl eframe::App for TheatreShowCueApp {
                 );
             });
         self.show_settings_window(ctx);
+        if let Some((eq_cue_id, _)) = self.cue_insert_ui.open_eq_window {
+            let changed = if let Some(cue) = self.cue_list.find_mut(eq_cue_id) {
+                crate::ui::cue_insert::show_parametric_eq_window(
+                    ctx,
+                    Some(cue),
+                    &mut self.cue_insert_ui,
+                )
+            } else {
+                crate::ui::cue_insert::show_parametric_eq_window(ctx, None, &mut self.cue_insert_ui)
+            };
+            if changed {
+                if let Some(cue) = self.cue_list.find(eq_cue_id) {
+                    self.audio.send(AudioCommand::UpdateCueInserts {
+                        id: eq_cue_id,
+                        inserts: cue.inserts.clone(),
+                    });
+                }
+            }
+            if let Some(cue) = self.cue_list.find(eq_cue_id) {
+                let is_rendering_audio = matches!(
+                    cue.state,
+                    CueState::Playing | CueState::FadingIn | CueState::FadingOut
+                );
+                if (self.cue_insert_ui.rta.enabled && is_rendering_audio)
+                    || self.cue_insert_ui.rta.has_visible_activity()
+                {
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                }
+            }
+        } else {
+            self.cue_insert_ui.rta.reset_for_cue(None);
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::new("parametric_eq_window_rect"),
+                    None::<egui::Rect>,
+                );
+            });
+        }
+        let desired_rta_cue = self.cue_insert_ui.active_rta_cue_id();
+        if self.active_rta_cue != desired_rta_cue {
+            self.active_rta_cue = desired_rta_cue;
+            self.audio.send(AudioCommand::SetRtaTarget {
+                cue_id: desired_rta_cue,
+            });
+        }
         self.show_playback_engine_error_dialog(ctx);
         self.show_drop_overlay(ctx);
         self.show_close_confirmation(ctx);

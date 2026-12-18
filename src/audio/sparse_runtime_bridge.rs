@@ -112,6 +112,7 @@ impl SparseBatchInstallTracker {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum SparseRenderCommand {
     Add {
         key: CueKey,
@@ -271,13 +272,64 @@ impl SparseRuntimeEndpointControl {
         cue_output_gains_db: Arc<RwLock<Vec<f32>>>,
         control: super::sparse_runtime_control::SparseCueRenderControl,
     ) -> SparseRendererPayload {
-        let resources = SparseCueRenderResources::new_live(
+        Self::prepare_payload_with_dsp(
+            source,
+            source_channels,
+            output_channels,
+            routes,
+            cue_output_gains_db,
+            control,
+            48_000,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_payload_with_dsp(
+        source: SparseSource,
+        source_channels: usize,
+        output_channels: usize,
+        routes: Arc<RwLock<Vec<ChannelRoute>>>,
+        cue_output_gains_db: Arc<RwLock<Vec<f32>>>,
+        control: super::sparse_runtime_control::SparseCueRenderControl,
+        sample_rate_hz: u32,
+        dsp_owner: Option<crate::audio::dsp::control::DspRenderOwner>,
+    ) -> SparseRendererPayload {
+        Self::prepare_payload_with_dsp_and_rta(
+            source,
+            source_channels,
+            output_channels,
+            routes,
+            cue_output_gains_db,
+            control,
+            sample_rate_hz,
+            dsp_owner,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_payload_with_dsp_and_rta(
+        source: SparseSource,
+        source_channels: usize,
+        output_channels: usize,
+        routes: Arc<RwLock<Vec<ChannelRoute>>>,
+        cue_output_gains_db: Arc<RwLock<Vec<f32>>>,
+        control: super::sparse_runtime_control::SparseCueRenderControl,
+        sample_rate_hz: u32,
+        dsp_owner: Option<crate::audio::dsp::control::DspRenderOwner>,
+        rta_tap: Option<Arc<crate::audio::dsp::rta::RtaTap>>,
+    ) -> SparseRendererPayload {
+        let resources = SparseCueRenderResources::new_live_with_dsp_and_rta(
             source_channels,
             output_channels,
             routes,
             cue_output_gains_db,
             1.0,
             control,
+            sample_rate_hz,
+            dsp_owner,
+            rta_tap,
         );
         CueSourcePayload::new(source, resources)
     }

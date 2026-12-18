@@ -6,10 +6,13 @@
 //! audio is always decoded and rendered inside the worker process.
 
 use crate::audio::device_registry::AudioEndpoint;
+use crate::audio::dsp::rta::RtaSpectrumFrame;
 use crate::audio::engine::{AudioCommand, AudioEngine, AudioPlayRequest, PositionUpdate};
 use crate::audio::OutputChannelInfo;
 use crate::config::{AudioBackend, AudioPerformanceSettings, PlaybackEngine};
-use crate::cue::{ChannelRoute, CueState, FadeCurve, OutputChannelSetting, TimePitchSettings};
+use crate::cue::{
+    ChannelRoute, CueInsertSlot, CueState, FadeCurve, OutputChannelSetting, TimePitchSettings,
+};
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use parking_lot::Mutex;
@@ -25,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-pub(crate) const WORKER_PROTOCOL_VERSION: u32 = 11;
+pub(crate) const WORKER_PROTOCOL_VERSION: u32 = 12;
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const WORKER_FORCE_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -322,6 +325,8 @@ enum WorkerCommand {
         loop_start: f64,
         loop_end: f64,
         loop_count: i32,
+        #[serde(default)]
+        inserts: Vec<CueInsertSlot>,
     },
     PlayBatch {
         transaction_id: Uuid,
@@ -361,6 +366,13 @@ enum WorkerCommand {
     SetTimePitch {
         id: Uuid,
         settings: TimePitchSettings,
+    },
+    UpdateCueInserts {
+        id: Uuid,
+        inserts: Vec<CueInsertSlot>,
+    },
+    SetRtaTarget {
+        cue_id: Option<Uuid>,
     },
     SetPlaybackFade {
         id: Uuid,
@@ -454,6 +466,7 @@ fn audio_play_request_from_command(
             loop_start,
             loop_end,
             loop_count,
+            inserts,
         } => Ok(AudioPlayRequest {
             id,
             generation,
@@ -476,6 +489,7 @@ fn audio_play_request_from_command(
             loop_start,
             loop_end,
             loop_count,
+            inserts,
         }),
         other => Err(other),
     }
@@ -567,6 +581,7 @@ fn worker_play_command_from_request(cue: AudioPlayRequest) -> WorkerCommand {
         loop_start: cue.loop_start,
         loop_end: cue.loop_end,
         loop_count: cue.loop_count,
+        inserts: cue.inserts,
     }
 }
 
@@ -661,7 +676,10 @@ pub(crate) struct WorkerEngineMetadata {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum AudioWorkerManagerEvent {
     /// Aggregated peak level from all currently running output endpoint workers.
-    OutputMeter { peak: f32 },
+    OutputMeter {
+        peak: f32,
+    },
+    RtaSpectrum(RtaSpectrumFrame),
     EndpointLost {
         backend: AudioBackend,
         endpoint_id: String,
@@ -703,6 +721,7 @@ enum WorkerEvent {
         result: std::result::Result<WorkerEngineMetadata, String>,
     },
     Position(PositionUpdate),
+    RtaSpectrum(RtaSpectrumFrame),
     OutputMeter {
         peak: f32,
     },
@@ -777,6 +796,7 @@ pub(crate) struct SpawnedAudioWorker {
     pub metadata: WorkerEngineMetadata,
     pub command_tx: Sender<AudioCommand>,
     pub position_rx: Receiver<PositionUpdate>,
+    pub rta_rx: Receiver<RtaSpectrumFrame>,
     pub output_meter_rx: Receiver<f32>,
     pub process: AudioWorkerProcess,
     health: Arc<Mutex<WorkerHealth>>,
@@ -1159,6 +1179,7 @@ pub(crate) fn spawn_audio_worker(
 
     let (command_tx, command_rx) = bounded::<AudioCommand>(256);
     let (position_tx, position_rx) = bounded::<PositionUpdate>(1024);
+    let (rta_tx, rta_rx) = bounded::<RtaSpectrumFrame>(16);
     let (output_meter_tx, output_meter_rx) = bounded::<f32>(8);
     let pending_replies: PendingReplies = Arc::new(Mutex::new(HashMap::new()));
     let next_request_id = Arc::new(AtomicU64::new(1));
@@ -1175,6 +1196,9 @@ pub(crate) fn spawn_audio_worker(
                 match event {
                     WorkerEvent::Position(update) => {
                         let _ = position_tx.try_send(update);
+                    }
+                    WorkerEvent::RtaSpectrum(frame) => {
+                        let _ = rta_tx.try_send(frame);
                     }
                     WorkerEvent::OutputMeter { peak } => {
                         let peak = if peak.is_finite() { peak.max(0.0) } else { 0.0 };
@@ -1405,6 +1429,7 @@ pub(crate) fn spawn_audio_worker(
                         loop_start,
                         loop_end,
                         loop_count,
+                        inserts,
                     } => WorkerCommand::Play {
                         id,
                         generation,
@@ -1428,6 +1453,7 @@ pub(crate) fn spawn_audio_worker(
                         loop_start,
                         loop_end,
                         loop_count,
+                        inserts,
                     },
                     AudioCommand::PlayBatch { transaction_id, cues } => {
                         WorkerCommand::PlayBatch { transaction_id, cues }
@@ -1470,6 +1496,12 @@ pub(crate) fn spawn_audio_worker(
                     },
                     AudioCommand::SetTimePitch { id, settings } => {
                         WorkerCommand::SetTimePitch { id, settings }
+                    }
+                    AudioCommand::UpdateCueInserts { id, inserts } => {
+                        WorkerCommand::UpdateCueInserts { id, inserts }
+                    }
+                    AudioCommand::SetRtaTarget { cue_id } => {
+                        WorkerCommand::SetRtaTarget { cue_id }
                     }
                     AudioCommand::SetPlaybackFade {
                         id,
@@ -1602,6 +1634,7 @@ pub(crate) fn spawn_audio_worker(
         metadata: ready,
         command_tx,
         position_rx,
+        rta_rx,
         output_meter_rx,
         process: AudioWorkerProcess::new(child, worker_label, worker_job),
         health,
@@ -1618,6 +1651,8 @@ struct ManagedAudioWorker {
     device_name: String,
     command_tx: Sender<AudioCommand>,
     position_rx: Receiver<PositionUpdate>,
+    rta_rx: Receiver<RtaSpectrumFrame>,
+    rta_target_sent: Option<Uuid>,
     output_meter_rx: Receiver<f32>,
     latest_output_peak: f32,
     last_output_meter_at: Instant,
@@ -1656,6 +1691,8 @@ impl ManagedAudioWorker {
             device_name: metadata.current_device,
             command_tx: spawned.command_tx,
             position_rx: spawned.position_rx,
+            rta_rx: spawned.rta_rx,
+            rta_target_sent: None,
             output_meter_rx: spawned.output_meter_rx,
             latest_output_peak: 0.0,
             last_output_meter_at: Instant::now(),
@@ -2347,6 +2384,7 @@ pub(crate) fn run_audio_worker_manager(
     let mut next_health_check = Instant::now();
     let mut next_output_meter_event = Instant::now() + Duration::from_millis(100);
     let mut next_performance_snapshot = Instant::now() + Duration::from_secs(1);
+    let mut rta_target_cue: Option<Uuid> = None;
     let (recovery_tx, recovery_rx) = unbounded::<EndpointRecoveryResult>();
     let mut recovery_profiles: HashMap<String, EndpointRecoveryProfile> = HashMap::new();
     let mut recovering_endpoints: HashSet<String> = HashSet::new();
@@ -2370,6 +2408,15 @@ pub(crate) fn run_audio_worker_manager(
             &position_tx,
         );
         drain_worker_output_meters(&mut workers, &event_tx, &mut next_output_meter_event);
+        drain_worker_rta(&workers, rta_target_cue, &event_tx);
+        for worker in workers.values_mut() {
+            if worker.rta_target_sent != rta_target_cue {
+                let _ = worker.command_tx.try_send(AudioCommand::SetRtaTarget {
+                    cue_id: rta_target_cue,
+                });
+                worker.rta_target_sent = rta_target_cue;
+            }
+        }
         let performance_now = Instant::now();
         if performance_now >= next_performance_snapshot {
             let mut worker_pids = Vec::with_capacity(workers.len());
@@ -2866,6 +2913,7 @@ pub(crate) fn run_audio_worker_manager(
                 loop_start,
                 loop_end,
                 loop_count,
+                inserts,
             }) => {
                 let (target_backend, target_id, target_name, target_key) = if output_device
                     .is_some()
@@ -3261,6 +3309,7 @@ pub(crate) fn run_audio_worker_manager(
                     loop_start,
                     loop_end,
                     loop_count,
+                    inserts,
                 };
 
                 if let Some(worker) = workers.get(&actual_key) {
@@ -3490,6 +3539,20 @@ pub(crate) fn run_audio_worker_manager(
                     .cloned()
                     .unwrap_or_else(|| global_key.clone());
                 send_to_worker(&workers, &key, AudioCommand::SetTimePitch { id, settings });
+            }
+            Ok(AudioCommand::UpdateCueInserts { id, inserts }) => {
+                let key = cue_owners
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| global_key.clone());
+                send_to_worker(
+                    &workers,
+                    &key,
+                    AudioCommand::UpdateCueInserts { id, inserts },
+                );
+            }
+            Ok(AudioCommand::SetRtaTarget { cue_id }) => {
+                rta_target_cue = cue_id;
             }
             Ok(AudioCommand::SetPlaybackFade {
                 id,
@@ -4418,6 +4481,20 @@ fn send_to_worker(workers: &HashMap<String, ManagedAudioWorker>, key: &str, comm
     }
 }
 
+fn drain_worker_rta(
+    workers: &HashMap<String, ManagedAudioWorker>,
+    rta_target_cue: Option<Uuid>,
+    event_tx: &Sender<AudioWorkerManagerEvent>,
+) {
+    for worker in workers.values() {
+        while let Ok(frame) = worker.rta_rx.try_recv() {
+            if Some(frame.cue_id) == rta_target_cue {
+                let _ = event_tx.send(AudioWorkerManagerEvent::RtaSpectrum(frame));
+            }
+        }
+    }
+}
+
 fn drain_worker_output_meters(
     workers: &mut HashMap<String, ManagedAudioWorker>,
     event_tx: &Sender<AudioWorkerManagerEvent>,
@@ -4656,6 +4733,9 @@ pub(crate) fn run_worker_child_stdio() -> Result<()> {
         for update in engine.drain_position_updates() {
             write_json_line(&mut writer, &WorkerEvent::Position(update))?;
         }
+        for frame in engine.drain_rta_updates() {
+            write_json_line(&mut writer, &WorkerEvent::RtaSpectrum(frame))?;
+        }
 
         if engine.audio_thread_finished() {
             let message = "Audio render thread exited unexpectedly after a native output-stream failure or panic".to_string();
@@ -4731,6 +4811,7 @@ fn handle_worker_command(
             loop_start,
             loop_end,
             loop_count,
+            inserts,
         } => {
             engine.send(AudioCommand::Play {
                 id,
@@ -4757,6 +4838,7 @@ fn handle_worker_command(
                 loop_start,
                 loop_end,
                 loop_count,
+                inserts,
             });
             None
         }
@@ -4852,6 +4934,14 @@ fn handle_worker_command(
         }
         WorkerCommand::SetTimePitch { id, settings } => {
             engine.send(AudioCommand::SetTimePitch { id, settings });
+            None
+        }
+        WorkerCommand::UpdateCueInserts { id, inserts } => {
+            engine.send(AudioCommand::UpdateCueInserts { id, inserts });
+            None
+        }
+        WorkerCommand::SetRtaTarget { cue_id } => {
+            engine.send(AudioCommand::SetRtaTarget { cue_id });
             None
         }
         WorkerCommand::SetPlaybackFade {
@@ -5164,6 +5254,7 @@ mod protocol_tests {
             loop_start: 0.0,
             loop_end: 0.0,
             loop_count: -1,
+            inserts: Vec::new(),
         };
         let encoded = serde_json::to_string(&command).expect("command serializes");
         let decoded: WorkerCommand = serde_json::from_str(&encoded).expect("command deserializes");
@@ -5893,6 +5984,7 @@ mod play_batch_tests {
             loop_start: 0.0,
             loop_end: 0.0,
             loop_count: 0,
+            inserts: Vec::new(),
         }
     }
 

@@ -1,11 +1,7 @@
-// Isolated test prototype until the production playback adapters are integrated.
-#![cfg(test)]
-
 //! Foundational, format-aware DSP processing contracts for TaSQ.
 //!
-//! This module establishes the processor/block/serial-chain contract and
-//! isolated control transport. It does not yet connect processing to Legacy
-//! or Sparse playback, define Cue/FX routing, or introduce concrete effects.
+//! This module establishes the processor/block/serial-chain contract,
+//! isolated control transport, and native built-in processors.
 //!
 //! # Threading contract
 //!
@@ -16,16 +12,13 @@
 //!   locking, waiting, logging, I/O, or resource destruction itself.
 //! - A processor's `process` implementation has the same real-time restrictions.
 //! - Do not mutate a render-owned chain from the GUI/control thread. Deliver
-//!   edits through the bounded control port in this prototype.
+//!   edits through the bounded control port.
 //! - Build replacement chains off the render path and return replaced chains
 //!   to the control owner for destruction off the render path.
-//!
-//! The agreed TaSQ routing model will be layered on this foundation: per-Cue
-//! serial Insert chains, per-Cue FX Sends, shared logical FX Buses/Returns with
-//! endpoint-local runtime instances where required. There is intentionally no
-//! Master Insert, Master Send/Return, or FX Master gain in this model.
 
 pub mod control;
+pub mod parametric_eq;
+pub mod rta;
 
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 
@@ -113,6 +106,7 @@ impl<'a> DspAudioBlock<'a> {
         self.samples.len() / self.channels()
     }
 
+    #[allow(dead_code)]
     pub fn samples(&self) -> &[f32] {
         self.samples
     }
@@ -122,6 +116,7 @@ impl<'a> DspAudioBlock<'a> {
     }
 
     /// Returns one complete interleaved frame, or `None` when out of range.
+    #[allow(dead_code)]
     pub fn frame(&self, frame_index: usize) -> Option<&[f32]> {
         let channels = self.channels();
         let start = frame_index.checked_mul(channels)?;
@@ -130,6 +125,7 @@ impl<'a> DspAudioBlock<'a> {
     }
 
     /// Returns one mutable complete interleaved frame, or `None` when out of range.
+    #[allow(dead_code)]
     pub fn frame_mut(&mut self, frame_index: usize) -> Option<&mut [f32]> {
         let channels = self.channels();
         let start = frame_index.checked_mul(channels)?;
@@ -150,6 +146,7 @@ pub enum DspBlockError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DspPrepareError {
     UnsupportedFormat,
+    #[allow(dead_code)]
     InvalidConfiguration,
 }
 
@@ -187,6 +184,7 @@ pub enum DspParameterError {
     UnknownNode,
     Unsupported,
     NonFinite,
+    #[allow(dead_code)]
     InvalidValue,
 }
 
@@ -207,6 +205,7 @@ impl DspNode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_bypass<P>(processor: P, bypassed: bool) -> Self
     where
         P: DspProcessor + 'static,
@@ -258,6 +257,7 @@ impl DspChain {
         self.spec
     }
 
+    #[allow(dead_code)]
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }

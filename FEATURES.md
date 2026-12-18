@@ -35,6 +35,12 @@
 - Выбор Legacy (Rodio) или Sparse Runtime. Настройка движка сохраняется отдельно для приложения и каждого проекта. В режиме Sparse списки выбора аудиоустройств показывают только ASIO.
 - Восстановление аудиоустройств и индикация проблем endpoint в проверенных конфигурациях.
 
+**DSP и эффекты**
+
+- Панель `Insert` для `Audio Cue` с кнопкой `+` для добавления эффектов; обработка выполняется после громкости события (`Cue Volume` / `Fade`) и до `Channel Routing` в `Legacy` и `Sparse Runtime`.
+- `Parametric EQ` с переворотом фазы (`Ø Polarity`), `Bypass`, произвольным числом полос (`Bell`, `Low Shelf`, `High Shelf`, `Notch`; крайние полосы могут работать как `HPF` / `LPF`), интерактивным редактированием графика и защитой окна от сквозных кликов.
+- Встроенный в окно `Parametric EQ` анализатор спектра `RTA` в реальном времени (`20 Hz .. 20 kHz`, `-90 .. 0 dBFS`, пост-EQ сигнал в `Legacy` и `Sparse Runtime`) с тонкой полосой `Peak Hold` и кнопками `RTA` / `Clear Peaks`.
+
 **Inspector и управление**
 
 - Постоянная визуализация выбранной Fade Curve для Playback и Fade In / Fade Out events.
@@ -60,7 +66,7 @@
 
 ### В разработке и планах
 
-- **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Parametric Equalizer, Gate и Limiter; Cue и Master Insert / Send / Return; сохранение хвостов Reverb / Delay после завершения исходной Cue.
+- **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Gate и Limiter; `Send` на группах и `Master Insert` / `Return`; сохранение хвостов Reverb / Delay после завершения исходной Cue.
 - **Generic MIDI Learn / MIDI Map Mode:** назначение MIDI-сообщений на фейдеры, потенциометры, кнопки, команды и параметры эффектов независимо от производителя контроллера.
 - **Playlist:** случайный порядок, бесконечный цикл группы и Crossfade между аудиособытиями.
 - Undo / Redo.
@@ -78,7 +84,7 @@
 - macOS-версия.
 - Полная синхронизация независимых аудиоустройств.
 - Универсальная гарантия производительности для любого количества Cue и любой Dante / ASIO-конфигурации.
-- Перечисленные выше DSP-эффекты, универсальный MIDI Map Mode и функции, отмеченные как находящиеся в разработке.
+- Перечисленные выше незавершённые DSP-эффекты (`Reverb`, `Delay`, `Compressor`, `Gate`, `Limiter`, `Send` / `Return`), универсальный MIDI Map Mode и функции, отмеченные как находящиеся в разработке.
 
 Подробные ограничения приведены в [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
@@ -119,6 +125,12 @@ This document describes the features available in TaSQ 0.9.27 Beta and capabilit
 - Legacy (Rodio) and Sparse Runtime selection. The engine preference is stored separately for the application and each project. Sparse device selectors show ASIO endpoints only.
 - Audio-device recovery and endpoint issue indication in selected configurations.
 
+**DSP & Effects**
+
+- `Insert` panel for `Audio Cue` events with a `+` menu button; insert processing runs post-Cue Volume/Fade and pre-Channel Routing in both `Legacy` and `Sparse Runtime`.
+- Built-in `Parametric EQ` with `Ø Polarity` phase inversion, `Bypass`, arbitrary bands (`Bell`, `Low Shelf`, `High Shelf`, `Notch`, with `HPF` / `LPF` allowed at the outermost frequency edges), interactive plot editing, and click-through protection across the EQ window.
+- Built-in live `RTA` spectrum analyzer inside the `Parametric EQ` window (`20 Hz .. 20 kHz`, `-90 .. 0 dBFS`, post-EQ signal in both `Legacy` and `Sparse Runtime`) with a thin `Peak Hold` trace, `RTA` toggle, and `Clear Peaks`.
+
 **Inspector and controls**
 
 - Persistent visualization of the selected Fade Curve for Playback and Fade In / Fade Out events.
@@ -144,7 +156,7 @@ A long-duration Loop test used TASCAM US-366 ASIO: 12 simultaneously sounding Cu
 
 ### In development and planned
 
-- **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Parametric Equalizer, Gate, and Limiter; Cue and Master Insert / Send / Return; Reverb / Delay tails that continue after the source Cue ends.
+- **Native DSP Effects & Routing:** Reverb, Delay, Compressor, Gate, and Limiter; Group `Send` and `Master Insert` / `Return`; Reverb / Delay tails that continue after the source Cue ends.
 - **Generic MIDI Learn / MIDI Map Mode:** map MIDI messages to faders, knobs, buttons, commands, and effect parameters independently of controller brand.
 - **Playlist:** random playback order, infinite group loop, and crossfade between audio events.
 - Undo / Redo.
@@ -162,6 +174,6 @@ A long-term engine target is support for up to 256 simultaneously sounding Audio
 - macOS version.
 - Full synchronization between independent audio devices.
 - A universal performance guarantee for any number of Cues or any Dante / ASIO configuration.
-- The DSP effects, generic MIDI Map Mode, and other features listed above as in development.
+- The planned DSP effects and routing listed above (`Reverb`, `Delay`, `Compressor`, `Gate`, `Limiter`, `Send` / `Return`), generic MIDI Map Mode, and other features listed above as in development.
 
 See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for detailed limitations.

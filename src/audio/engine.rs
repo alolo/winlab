@@ -3,13 +3,18 @@
 use crate::audio::device_registry::{
     AudioEndpoint, DeviceAvailability, DeviceRegistry, DeviceScanResult,
 };
+use crate::audio::dsp::control::{normalize_cue_inserts, CueInsertControl, DspRenderOwner};
+use crate::audio::dsp::rta::{RtaAnalyzer, RtaSpectrumFrame, RtaTap};
+use crate::audio::dsp::{DspAudioBlock, DspChain, DspFormat, DspProcessSpec};
 use crate::audio::worker::{
     run_audio_worker_manager, spawn_audio_worker, AudioWorkerJobSupervisor,
     AudioWorkerManagerEvent, WorkerEngineMetadata, WorkerStartupConfig, WORKER_PROTOCOL_VERSION,
 };
 use crate::audio::OutputChannelInfo;
 use crate::config::{AudioBackend, AudioPerformanceSettings, PlaybackEngine};
-use crate::cue::{ChannelRoute, CueState, FadeCurve, OutputChannelSetting, TimePitchSettings};
+use crate::cue::{
+    ChannelRoute, CueInsertSlot, CueState, FadeCurve, OutputChannelSetting, TimePitchSettings,
+};
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Host, Sample};
@@ -94,6 +99,8 @@ pub struct AudioPlayRequest {
     pub loop_start: f64,
     pub loop_end: f64,
     pub loop_count: i32,
+    #[serde(default)]
+    pub inserts: Vec<CueInsertSlot>,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +136,7 @@ pub enum AudioCommand {
         loop_start: f64,
         loop_end: f64,
         loop_count: i32, // -1 = бесконечный, >0 = общее число проходов вместе с первым
+        inserts: Vec<CueInsertSlot>,
     },
     /// Internal child-Worker command: prepare several cues and arm them against
     /// one output sample-frame clock. A batch is created from an explicit launch
@@ -184,6 +192,14 @@ pub enum AudioCommand {
     SetTimePitch {
         id: Uuid,
         settings: TimePitchSettings,
+    },
+    UpdateCueInserts {
+        id: Uuid,
+        inserts: Vec<CueInsertSlot>,
+    },
+    /// Enable/disable live post-Insert EQ RTA capture for one Cue ID (None disables).
+    SetRtaTarget {
+        cue_id: Option<Uuid>,
     },
     /// Update the configured playback envelope of an active Audio Cue.
     SetPlaybackFade {
@@ -513,6 +529,7 @@ pub struct AudioEngine {
     playback_blocked: AtomicBool,
     pub cmd_tx: Sender<AudioCommand>,
     pub pos_rx: Receiver<PositionUpdate>,
+    rta_rx: Receiver<RtaSpectrumFrame>,
     pub output_devices: Vec<String>,
     /// Central cross-backend output endpoint registry, including offline devices.
     pub device_registry: DeviceRegistry,
@@ -697,6 +714,7 @@ impl AudioEngine {
         // queue prevents a slow worker startup from blocking the GUI thread.
         let (manager_command_tx, manager_command_rx) = unbounded::<AudioCommand>();
         let (manager_position_tx, manager_position_rx) = bounded::<PositionUpdate>(4096);
+        let (_manager_unused_rta_tx, manager_rta_rx) = bounded::<RtaSpectrumFrame>(1);
         let manager_registry_endpoints = registry.snapshot_endpoints();
         let manager_shutdown = Arc::new(AtomicBool::new(false));
         let manager_shutdown_thread = manager_shutdown.clone();
@@ -723,6 +741,7 @@ impl AudioEngine {
             playback_blocked: AtomicBool::new(false),
             cmd_tx: manager_command_tx,
             pos_rx: manager_position_rx,
+            rta_rx: manager_rta_rx,
             output_devices: metadata.output_devices,
             device_registry: registry,
             input_devices: metadata.input_devices,
@@ -1046,6 +1065,7 @@ impl AudioEngine {
 
         let (cmd_tx, cmd_rx) = bounded::<AudioCommand>(256);
         let (pos_tx, pos_rx) = bounded::<PositionUpdate>(1024);
+        let (rta_tx, rta_rx) = bounded::<RtaSpectrumFrame>(16);
         let output_settings_by_device = Arc::new(RwLock::new(HashMap::new()));
         let _initial_output_settings = shared_output_settings(
             &output_settings_by_device,
@@ -1067,6 +1087,7 @@ impl AudioEngine {
                 worker_default_device,
                 cmd_rx,
                 pos_tx,
+                rta_tx,
                 worker_output_settings,
                 worker_output_peak_meter,
                 performance,
@@ -1121,6 +1142,7 @@ impl AudioEngine {
             playback_blocked: AtomicBool::new(false),
             cmd_tx,
             pos_rx,
+            rta_rx,
             output_devices,
             device_registry,
             input_devices,
@@ -1159,6 +1181,7 @@ impl AudioEngine {
     ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = bounded::<AudioCommand>(256);
         let (pos_tx, pos_rx) = bounded::<PositionUpdate>(1024);
+        let (rta_tx, rta_rx) = bounded::<RtaSpectrumFrame>(16);
         let output_settings_by_device = Arc::new(RwLock::new(HashMap::new()));
         let worker_output_settings = output_settings_by_device.clone();
         let output_peak_meter = Arc::new(AtomicU32::new(0));
@@ -1172,6 +1195,7 @@ impl AudioEngine {
                 include_full_device_metadata,
                 cmd_rx,
                 pos_tx,
+                rta_tx,
                 worker_output_settings,
                 worker_output_peak_meter,
                 performance,
@@ -1205,6 +1229,7 @@ impl AudioEngine {
             playback_blocked: AtomicBool::new(false),
             cmd_tx,
             pos_rx,
+            rta_rx,
             output_devices: ready.output_devices,
             device_registry: DeviceRegistry::default(),
             input_devices: vec!["Default Input".to_string()],
@@ -1704,6 +1729,14 @@ impl AudioEngine {
     /// This is consumed by the audio worker's IPC loop, not by the output callback.
     pub(crate) fn take_output_peak(&self) -> f32 {
         f32::from_bits(self.output_peak_meter.swap(0, Ordering::Relaxed)).max(0.0)
+    }
+
+    pub(crate) fn drain_rta_updates(&self) -> Vec<RtaSpectrumFrame> {
+        let mut frames = Vec::new();
+        while let Ok(frame) = self.rta_rx.try_recv() {
+            frames.push(frame);
+        }
+        frames
     }
 
     /// Refresh global-output metadata after its endpoint worker has been
@@ -2899,7 +2932,10 @@ struct PendingStopCompletion {
 }
 
 enum CuePlaybackSink {
-    Legacy(rodio::Player),
+    Legacy {
+        sink: rodio::Player,
+        volume_bits: Arc<AtomicU32>,
+    },
     Sparse {
         control: sparse_runtime_control::SparseCueControlHandle,
         key: sparse_runtime_contract::CueKey,
@@ -2909,49 +2945,52 @@ enum CuePlaybackSink {
 impl CuePlaybackSink {
     fn stop(&self) {
         match self {
-            Self::Legacy(sink) => sink.stop(),
+            Self::Legacy { sink, .. } => sink.stop(),
             Self::Sparse { control, .. } => control.stop(),
         }
     }
 
     fn pause(&self) {
         match self {
-            Self::Legacy(sink) => sink.pause(),
+            Self::Legacy { sink, .. } => sink.pause(),
             Self::Sparse { control, .. } => control.pause(),
         }
     }
 
     fn play(&self) {
         match self {
-            Self::Legacy(sink) => sink.play(),
+            Self::Legacy { sink, .. } => sink.play(),
             Self::Sparse { control, .. } => control.play(),
         }
     }
 
     fn is_paused(&self) -> bool {
         match self {
-            Self::Legacy(sink) => sink.is_paused(),
+            Self::Legacy { sink, .. } => sink.is_paused(),
             Self::Sparse { control, .. } => control.is_paused(),
         }
     }
 
     fn empty(&self) -> bool {
         match self {
-            Self::Legacy(sink) => sink.empty(),
+            Self::Legacy { sink, .. } => sink.empty(),
             Self::Sparse { control, .. } => control.empty(),
         }
     }
 
     fn set_volume(&self, volume: f32) {
         match self {
-            Self::Legacy(sink) => sink.set_volume(volume),
+            Self::Legacy { volume_bits, .. } => {
+                let sanitized = if volume.is_finite() { volume } else { 0.0 };
+                volume_bits.store(sanitized.to_bits(), Ordering::Release);
+            }
             Self::Sparse { control, .. } => control.set_volume(volume),
         }
     }
 
     fn sparse_key(&self) -> Option<sparse_runtime_contract::CueKey> {
         match self {
-            Self::Legacy(_) => None,
+            Self::Legacy { .. } => None,
             Self::Sparse { key, .. } => Some(*key),
         }
     }
@@ -2968,6 +3007,9 @@ struct ActivePlayer {
     current_volume: f32,
     volume_automation_enabled: bool,
     volume_automation: Vec<[f64; 2]>,
+    inserts: Vec<CueInsertSlot>,
+    dsp_control: Option<CueInsertControl>,
+    rta_tap: Option<Arc<RtaTap>>,
     time_pitch: Arc<RwLock<TimePitchSettings>>,
     position_state: Arc<AtomicU64>,
     prefetch_underrun_count: Arc<AtomicU64>,
@@ -5857,6 +5899,177 @@ fn channel_router_reaper() -> Option<&'static Sender<ChannelRouterRetiredBuffers
         .as_ref()
 }
 
+static DSP_CHAIN_REAPER: OnceLock<Option<Sender<DspChain>>> = OnceLock::new();
+
+fn dsp_chain_reaper() -> Option<&'static Sender<DspChain>> {
+    DSP_CHAIN_REAPER
+        .get_or_init(|| {
+            let (sender, receiver) = bounded::<DspChain>(256);
+            match thread::Builder::new()
+                .name("tasq-dsp-chain-reaper".to_string())
+                .spawn(move || {
+                    while let Ok(chain) = receiver.recv() {
+                        drop(chain);
+                    }
+                }) {
+                Ok(_) => Some(sender),
+                Err(error) => {
+                    error!("Could not start DSP chain reaper thread: {error}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn retire_dsp_chain_off_thread(chain: DspChain) {
+    if let Some(reaper) = dsp_chain_reaper() {
+        let _ = reaper.try_send(chain);
+    }
+}
+
+/// Applies Cue-level volume/fade atomics and runs per-Cue serial DSP Inserts
+/// strictly in the Cue's native channel count before endpoint `ChannelRouter`.
+struct CueGainAndInsertSource<S> {
+    source: S,
+    channels: usize,
+    gain_bits: Arc<AtomicU32>,
+    current_gain: f32,
+    gain_step_per_frame: f32,
+    dsp_format: DspFormat,
+    dsp_owner: DspRenderOwner,
+    dsp_poll_countdown: usize,
+    rta_tap: Option<Arc<RtaTap>>,
+    frame_buf: Vec<f32>,
+    frame_cursor: usize,
+}
+
+impl<S> CueGainAndInsertSource<S>
+where
+    S: Source,
+{
+    #[cfg(test)]
+    fn new(
+        source: S,
+        gain_bits: Arc<AtomicU32>,
+        initial_gain: f32,
+        dsp_format: DspFormat,
+        dsp_owner: DspRenderOwner,
+    ) -> Self {
+        Self::new_with_rta(source, gain_bits, initial_gain, dsp_format, dsp_owner, None)
+    }
+
+    fn new_with_rta(
+        source: S,
+        gain_bits: Arc<AtomicU32>,
+        initial_gain: f32,
+        dsp_format: DspFormat,
+        dsp_owner: DspRenderOwner,
+        rta_tap: Option<Arc<RtaTap>>,
+    ) -> Self {
+        let _ = dsp_chain_reaper();
+        let channels = dsp_format.channels() as usize;
+        let sr = dsp_format.sample_rate_hz().max(1) as f32;
+        let sanitized_initial = if initial_gain.is_finite() {
+            initial_gain
+        } else {
+            0.0
+        };
+        Self {
+            source,
+            channels,
+            gain_bits,
+            current_gain: sanitized_initial,
+            gain_step_per_frame: 1.0 / (sr * 0.003).max(1.0),
+            dsp_format,
+            dsp_owner,
+            dsp_poll_countdown: 0,
+            rta_tap,
+            frame_buf: vec![0.0_f32; channels],
+            frame_cursor: channels,
+        }
+    }
+}
+
+impl<S> Iterator for CueGainAndInsertSource<S>
+where
+    S: Source,
+{
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<f32> {
+        if self.frame_cursor >= self.channels {
+            for sample in &mut self.frame_buf {
+                *sample = self.source.next()?;
+            }
+            let target_raw = f32::from_bits(self.gain_bits.load(Ordering::Acquire));
+            let target_gain = if target_raw.is_finite() {
+                target_raw
+            } else {
+                0.0
+            };
+            let delta = target_gain - self.current_gain;
+            if delta.abs() <= self.gain_step_per_frame {
+                self.current_gain = target_gain;
+            } else {
+                self.current_gain += delta.signum() * self.gain_step_per_frame;
+            }
+            for sample in &mut self.frame_buf {
+                *sample *= self.current_gain;
+            }
+
+            if self.dsp_poll_countdown == 0 {
+                self.dsp_owner.service_commands_now();
+                self.dsp_poll_countdown = 31;
+            } else {
+                self.dsp_poll_countdown -= 1;
+            }
+            if self.dsp_owner.has_active_chain() {
+                if let Ok(mut block) = DspAudioBlock::new(&mut self.frame_buf, self.dsp_format) {
+                    let _ = self.dsp_owner.process_active_block(&mut block);
+                }
+            }
+            if let Some(rta_tap) = &self.rta_tap {
+                rta_tap.push_frame(&self.frame_buf);
+            }
+            self.frame_cursor = 0;
+        }
+        let sample = self.frame_buf[self.frame_cursor];
+        self.frame_cursor += 1;
+        Some(sample)
+    }
+}
+
+impl<S> Drop for CueGainAndInsertSource<S> {
+    fn drop(&mut self) {
+        if let Some(chain) = self.dsp_owner.take_active_for_reaper() {
+            retire_dsp_chain_off_thread(chain);
+        }
+    }
+}
+
+impl<S> Source for CueGainAndInsertSource<S>
+where
+    S: Source,
+{
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> std::num::NonZeroU16 {
+        self.source.channels()
+    }
+
+    fn sample_rate(&self) -> std::num::NonZeroU32 {
+        self.source.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.source.total_duration()
+    }
+}
+
 struct ChannelRouter<S> {
     source: S,
     input_channels: usize,
@@ -6787,6 +7000,15 @@ fn prepare_cue_source_pipeline(
     })
 }
 
+type LegacySinkOpenResult = (
+    rodio::Player,
+    Arc<AtomicU32>,
+    u32,
+    LoopUpdateControl,
+    Option<CueInsertControl>,
+    Option<Arc<RtaTap>>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn open_sink_at(
     mixer: &rodio::mixer::Mixer,
@@ -6827,7 +7049,9 @@ fn open_sink_at(
     start_frame_gate: Option<Arc<AtomicU64>>,
     sample_frame_clock: Option<Arc<AtomicU64>>,
     start_frame_observed: Option<Arc<AtomicU64>>,
-) -> Option<(rodio::Player, u32, LoopUpdateControl)> {
+    inserts: Vec<CueInsertSlot>,
+    existing_rta_tap: Option<Arc<RtaTap>>,
+) -> Option<LegacySinkOpenResult> {
     let decoded = open_cue_decoder_source(
         file_path,
         offset_secs,
@@ -6871,9 +7095,32 @@ fn open_sink_at(
         },
     )?;
     let source_sample_rate = prepared.source_sample_rate;
+    let source_channels = prepared.source_channels;
     let loop_update_control = prepared.loop_update_control;
-    let routed = ChannelRouter::new_with_profile(
+    let sanitized_initial = if initial_vol.is_finite() {
+        initial_vol
+    } else {
+        0.0
+    };
+    let volume_bits = Arc::new(AtomicU32::new(sanitized_initial.to_bits()));
+    let dsp_format = DspFormat::new(
+        source_sample_rate.max(1),
+        source_channels.clamp(1, u16::MAX as usize) as u16,
+    )?;
+    let dsp_spec = DspProcessSpec::new(dsp_format, 64)?;
+    let (dsp_control, dsp_owner) = CueInsertControl::new(dsp_spec, inserts);
+    let rta_tap = existing_rta_tap.unwrap_or_else(|| Arc::new(RtaTap::new(source_sample_rate)));
+    rta_tap.set_sample_rate_hz(source_sample_rate);
+    let inserted = CueGainAndInsertSource::new_with_rta(
         prepared.source,
+        volume_bits.clone(),
+        sanitized_initial,
+        dsp_format,
+        dsp_owner,
+        Some(rta_tap.clone()),
+    );
+    let routed = ChannelRouter::new_with_profile(
+        inserted,
         routes,
         output_settings,
         output_gains,
@@ -6892,7 +7139,9 @@ fn open_sink_at(
     // source already has the final multichannel layout when Rodio creates the
     // mixer adapter, preventing an initial mono/512-sample bootstrap.
     let (player, queue_source) = rodio::Player::new();
-    player.set_volume(initial_vol);
+    // Cue Volume / Playback Fade / Dynamic Fade are applied in CueGainAndInsertSource
+    // before Cue Insert; keep the downstream Rodio player at unity gain.
+    player.set_volume(1.0);
     if initially_paused {
         player.pause();
     }
@@ -6914,13 +7163,28 @@ fn open_sink_at(
     if !initially_paused {
         player.play();
     }
-    Some((player, source_sample_rate, loop_update_control))
+    Some((
+        player,
+        volume_bits,
+        source_sample_rate,
+        loop_update_control,
+        Some(dsp_control),
+        Some(rta_tap),
+    ))
 }
 
 /// Builds a production Sparse Cue payload from the same prepared decoder,
 /// loop, Speed/Pitch, PCM prefetch and Volume Automation pipeline as Legacy.
 /// Routing is kept live through shared control-side snapshots; each Cue is
 /// resampled at its source channel count and mixed by the endpoint renderer.
+type SparseSinkOpenResult = (
+    CuePlaybackSink,
+    u32,
+    LoopUpdateControl,
+    Option<CueInsertControl>,
+    Option<Arc<RtaTap>>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn open_sparse_sink_at(
     runtime: &mut sparse_runtime_bridge::SparseRuntimeEndpointControl,
@@ -6960,7 +7224,9 @@ fn open_sparse_sink_at(
     start_frame_gate: Option<Arc<AtomicU64>>,
     sample_frame_clock: Option<Arc<AtomicU64>>,
     start_frame_observed: Option<Arc<AtomicU64>>,
-) -> Option<(CuePlaybackSink, u32, LoopUpdateControl)> {
+    inserts: Vec<CueInsertSlot>,
+    existing_rta_tap: Option<Arc<RtaTap>>,
+) -> Option<SparseSinkOpenResult> {
     let decoded = open_cue_decoder_source(
         file_path,
         offset_secs,
@@ -7020,14 +7286,23 @@ fn open_sparse_sink_at(
     if initially_paused {
         control.pause();
     }
-    let payload = sparse_runtime_bridge::SparseRuntimeEndpointControl::prepare_payload(
-        source,
-        source_channels.get() as usize,
-        output_channels,
-        routes,
-        output_gains,
-        control.render_control(),
-    );
+    let dsp_format = DspFormat::new(endpoint_rate.get(), source_channels.get())?;
+    let dsp_spec = DspProcessSpec::new(dsp_format, 64)?;
+    let (dsp_control, dsp_owner) = CueInsertControl::new(dsp_spec, inserts);
+    let rta_tap = existing_rta_tap.unwrap_or_else(|| Arc::new(RtaTap::new(endpoint_rate.get())));
+    rta_tap.set_sample_rate_hz(endpoint_rate.get());
+    let payload =
+        sparse_runtime_bridge::SparseRuntimeEndpointControl::prepare_payload_with_dsp_and_rta(
+            source,
+            source_channels.get() as usize,
+            output_channels,
+            routes,
+            output_gains,
+            control.render_control(),
+            endpoint_rate.get(),
+            Some(dsp_owner),
+            Some(rta_tap.clone()),
+        );
 
     if let Err(rejected_payload) = runtime.try_add_payload(key, payload) {
         // The payload is returned intact and dropped here on the Worker thread,
@@ -7040,6 +7315,8 @@ fn open_sparse_sink_at(
         CuePlaybackSink::Sparse { control, key },
         source_sample_rate,
         loop_update_control,
+        Some(dsp_control),
+        Some(rta_tap),
     ))
 }
 
@@ -8404,6 +8681,7 @@ fn audio_worker(
     initial_device_name: String,
     cmd_rx: Receiver<AudioCommand>,
     pos_tx: Sender<PositionUpdate>,
+    rta_tx: Sender<RtaSpectrumFrame>,
     output_settings_by_device: OutputSettingsByDevice,
     output_peak_meter: Arc<AtomicU32>,
     performance: AudioPerformanceSettings,
@@ -8535,6 +8813,7 @@ fn audio_worker(
         initial_device_name,
         cmd_rx,
         pos_tx,
+        rta_tx,
         output_settings_by_device,
         output_peak_meter,
         performance,
@@ -8549,6 +8828,7 @@ fn audio_worker_directsound(
     include_full_device_metadata: bool,
     cmd_rx: Receiver<AudioCommand>,
     pos_tx: Sender<PositionUpdate>,
+    rta_tx: Sender<RtaSpectrumFrame>,
     output_settings_by_device: OutputSettingsByDevice,
     output_peak_meter: Arc<AtomicU32>,
     performance: AudioPerformanceSettings,
@@ -8695,6 +8975,7 @@ fn audio_worker_directsound(
                 current_device,
                 cmd_rx,
                 pos_tx,
+                rta_tx,
                 output_settings_by_device,
                 output_peak_meter,
                 performance,
@@ -8966,6 +9247,7 @@ fn audio_worker_loop(
     initial_device_name: String,
     cmd_rx: Receiver<AudioCommand>,
     pos_tx: Sender<PositionUpdate>,
+    rta_tx: Sender<RtaSpectrumFrame>,
     output_settings_by_device: OutputSettingsByDevice,
     output_peak_meter: Arc<AtomicU32>,
     mut performance: AudioPerformanceSettings,
@@ -8977,6 +9259,9 @@ fn audio_worker_loop(
     let mut players: Vec<ActivePlayer> = Vec::new();
     let (retired_automation_points_tx, retired_automation_points_rx) = bounded(1_024);
     let test_generation = Arc::new(AtomicU64::new(0));
+    let mut rta_target_cue: Option<Uuid> = None;
+    let mut rta_analyzer = RtaAnalyzer::new();
+    let mut next_rta_emit = Instant::now();
     let tick = Duration::from_millis(5);
 
     loop {
@@ -9221,6 +9506,9 @@ fn audio_worker_loop(
                 AudioCommand::SetInputDevice(dev_name) => {
                     info!("Selected input audio device: {}", dev_name);
                 }
+                AudioCommand::SetRtaTarget { cue_id } => {
+                    rta_target_cue = cue_id;
+                }
                 AudioCommand::PlayBatch {
                     transaction_id,
                     cues,
@@ -9262,6 +9550,15 @@ fn audio_worker_loop(
 
         while let Ok(retired_points) = retired_automation_points_rx.try_recv() {
             drop(retired_points);
+        }
+
+        for player in &players {
+            if let Some(tap) = &player.rta_tap {
+                let should_enable = !player.stopping && rta_target_cue == Some(player.id);
+                if tap.is_enabled() != should_enable {
+                    tap.set_enabled(should_enable);
+                }
+            }
         }
 
         // Forward Reaper acknowledgements away from the native callback.
@@ -9397,6 +9694,9 @@ fn audio_worker_loop(
             }
 
             if player_is_paused(&streams, player) {
+                if let Some(dsp) = &mut player.dsp_control {
+                    dsp.drain_receipts();
+                }
                 let _ = pos_tx.try_send(PositionUpdate {
                     id: player.id,
                     generation: player.generation,
@@ -9577,6 +9877,9 @@ fn audio_worker_loop(
                     .store(capture_iteration, Ordering::Release);
             }
 
+            if let Some(dsp) = &mut player.dsp_control {
+                dsp.drain_receipts();
+            }
             let loops_remaining = player.render_loop_remaining_state.load(Ordering::Acquire);
             let cue_end_reached = cue_end_should_stop(
                 pos,
@@ -9754,6 +10057,24 @@ fn audio_worker_loop(
         #[cfg(target_os = "windows")]
         pump_directsound_queues(&mut streams);
 
+        let rta_now = Instant::now();
+        if rta_now >= next_rta_emit {
+            if let Some(target_cue_id) = rta_target_cue {
+                if let Some(player) = players.iter().rev().find(|player| {
+                    player.id == target_cue_id
+                        && !player.stopping
+                        && !player_is_paused(&streams, player)
+                }) {
+                    if let Some(tap) = &player.rta_tap {
+                        if let Some(frame) = rta_analyzer.analyze_tap(target_cue_id, tap) {
+                            let _ = rta_tx.try_send(frame);
+                        }
+                    }
+                }
+            }
+            next_rta_emit = rta_now + Duration::from_millis(33);
+        }
+
         std::thread::sleep(tick);
     }
 }
@@ -9868,6 +10189,7 @@ fn handle_play_batch(
                 loop_start: cue.loop_start,
                 loop_end: cue.loop_end,
                 loop_count: cue.loop_count,
+                inserts: cue.inserts,
             },
             backend,
             playback_engine,
@@ -10152,6 +10474,7 @@ fn handle_command(
             loop_start,
             loop_end,
             loop_count,
+            mut inserts,
         } => {
             let prepare_started = Instant::now();
             volume_automation.retain(|point| point[0].is_finite() && point[1].is_finite());
@@ -10161,6 +10484,7 @@ fn handle_command(
                 point[1] = point[1].clamp(0.0, 1.0);
             }
             sanitize_time_pitch_settings(&mut time_pitch);
+            normalize_cue_inserts(&mut inserts);
             // A second GO on the same cue replaces its decoder from the start
             // marker. Do not hard-stop the previous sink at a non-zero sample:
             // give it a very short fade-out tail to avoid an audible click.
@@ -10435,6 +10759,8 @@ fn handle_command(
                     scheduled_start_gate.clone(),
                     sample_frame_clock.clone(),
                     start_frame_observed.clone(),
+                    inserts.clone(),
+                    None,
                 )
             } else {
                 None
@@ -10518,12 +10844,23 @@ fn handle_command(
                     scheduled_start_gate.clone(),
                     sample_frame_clock.clone(),
                     start_frame_observed.clone(),
+                    inserts.clone(),
+                    None,
                 );
                 drop(pump_during_prefetch);
-                legacy_result
-                    .map(|(sink, rate, control)| (CuePlaybackSink::Legacy(sink), rate, control))
+                legacy_result.map(|(sink, volume_bits, rate, control, dsp_control, rta_tap)| {
+                    (
+                        CuePlaybackSink::Legacy { sink, volume_bits },
+                        rate,
+                        control,
+                        dsp_control,
+                        rta_tap,
+                    )
+                })
             };
-            let Some((sink, source_sample_rate, loop_update_control)) = sink_result else {
+            let Some((sink, source_sample_rate, loop_update_control, dsp_control, rta_tap)) =
+                sink_result
+            else {
                 warn!("Cannot open audio file for playback: {:?}", file);
                 return;
             };
@@ -10555,6 +10892,9 @@ fn handle_command(
                 current_volume: initial_volume,
                 volume_automation_enabled,
                 volume_automation,
+                inserts,
+                dsp_control,
+                rta_tap,
                 time_pitch: time_pitch_state,
                 position_state,
                 prefetch_underrun_count,
@@ -10973,6 +11313,8 @@ fn handle_command(
                         None,
                         endpoint_frame_clock.clone(),
                         None,
+                        player.inserts.clone(),
+                        player.rta_tap.clone(),
                     )
                 } else {
                     None
@@ -11023,12 +11365,28 @@ fn handle_command(
                         None,
                         endpoint_frame_clock,
                         None,
+                        player.inserts.clone(),
+                        player.rta_tap.clone(),
                     );
                     drop(pump_during_prefetch);
-                    legacy_result
-                        .map(|(sink, rate, control)| (CuePlaybackSink::Legacy(sink), rate, control))
+                    legacy_result.map(|(sink, volume_bits, rate, control, dsp_control, rta_tap)| {
+                        (
+                            CuePlaybackSink::Legacy { sink, volume_bits },
+                            rate,
+                            control,
+                            dsp_control,
+                            rta_tap,
+                        )
+                    })
                 };
-                if let Some((new_sink, source_sample_rate, loop_update_control)) = new_sink_result {
+                if let Some((
+                    new_sink,
+                    source_sample_rate,
+                    loop_update_control,
+                    new_dsp_control,
+                    new_rta_tap,
+                )) = new_sink_result
+                {
                     info!(
                         "AUDIO_SEEK_SOURCE_REPLACED: cue_id={}, generation={}, requested_position={:.6}, clamped_position={:.6}, effective_position={:.6}, cue_start={:.6}, fade_in_origin={:.6}, fade_in_elapsed={:.6}, paused={}, fade_in_gain={:.6}, fade_out_gain={:.6}, initial_volume={:.6}, rendered_loop_passes={}",
                         id,
@@ -11046,6 +11404,8 @@ fn handle_command(
                         completed_passes_for_seek
                     );
                     player.sink = new_sink;
+                    player.dsp_control = new_dsp_control;
+                    player.rta_tap = new_rta_tap;
                     player.loops_remaining = loops_remaining_for_seek;
                     player.loop_iterations = loop_iterations_for_seek;
                     player.last_reported_loop_iterations = completed_loops;
@@ -11384,6 +11744,18 @@ fn handle_command(
                 *player.time_pitch.write() = settings;
             }
         }
+        AudioCommand::UpdateCueInserts { id, mut inserts } => {
+            normalize_cue_inserts(&mut inserts);
+            for player in players
+                .iter_mut()
+                .filter(|player| player.id == id && !player.stopping)
+            {
+                player.inserts = inserts.clone();
+                if let Some(dsp) = &mut player.dsp_control {
+                    dsp.apply_inserts(inserts.clone());
+                }
+            }
+        }
 
         AudioCommand::SetPlaybackFade {
             id,
@@ -11635,6 +12007,7 @@ fn handle_command(
         | AudioCommand::UpdateDeviceRegistry { .. }
         | AudioCommand::ProbeExhaustedRecoveries
         | AudioCommand::SetInputDevice(_)
+        | AudioCommand::SetRtaTarget { .. }
         | AudioCommand::Shutdown => {}
     }
 }
@@ -12063,7 +12436,10 @@ mod seek_transport_tests {
     fn legacy_seek_resumes_a_previously_playing_cue() {
         let (player, _queue_source) = rodio::Player::new();
         player.pause(); // Seek sinks are prepared paused until state is restored.
-        let sink = CuePlaybackSink::Legacy(player);
+        let sink = CuePlaybackSink::Legacy {
+            sink: player,
+            volume_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+        };
 
         restore_seek_sink_transport(&sink, false);
 
@@ -12074,7 +12450,10 @@ mod seek_transport_tests {
     fn legacy_seek_keeps_a_previously_paused_cue_paused() {
         let (player, _queue_source) = rodio::Player::new();
         player.pause();
-        let sink = CuePlaybackSink::Legacy(player);
+        let sink = CuePlaybackSink::Legacy {
+            sink: player,
+            volume_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+        };
 
         restore_seek_sink_transport(&sink, true);
 
@@ -13877,6 +14256,311 @@ mod channel_router_tests {
         let output: Vec<f32> = router.take(2).collect();
 
         assert_eq!(output, vec![0.0, 0.75]);
+    }
+
+    #[test]
+    fn cue_insert_matches_between_legacy_and_sparse_pipelines_after_gain_and_before_routing() {
+        use crate::audio::dsp::control::CueInsertControl;
+        use crate::audio::dsp::{DspFormat, DspProcessSpec};
+        use crate::audio::engine::sparse_runtime_control::SparseCueControlHandle;
+        use crate::audio::engine::sparse_runtime_renderer::{
+            SparseCueRenderResources, SparseEndpointOutputSetting,
+        };
+        use crate::cue::{
+            CueInsertEffect, CueInsertSlot, EqBand, EqFilterType, ParametricEqSettings,
+        };
+
+        let frames = 256;
+        let mut input = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / 48_000.0;
+            let l = (2.0 * std::f32::consts::PI * 1_000.0 * t).sin() * 0.4
+                + (2.0 * std::f32::consts::PI * 50.0 * t).sin() * 0.3;
+            let r = (2.0 * std::f32::consts::PI * 2_000.0 * t).sin() * 0.3;
+            input.push(l);
+            input.push(r);
+        }
+
+        let mut eq = ParametricEqSettings {
+            bands: vec![
+                EqBand::new(1, EqFilterType::Hpf, 120.0, 0.0, 0.707),
+                EqBand::new(2, EqFilterType::Bell, 1_000.0, 6.0, 1.5),
+            ],
+            invert_polarity: true,
+        };
+        eq.normalize();
+        let inserts = vec![CueInsertSlot {
+            id: 1,
+            bypass: false,
+            effect: CueInsertEffect::ParametricEq(eq),
+        }];
+
+        let routes = Arc::new(RwLock::new(vec![
+            ChannelRoute {
+                active: true,
+                master_enabled: true,
+                output_channel: 0,
+                output_channels: vec![0, 2],
+                gain_db: -6.0,
+            },
+            ChannelRoute {
+                active: true,
+                master_enabled: true,
+                output_channel: 3,
+                output_channels: vec![3],
+                gain_db: 0.0,
+            },
+        ]));
+        let output_settings = Arc::new(RwLock::new(vec![OutputChannelSetting::default(); 4]));
+        let output_gains = Arc::new(RwLock::new(vec![0.0; 4]));
+        let initial_gain = 0.5_f32;
+        let dsp_format = DspFormat::new(48_000, 2).unwrap();
+        let dsp_spec = DspProcessSpec::new(dsp_format, 64).unwrap();
+
+        // Legacy: CueGainAndInsertSource -> ChannelRouter
+        let legacy_src = SamplesBuffer::new(
+            std::num::NonZeroU16::new(2).unwrap(),
+            std::num::NonZeroU32::new(48_000).unwrap(),
+            input.clone(),
+        );
+        let gain_bits = Arc::new(AtomicU32::new(initial_gain.to_bits()));
+        let (mut legacy_ctrl, legacy_owner) = CueInsertControl::new(dsp_spec, inserts.clone());
+        let legacy_insert = CueGainAndInsertSource::new(
+            legacy_src,
+            gain_bits,
+            initial_gain,
+            dsp_format,
+            legacy_owner,
+        );
+        let legacy_router = ChannelRouter::new(
+            legacy_insert,
+            routes.clone(),
+            output_settings,
+            output_gains.clone(),
+            4,
+        );
+        let mut legacy_out = Vec::with_capacity(frames * 4);
+        for s in legacy_router.take(frames * 4) {
+            legacy_out.push(s);
+        }
+
+        // Sparse: SparseCueRenderResources with CueInsertControl
+        let mut sparse_src: super::sparse_runtime_renderer::SparseSource =
+            Box::new(SamplesBuffer::new(
+                std::num::NonZeroU16::new(2).unwrap(),
+                std::num::NonZeroU32::new(48_000).unwrap(),
+                input,
+            ));
+        let sparse_handle = SparseCueControlHandle::new();
+        sparse_handle.set_volume(initial_gain);
+        let (mut sparse_ctrl, sparse_owner) = CueInsertControl::new(dsp_spec, inserts.clone());
+        let mut sparse_res = SparseCueRenderResources::new_live_with_dsp(
+            2,
+            4,
+            routes,
+            output_gains,
+            1.0,
+            sparse_handle.render_control(),
+            48_000,
+            Some(sparse_owner),
+        );
+        let sparse_settings = [SparseEndpointOutputSetting {
+            active: true,
+            gain_linear: 1.0,
+        }; 4];
+        let mut sparse_out = Vec::with_capacity(frames * 4);
+        let mut out_frame = [0.0_f32; 4];
+        for _ in 0..frames {
+            out_frame.fill(0.0);
+            sparse_res.mix_next_frame_into(&mut sparse_src, &mut out_frame, &sparse_settings, 1.0);
+            sparse_out.extend_from_slice(&out_frame);
+        }
+
+        assert_eq!(legacy_out.len(), sparse_out.len());
+        for (idx, (l, s)) in legacy_out.iter().zip(&sparse_out).enumerate() {
+            assert!(
+                (l - s).abs() < 1e-5,
+                "legacy vs sparse mismatch at sample {idx}: legacy={l}, sparse={s}"
+            );
+        }
+
+        // Live parameter edit without clearing/restarting the cue.
+        let mut live_updated = inserts;
+        let CueInsertEffect::ParametricEq(ref mut eq) = live_updated[0].effect;
+        eq.invert_polarity = false;
+        legacy_ctrl.apply_inserts(live_updated.clone());
+        sparse_ctrl.apply_inserts(live_updated);
+    }
+
+    #[test]
+    fn rta_tap_reflects_post_eq_filtering_identically_in_legacy_and_sparse() {
+        use crate::audio::dsp::control::CueInsertControl;
+        use crate::audio::dsp::rta::{rta_bin_band_hz, RtaAnalyzer, RtaTap};
+        use crate::audio::dsp::{DspFormat, DspProcessSpec};
+        use crate::audio::engine::sparse_runtime_control::SparseCueControlHandle;
+        use crate::audio::engine::sparse_runtime_renderer::{
+            SparseCueRenderResources, SparseEndpointOutputSetting,
+        };
+        use crate::cue::{
+            CueInsertEffect, CueInsertSlot, EqBand, EqFilterType, ParametricEqSettings,
+        };
+
+        let frames = 2_048;
+        let sr = 48_000_u32;
+        let mut input = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let s = (2.0 * std::f32::consts::PI * 100.0 * t).sin() * 0.45
+                + (2.0 * std::f32::consts::PI * 2_000.0 * t).sin() * 0.45;
+            input.push(s);
+            input.push(s);
+        }
+
+        let mut eq = ParametricEqSettings {
+            bands: vec![EqBand::new(1, EqFilterType::Hpf, 800.0, 0.0, 0.707)],
+            invert_polarity: false,
+        };
+        eq.normalize();
+        let inserts = vec![CueInsertSlot {
+            id: 1,
+            bypass: false,
+            effect: CueInsertEffect::ParametricEq(eq),
+        }];
+
+        let routes = Arc::new(RwLock::new(vec![ChannelRoute {
+            active: true,
+            master_enabled: true,
+            output_channel: 0,
+            output_channels: vec![0, 1],
+            gain_db: 0.0,
+        }]));
+        let output_settings = Arc::new(RwLock::new(vec![OutputChannelSetting::default(); 2]));
+        let output_gains = Arc::new(RwLock::new(vec![0.0; 2]));
+        let dsp_format = DspFormat::new(sr, 2).unwrap();
+        let dsp_spec = DspProcessSpec::new(dsp_format, 64).unwrap();
+
+        let legacy_tap = Arc::new(RtaTap::new(sr));
+        legacy_tap.set_enabled(true);
+        let (_, legacy_owner) = CueInsertControl::new(dsp_spec, inserts.clone());
+        let legacy_src = SamplesBuffer::new(
+            std::num::NonZeroU16::new(2).unwrap(),
+            std::num::NonZeroU32::new(sr).unwrap(),
+            input.clone(),
+        );
+        let legacy_gain = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let legacy_insert = CueGainAndInsertSource::new_with_rta(
+            legacy_src,
+            legacy_gain,
+            1.0,
+            dsp_format,
+            legacy_owner,
+            Some(legacy_tap.clone()),
+        );
+        let legacy_router = ChannelRouter::new(
+            legacy_insert,
+            routes.clone(),
+            output_settings,
+            output_gains.clone(),
+            2,
+        );
+        let _consumed: Vec<f32> = legacy_router.take(frames * 2).collect();
+
+        let sparse_tap = Arc::new(RtaTap::new(sr));
+        sparse_tap.set_enabled(true);
+        let mut sparse_src: super::sparse_runtime_renderer::SparseSource =
+            Box::new(SamplesBuffer::new(
+                std::num::NonZeroU16::new(2).unwrap(),
+                std::num::NonZeroU32::new(sr).unwrap(),
+                input,
+            ));
+        let sparse_handle = SparseCueControlHandle::new();
+        sparse_handle.set_volume(1.0);
+        let (_, sparse_owner) = CueInsertControl::new(dsp_spec, inserts);
+        let mut sparse_res = SparseCueRenderResources::new_live_with_dsp_and_rta(
+            2,
+            2,
+            routes,
+            output_gains,
+            1.0,
+            sparse_handle.render_control(),
+            sr,
+            Some(sparse_owner),
+            Some(sparse_tap.clone()),
+        );
+        let sparse_settings = [SparseEndpointOutputSetting {
+            active: true,
+            gain_linear: 1.0,
+        }; 2];
+        let mut out_frame = [0.0_f32; 2];
+        for _ in 0..frames {
+            out_frame.fill(0.0);
+            sparse_res.mix_next_frame_into(&mut sparse_src, &mut out_frame, &sparse_settings, 1.0);
+        }
+
+        let cue_id = Uuid::new_v4();
+        let mut analyzer = RtaAnalyzer::new();
+        let legacy_frame = analyzer
+            .analyze_tap(cue_id, &legacy_tap)
+            .expect("legacy RTA frame");
+        let sparse_frame = analyzer
+            .analyze_tap(cue_id, &sparse_tap)
+            .expect("sparse RTA frame");
+
+        let bin_100 = (0..legacy_frame.bins_db.len())
+            .find(|&b| {
+                let (lo, _, hi) = rta_bin_band_hz(b, legacy_frame.bins_db.len());
+                lo <= 100.0 && hi >= 100.0
+            })
+            .unwrap();
+        let bin_2k = (0..legacy_frame.bins_db.len())
+            .find(|&b| {
+                let (lo, _, hi) = rta_bin_band_hz(b, legacy_frame.bins_db.len());
+                lo <= 2_000.0 && hi >= 2_000.0
+            })
+            .unwrap();
+
+        for (i, (l, s)) in legacy_frame
+            .bins_db
+            .iter()
+            .zip(&sparse_frame.bins_db)
+            .enumerate()
+        {
+            assert!(
+                (l - s).abs() < 1e-3,
+                "legacy vs sparse RTA mismatch at bin {i}: legacy={l:.3}, sparse={s:.3}"
+            );
+        }
+        assert!(
+            legacy_frame.bins_db[bin_2k] - legacy_frame.bins_db[bin_100] > 20.0,
+            "expected HPF 800 Hz to attenuate 100 Hz relative to 2 kHz: 100Hz={:.2}, 2kHz={:.2}",
+            legacy_frame.bins_db[bin_100],
+            legacy_frame.bins_db[bin_2k]
+        );
+    }
+
+    #[test]
+    fn empty_cue_insert_chain_is_a_bit_exact_passthrough() {
+        use crate::audio::dsp::control::CueInsertControl;
+        use crate::audio::dsp::{DspFormat, DspProcessSpec};
+
+        let input = vec![0.25_f32, -0.5, 0.75, -0.125, 0.5, -0.25];
+        let src = SamplesBuffer::new(
+            std::num::NonZeroU16::new(2).unwrap(),
+            std::num::NonZeroU32::new(48_000).unwrap(),
+            input.clone(),
+        );
+        let dsp_format = DspFormat::new(48_000, 2).unwrap();
+        let dsp_spec = DspProcessSpec::new(dsp_format, 64).unwrap();
+        let (_ctrl, owner) = CueInsertControl::new(dsp_spec, Vec::new());
+        let insert = CueGainAndInsertSource::new(
+            src,
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            1.0,
+            dsp_format,
+            owner,
+        );
+        let out: Vec<f32> = insert.collect();
+        assert_eq!(out, input);
     }
 }
 

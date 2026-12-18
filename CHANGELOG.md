@@ -11,6 +11,12 @@
 - **Независимость Fade от Continue:** события `Fade In` и `Fade Out` изменяют громкость только уже запущенных событий (`Playing` / `FadingIn` / `FadingOut`), не запускают и не снимают с паузы сторонние или остановленные цели, не блокируют цепочки `Auto-Continue` / `Auto-Follow` целевого Cue и штатно выполняют собственный `Continue` (`Nothing`, `Auto-Continue`, `Auto-Follow`).
 - **Пауза и возобновление Pre-Wait / Post-Wait:** ожидающие события (`Waiting`) и активные таймеры `Post-Wait` (включая `Post-Wait` у событий `Fade In` / `Fade Out` с `Auto-Continue`, в том числе когда `Post-Wait` длиннее самого фейда) приостанавливаются при `Pause` / `Pause All` с заморозкой обратного отсчёта в таблице и продолжают отсчёт с оставшегося времени при `Resume` / `Resume All` / `GO`.
 
+**DSP, Cue Insert, Parametric EQ и RTA**
+
+- **Вкладка Insert и интеграция DSP:** для `Audio Cue` добавлена нижняя вкладка `Insert` с кнопкой `+` (меню доступных эффектов). Обработка выполняется после громкости события (`Cue Volume` / `Fade`) и до `Channel Routing` в обоих движках — `Legacy` и `Sparse Runtime`.
+- **Parametric EQ с переворотом фазы (Polarity):** встроенный многоканальный параметрический эквалайзер с кнопками `Ø Polarity` и `Bypass`, поддержкой произвольного числа точек (`Bell`, `Low Shelf`, `High Shelf`, `Notch`, а также `HPF` и `LPF`, ограниченных крайними позициями по частоте), редактированием в стиле FabFilter и защитой окна от сквозных кликов/перетаскивания по списку Cue.
+- **Живой анализатор спектра RTA (Real-Time Analyzer):** отображение спектра пост-EQ сигнала (`20 Hz .. 20 kHz`, `-90 .. 0 dBFS`) в реальном времени в окне `Parametric EQ`, с тонкой линией удержания пиковых значений (`Peak Hold`), переключателем `RTA` и кнопкой сброса пиков `Clear Peaks`. Работает одинаково в `Legacy` и `Sparse Runtime`.
+
 ### 0.9.26 Beta
 
 **Waveform Seek и Playback Fade — исправление позиции Cue**
@@ -126,6 +132,12 @@
 - **Pause and resume for Fade In / Fade Out:** `Pause` / `Pause All` and `Resume` / `Resume All` freeze and resume both the Fade Cue state and the live `DynamicFade` envelope in `Legacy` and `Sparse Runtime` without jumping to the target volume or timing out while paused.
 - **Fade separation from Continue chains:** `Fade In` and `Fade Out` modulate volume only on currently playing cues (`Playing` / `FadingIn` / `FadingOut`), do not start or unpause stopped/paused targets on their own, do not suppress the target Cue's `Auto-Continue` / `Auto-Follow` chain, and execute their own `Continue` mode (`Nothing`, `Auto-Continue`, `Auto-Follow`) consistently.
 - **Pause and resume for Pre-Wait / Post-Wait:** cues in `Waiting` (`Pre-Wait`) and active `Post-Wait` continuation timers (including `Post-Wait` on `Fade In` / `Fade Out` events with `Auto-Continue`, even when `Post-Wait` exceeds the fade duration) pause on `Pause` / `Pause All` with their table countdown frozen, and resume from the remaining duration on `Resume` / `Resume All` / `GO`.
+
+**DSP, Cue Insert, Parametric EQ, and RTA**
+
+- **Insert panel and DSP pipeline integration:** added an `Insert` bottom panel for `Audio Cue` events with a standalone `+` menu button to add effects. Insert processing runs post-Cue Volume/Fade and pre-Channel Routing in both `Legacy` and `Sparse Runtime`.
+- **Parametric EQ with Polarity invert:** added a built-in multichannel parametric equalizer with `Ø Polarity` phase inversion, `Bypass`, an arbitrary number of bands (`Bell`, `Low Shelf`, `High Shelf`, `Notch`, plus `HPF` and `LPF` restricted to outermost frequency positions), interactive FabFilter-style controls, and pointer click-through protection across the EQ window over the Cue List.
+- **Real-time RTA spectrum analyzer:** added live post-EQ spectrum visualization (`20 Hz .. 20 kHz`, `-90 .. 0 dBFS`) inside the `Parametric EQ` window with a thin `Peak Hold` trace, an `RTA` toggle button, and `Clear Peaks` reset in both `Legacy` and `Sparse Runtime`.
 
 ### 0.9.26 Beta
 

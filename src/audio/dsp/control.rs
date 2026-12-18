@@ -16,7 +16,12 @@
 //! This is an isolated contract prototype, not a hard-real-time certification
 //! of the queue implementation or the eventual endpoint shutdown adapter.
 
-use super::{DspAudioBlock, DspChain, DspParameterError, DspProcessError, DspProcessSpec};
+use super::parametric_eq::{
+    eq_band_param_id, ParametricEqProcessor, EQ_BAND_FIELD_ENABLED, EQ_BAND_FIELD_FREQ_HZ,
+    EQ_BAND_FIELD_GAIN_DB, EQ_BAND_FIELD_Q, EQ_PARAM_GLOBAL_BYPASS, EQ_PARAM_POLARITY,
+};
+use super::{DspAudioBlock, DspChain, DspNode, DspParameterError, DspProcessError, DspProcessSpec};
+use crate::cue::{CueInsertEffect, CueInsertSlot, ParametricEqSettings};
 use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError, TrySendError};
 use std::num::NonZeroUsize;
 
@@ -48,6 +53,7 @@ pub enum DspCommand {
     Clear {
         generation: u64,
     },
+    #[allow(dead_code)]
     SetBypass {
         generation: u64,
         node_index: usize,
@@ -71,11 +77,13 @@ pub enum DspControlError {
 }
 
 /// Ownership of a replaced or rejected chain, returned to the control owner.
+#[allow(dead_code)]
 pub struct DspReturnedChain {
     pub generation: u64,
     pub chain: DspChain,
 }
 
+#[allow(dead_code)]
 pub struct DspReceipt {
     pub generation: u64,
     pub result: Result<(), DspControlError>,
@@ -138,9 +146,34 @@ pub fn prepare_control(
 }
 
 impl DspRenderOwner {
+    pub fn has_active_chain(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn service_commands_now(&mut self) {
+        self.service_commands();
+    }
+
+    pub fn take_active_for_reaper(&mut self) -> Option<DspChain> {
+        self.active.take()
+    }
+
+    /// Processes an already-serviced active chain without polling commands on every 1-frame pull.
+    pub fn process_active_block(
+        &mut self,
+        block: &mut DspAudioBlock<'_>,
+    ) -> Result<(), DspProcessError> {
+        self.spec.validate_block(block)?;
+        if let Some(chain) = &mut self.active {
+            chain.process(block)?;
+        }
+        Ok(())
+    }
+
     /// Handle commands before processing the entire interleaved block.
     /// Invalid blocks do not change the control state. A valid zero-frame
     /// block may service commands but never invokes an effect's process().
+    #[allow(dead_code)]
     pub fn process_block(&mut self, block: &mut DspAudioBlock<'_>) -> Result<(), DspProcessError> {
         self.spec.validate_block(block)?;
         self.service_commands();
@@ -272,6 +305,222 @@ impl DspRenderOwner {
             result,
             returned: None,
         }
+    }
+}
+
+pub fn normalize_cue_inserts(inserts: &mut [CueInsertSlot]) {
+    for slot in inserts {
+        match &mut slot.effect {
+            CueInsertEffect::ParametricEq(eq) => eq.normalize(),
+        }
+    }
+}
+
+fn build_cue_insert_chain(
+    spec: DspProcessSpec,
+    inserts: &[CueInsertSlot],
+) -> Result<DspChain, super::DspChainBuildError> {
+    let mut nodes = Vec::with_capacity(inserts.len());
+    for slot in inserts {
+        match &slot.effect {
+            CueInsertEffect::ParametricEq(eq) => {
+                nodes.push(DspNode::new(ParametricEqProcessor::new(
+                    eq.clone(),
+                    slot.bypass,
+                )));
+            }
+        }
+    }
+    DspChain::prepare(spec, nodes)
+}
+
+fn eq_topology_matches(a: &ParametricEqSettings, b: &ParametricEqSettings) -> bool {
+    a.bands.len() == b.bands.len()
+        && a.bands
+            .iter()
+            .zip(&b.bands)
+            .all(|(x, y)| x.id == y.id && x.filter_type == y.filter_type)
+}
+
+fn inserts_topology_matches(a: &[CueInsertSlot], b: &[CueInsertSlot]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(sa, sb)| {
+            sa.id == sb.id
+                && match (&sa.effect, &sb.effect) {
+                    (CueInsertEffect::ParametricEq(ea), CueInsertEffect::ParametricEq(eb)) => {
+                        eq_topology_matches(ea, eb)
+                    }
+                }
+        })
+}
+
+/// Control-thread owner for one live Cue Insert chain.
+///
+/// Continuous parameter edits (dragging EQ bands, toggling bypass or polarity)
+/// translate to bounded `SetParameter` commands without rebuilding the chain.
+/// Structural edits rebuild and prepare a replacement chain off the audio
+/// thread and swap ownership cleanly, destroying retired chains via receipts.
+pub struct CueInsertControl {
+    spec: DspProcessSpec,
+    port: DspControlPort,
+    generation: u64,
+    installed: Vec<CueInsertSlot>,
+}
+
+impl CueInsertControl {
+    pub fn new(
+        spec: DspProcessSpec,
+        mut initial_inserts: Vec<CueInsertSlot>,
+    ) -> (Self, DspRenderOwner) {
+        normalize_cue_inserts(&mut initial_inserts);
+        let limits = DspControlLimits::new(128, 128, 32).expect("non-zero DSP control limits");
+        let (port, mut owner) = prepare_control(spec, limits);
+        let mut control = Self {
+            spec,
+            port,
+            generation: 0,
+            installed: Vec::new(),
+        };
+        if !initial_inserts.is_empty() {
+            control.apply_inserts(initial_inserts);
+            owner.service_commands_now();
+        }
+        (control, owner)
+    }
+
+    pub fn drain_receipts(&mut self) {
+        while let Ok(receipt) = self.port.try_receive() {
+            drop(receipt);
+        }
+    }
+
+    pub fn apply_inserts(&mut self, mut next_inserts: Vec<CueInsertSlot>) {
+        self.drain_receipts();
+        normalize_cue_inserts(&mut next_inserts);
+
+        if self.installed == next_inserts {
+            return;
+        }
+
+        if !self.installed.is_empty() && inserts_topology_matches(&self.installed, &next_inserts) {
+            for (node_index, (old_slot, new_slot)) in
+                self.installed.iter().zip(&next_inserts).enumerate()
+            {
+                if old_slot.bypass != new_slot.bypass {
+                    let _ = self.port.try_submit(DspCommand::SetParameter {
+                        generation: self.generation,
+                        node_index,
+                        parameter_id: EQ_PARAM_GLOBAL_BYPASS,
+                        value: if new_slot.bypass { 1.0 } else { 0.0 },
+                    });
+                }
+                match (&old_slot.effect, &new_slot.effect) {
+                    (
+                        CueInsertEffect::ParametricEq(old_eq),
+                        CueInsertEffect::ParametricEq(new_eq),
+                    ) => {
+                        if old_eq.invert_polarity != new_eq.invert_polarity {
+                            let _ = self.port.try_submit(DspCommand::SetParameter {
+                                generation: self.generation,
+                                node_index,
+                                parameter_id: EQ_PARAM_POLARITY,
+                                value: if new_eq.invert_polarity { 1.0 } else { 0.0 },
+                            });
+                        }
+                        for (band_index, (ob, nb)) in
+                            old_eq.bands.iter().zip(&new_eq.bands).enumerate()
+                        {
+                            if ob.enabled != nb.enabled {
+                                if let Some(param_id) =
+                                    eq_band_param_id(band_index, EQ_BAND_FIELD_ENABLED)
+                                {
+                                    let _ = self.port.try_submit(DspCommand::SetParameter {
+                                        generation: self.generation,
+                                        node_index,
+                                        parameter_id: param_id,
+                                        value: if nb.enabled { 1.0 } else { 0.0 },
+                                    });
+                                }
+                            }
+                            if (ob.freq_hz - nb.freq_hz).abs() > 1e-4 {
+                                if let Some(param_id) =
+                                    eq_band_param_id(band_index, EQ_BAND_FIELD_FREQ_HZ)
+                                {
+                                    let _ = self.port.try_submit(DspCommand::SetParameter {
+                                        generation: self.generation,
+                                        node_index,
+                                        parameter_id: param_id,
+                                        value: nb.freq_hz,
+                                    });
+                                }
+                            }
+                            if (ob.gain_db - nb.gain_db).abs() > 1e-4 {
+                                if let Some(param_id) =
+                                    eq_band_param_id(band_index, EQ_BAND_FIELD_GAIN_DB)
+                                {
+                                    let _ = self.port.try_submit(DspCommand::SetParameter {
+                                        generation: self.generation,
+                                        node_index,
+                                        parameter_id: param_id,
+                                        value: nb.gain_db,
+                                    });
+                                }
+                            }
+                            if (ob.q - nb.q).abs() > 1e-4 {
+                                if let Some(param_id) =
+                                    eq_band_param_id(band_index, EQ_BAND_FIELD_Q)
+                                {
+                                    let _ = self.port.try_submit(DspCommand::SetParameter {
+                                        generation: self.generation,
+                                        node_index,
+                                        parameter_id: param_id,
+                                        value: nb.q,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.installed = next_inserts;
+            return;
+        }
+
+        if next_inserts.is_empty() {
+            let next_gen = self.generation.saturating_add(1);
+            if self
+                .port
+                .try_submit(DspCommand::Clear {
+                    generation: next_gen,
+                })
+                .is_ok()
+            {
+                self.generation = next_gen;
+                self.installed = next_inserts;
+            }
+            return;
+        }
+
+        if let Ok(chain) = build_cue_insert_chain(self.spec, &next_inserts) {
+            let next_gen = self.generation.saturating_add(1);
+            if self
+                .port
+                .try_submit(DspCommand::Install {
+                    generation: next_gen,
+                    chain,
+                })
+                .is_ok()
+            {
+                self.generation = next_gen;
+                self.installed = next_inserts;
+            }
+        }
+    }
+}
+
+impl Drop for CueInsertControl {
+    fn drop(&mut self) {
+        self.drain_receipts();
     }
 }
 

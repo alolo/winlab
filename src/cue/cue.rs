@@ -794,6 +794,296 @@ fn empty_waveform() -> Arc<[f32]> {
     Arc::from(Vec::<f32>::new())
 }
 
+fn default_eq_band_enabled() -> bool {
+    true
+}
+
+fn default_eq_q() -> f32 {
+    std::f32::consts::FRAC_1_SQRT_2
+}
+
+/// Filter topology for one Parametric EQ band.
+///
+/// Only the lowest-frequency band may use `Hpf`, and only the highest-frequency
+/// band may use `Lpf`. Interior bands automatically normalize to `Bell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EqFilterType {
+    Bell,
+    LowShelf,
+    HighShelf,
+    Hpf,
+    Lpf,
+}
+
+impl EqFilterType {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bell => "Bell",
+            Self::LowShelf => "Low Shelf",
+            Self::HighShelf => "High Shelf",
+            Self::Hpf => "HPF",
+            Self::Lpf => "LPF",
+        }
+    }
+
+    pub fn uses_gain(self) -> bool {
+        !matches!(self, Self::Hpf | Self::Lpf)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EqBand {
+    pub id: u64,
+    #[serde(default = "default_eq_band_enabled")]
+    pub enabled: bool,
+    pub filter_type: EqFilterType,
+    pub freq_hz: f32,
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default = "default_eq_q")]
+    pub q: f32,
+}
+
+impl EqBand {
+    pub fn new(id: u64, filter_type: EqFilterType, freq_hz: f32, gain_db: f32, q: f32) -> Self {
+        let mut band = Self {
+            id,
+            enabled: true,
+            filter_type,
+            freq_hz,
+            gain_db,
+            q,
+        };
+        band.sanitize();
+        band
+    }
+
+    pub fn sanitize(&mut self) {
+        self.freq_hz = if self.freq_hz.is_finite() {
+            self.freq_hz.clamp(20.0, 20_000.0)
+        } else {
+            1_000.0
+        };
+        self.gain_db = if self.filter_type.uses_gain() && self.gain_db.is_finite() {
+            self.gain_db.clamp(-24.0, 24.0)
+        } else {
+            0.0
+        };
+        self.q = if self.q.is_finite() {
+            self.q.clamp(0.1, 18.0)
+        } else {
+            default_eq_q()
+        };
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ParametricEqSettings {
+    #[serde(default)]
+    pub bands: Vec<EqBand>,
+    #[serde(default)]
+    pub invert_polarity: bool,
+}
+
+impl ParametricEqSettings {
+    pub const MIN_FREQ_HZ: f32 = 20.0;
+    pub const MAX_FREQ_HZ: f32 = 20_000.0;
+    pub const MIN_GAIN_DB: f32 = -24.0;
+    pub const MAX_GAIN_DB: f32 = 24.0;
+    pub const MIN_Q: f32 = 0.1;
+    pub const MAX_Q: f32 = 18.0;
+
+    pub fn next_band_id(&self) -> u64 {
+        self.bands
+            .iter()
+            .map(|band| band.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    pub fn can_band_be_hpf(&self, index: usize) -> bool {
+        !self.bands.is_empty() && index == 0
+    }
+
+    pub fn can_band_be_lpf(&self, index: usize) -> bool {
+        !self.bands.is_empty() && index + 1 == self.bands.len()
+    }
+
+    /// Sorts bands by frequency and enforces that only the outermost bands may
+    /// use `Hpf` (index 0) or `Lpf` (last index).
+    pub fn normalize(&mut self) {
+        let mut next_id = self
+            .bands
+            .iter()
+            .map(|band| band.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut seen_ids = Vec::with_capacity(self.bands.len());
+        for band in &mut self.bands {
+            if band.id == 0 || seen_ids.contains(&band.id) {
+                band.id = next_id;
+                next_id = next_id.saturating_add(1);
+            }
+            seen_ids.push(band.id);
+            band.sanitize();
+        }
+        self.bands.sort_by(|a, b| {
+            a.freq_hz
+                .total_cmp(&b.freq_hz)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let count = self.bands.len();
+        if count >= 2 {
+            for (index, band) in self.bands.iter_mut().enumerate() {
+                if (band.filter_type == EqFilterType::Hpf && index != 0)
+                    || (band.filter_type == EqFilterType::Lpf && index + 1 != count)
+                {
+                    band.filter_type = EqFilterType::Bell;
+                }
+                if !band.filter_type.uses_gain() {
+                    band.gain_db = 0.0;
+                }
+            }
+        } else if let Some(only) = self.bands.first_mut() {
+            if !only.filter_type.uses_gain() {
+                only.gain_db = 0.0;
+            }
+        }
+    }
+
+    /// Evaluates the exact cascaded magnitude response in dB at `freq_hz`.
+    pub fn magnitude_db_at(&self, sample_rate_hz: f64, freq_hz: f64) -> f32 {
+        let sr = sample_rate_hz.max(1.0);
+        let w = 2.0 * std::f64::consts::PI * freq_hz.clamp(1.0, 0.499 * sr) / sr;
+        let (sin_w, cos_w) = w.sin_cos();
+        let cos_2w = 2.0 * cos_w * cos_w - 1.0;
+        let sin_2w = 2.0 * sin_w * cos_w;
+
+        let mut total_mag_sq = 1.0_f64;
+        for band in &self.bands {
+            if !band.enabled {
+                continue;
+            }
+            let [b0, b1, b2, a1, a2] = biquad_coefficients_f64(
+                band.filter_type,
+                sr,
+                f64::from(band.freq_hz),
+                f64::from(band.gain_db),
+                f64::from(band.q),
+            );
+            let num_re = b0 + b1 * cos_w + b2 * cos_2w;
+            let num_im = -b1 * sin_w - b2 * sin_2w;
+            let den_re = 1.0 + a1 * cos_w + a2 * cos_2w;
+            let den_im = -a1 * sin_w - a2 * sin_2w;
+            let num_sq = num_re * num_re + num_im * num_im;
+            let den_sq = (den_re * den_re + den_im * den_im).max(1e-30);
+            total_mag_sq *= num_sq / den_sq;
+        }
+        (10.0 * total_mag_sq.max(1e-24).log10()) as f32
+    }
+}
+
+/// Computes normalized Direct Form II Transposed RBJ biquad `[b0, b1, b2, a1, a2]`.
+pub fn biquad_coefficients_f64(
+    filter_type: EqFilterType,
+    sample_rate_hz: f64,
+    freq_hz: f64,
+    gain_db: f64,
+    q: f64,
+) -> [f64; 5] {
+    let sr = sample_rate_hz.max(1.0);
+    let fc = freq_hz.clamp(10.0, 0.49 * sr);
+    let q = q.clamp(0.05, 40.0);
+    if matches!(
+        filter_type,
+        EqFilterType::Bell | EqFilterType::LowShelf | EqFilterType::HighShelf
+    ) && gain_db.abs() < 1e-4
+    {
+        return [1.0, 0.0, 0.0, 0.0, 0.0];
+    }
+
+    let w0 = 2.0 * std::f64::consts::PI * fc / sr;
+    let (sin_w0, cos_w0) = w0.sin_cos();
+    let alpha = sin_w0 / (2.0 * q);
+    let a = 10.0_f64.powf(gain_db / 40.0);
+    let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+    let (b0, b1, b2, a0, a1, a2) = match filter_type {
+        EqFilterType::Bell => (
+            1.0 + alpha * a,
+            -2.0 * cos_w0,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cos_w0,
+            1.0 - alpha / a,
+        ),
+        EqFilterType::LowShelf => (
+            a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha),
+            2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0),
+            a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha),
+            (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha,
+            -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0),
+            (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha,
+        ),
+        EqFilterType::HighShelf => (
+            a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha),
+            -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0),
+            a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha),
+            (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha,
+            2.0 * ((a - 1.0) - (a + 1.0) * cos_w0),
+            (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha,
+        ),
+        EqFilterType::Hpf => (
+            (1.0 + cos_w0) * 0.5,
+            -(1.0 + cos_w0),
+            (1.0 + cos_w0) * 0.5,
+            1.0 + alpha,
+            -2.0 * cos_w0,
+            1.0 - alpha,
+        ),
+        EqFilterType::Lpf => (
+            (1.0 - cos_w0) * 0.5,
+            1.0 - cos_w0,
+            (1.0 - cos_w0) * 0.5,
+            1.0 + alpha,
+            -2.0 * cos_w0,
+            1.0 - alpha,
+        ),
+    };
+
+    let inv_a0 = 1.0 / a0;
+    [
+        b0 * inv_a0,
+        b1 * inv_a0,
+        b2 * inv_a0,
+        a1 * inv_a0,
+        a2 * inv_a0,
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CueInsertEffect {
+    ParametricEq(ParametricEqSettings),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CueInsertSlot {
+    pub id: u64,
+    #[serde(default)]
+    pub bypass: bool,
+    pub effect: CueInsertEffect,
+}
+
+impl CueInsertSlot {
+    pub fn label(&self) -> &'static str {
+        match &self.effect {
+            CueInsertEffect::ParametricEq(_) => "Parametric EQ",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cue {
     pub id: Uuid,
@@ -830,6 +1120,9 @@ pub struct Cue {
     /// Playback speed, pitch shift and their independent automation curves.
     #[serde(default)]
     pub time_pitch: TimePitchSettings,
+    /// Per-Audio-Cue serial Insert chain (empty on legacy cues and Groups).
+    #[serde(default)]
+    pub inserts: Vec<CueInsertSlot>,
     /// Per-cue volume envelope as [absolute source time in seconds, linear gain 0..1].
     #[serde(default)]
     pub volume_automation_enabled: bool,
@@ -889,6 +1182,7 @@ impl Cue {
             audio_channels: 2,
             volume: 1.0,
             time_pitch: TimePitchSettings::default(),
+            inserts: Vec::new(),
             volume_automation_enabled: false,
             volume_automation: Vec::new(),
             fade_in_secs: 0.0,
@@ -933,6 +1227,7 @@ impl Cue {
             audio_channels: 0,
             volume: 1.0,
             time_pitch: TimePitchSettings::default(),
+            inserts: Vec::new(),
             volume_automation_enabled: false,
             volume_automation: Vec::new(),
             fade_in_secs: 0.0,
@@ -958,6 +1253,15 @@ impl Cue {
         self.wait_paused_at = None;
         self.wait_duration_secs = 0.0;
         self.paused_from_waiting = false;
+    }
+
+    pub fn next_insert_slot_id(&self) -> u64 {
+        self.inserts
+            .iter()
+            .map(|slot| slot.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
     }
 
     pub fn is_active(&self) -> bool {
@@ -1834,5 +2138,71 @@ mod fade_status_tests {
         )
         .unwrap();
         assert!(route.master_enabled);
+    }
+
+    #[test]
+    fn parametric_eq_normalize_enforces_hpf_lpf_only_on_outermost_bands() {
+        let mut single = ParametricEqSettings {
+            bands: vec![EqBand::new(1, EqFilterType::Hpf, 100.0, 6.0, 0.707)],
+            invert_polarity: true,
+        };
+        single.normalize();
+        assert_eq!(single.bands[0].filter_type, EqFilterType::Hpf);
+        assert_eq!(single.bands[0].gain_db, 0.0);
+
+        let mut single_lpf = ParametricEqSettings {
+            bands: vec![EqBand::new(1, EqFilterType::Lpf, 12_000.0, -3.0, 0.707)],
+            invert_polarity: false,
+        };
+        single_lpf.normalize();
+        assert_eq!(single_lpf.bands[0].filter_type, EqFilterType::Lpf);
+
+        let mut multi = ParametricEqSettings {
+            bands: vec![
+                EqBand::new(1, EqFilterType::Hpf, 80.0, 0.0, 0.707),
+                EqBand::new(2, EqFilterType::Hpf, 400.0, 0.0, 1.0),
+                EqBand::new(3, EqFilterType::Lpf, 2_000.0, 0.0, 1.0),
+                EqBand::new(4, EqFilterType::Lpf, 14_000.0, 0.0, 0.707),
+            ],
+            invert_polarity: false,
+        };
+        multi.normalize();
+        assert_eq!(multi.bands[0].filter_type, EqFilterType::Hpf);
+        assert_eq!(multi.bands[1].filter_type, EqFilterType::Bell);
+        assert_eq!(multi.bands[2].filter_type, EqFilterType::Bell);
+        assert_eq!(multi.bands[3].filter_type, EqFilterType::Lpf);
+
+        // Moving HPF past the next band demotes it cleanly and keeps invariant.
+        multi.bands[0].freq_hz = 600.0;
+        multi.normalize();
+        assert_eq!(multi.bands[0].freq_hz, 400.0);
+        assert_eq!(multi.bands[1].filter_type, EqFilterType::Bell);
+    }
+
+    #[test]
+    fn cue_without_inserts_deserializes_empty_and_roundtrips_inserts() {
+        let legacy_cue = Cue::new_typed(CueType::Audio);
+        let mut json_value = serde_json::to_value(&legacy_cue).unwrap();
+        json_value.as_object_mut().unwrap().remove("inserts");
+        let parsed: Cue = serde_json::from_value(json_value).unwrap();
+        assert!(parsed.inserts.is_empty());
+
+        let mut eq = ParametricEqSettings {
+            bands: vec![
+                EqBand::new(1, EqFilterType::Hpf, 90.0, 0.0, 0.707),
+                EqBand::new(2, EqFilterType::Bell, 1_200.0, 4.5, 1.5),
+            ],
+            invert_polarity: true,
+        };
+        eq.normalize();
+        let mut cue_with_insert = Cue::new_typed(CueType::Audio);
+        cue_with_insert.inserts.push(CueInsertSlot {
+            id: 1,
+            bypass: false,
+            effect: CueInsertEffect::ParametricEq(eq),
+        });
+        let roundtrip: Cue =
+            serde_json::from_str(&serde_json::to_string(&cue_with_insert).unwrap()).unwrap();
+        assert_eq!(roundtrip.inserts, cue_with_insert.inserts);
     }
 }
