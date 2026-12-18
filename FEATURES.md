@@ -11,7 +11,7 @@
 - Создание, редактирование и воспроизведение Audio Cue.
 - Группы и режимы Normal, Playlist, All Cues и Timeline.
 - Auto-Continue и Auto-Follow, включая автоматические цепочки вложенных групп.
-- Пауза и возобновление поддерживаются для Audio Cue, событий Fade In / Fade Out (с заморозкой огибающей и оставшейся длительности) и ожиданий Pre-Wait / Post-Wait.
+- Пауза и возобновление поддерживаются для Audio Cue, событий Fade In / Fade Out (с заморозкой огибающей, активного `Post-Wait` при `Auto-Continue` и оставшейся длительности, включая случаи `Post-Wait` длиннее фейда) и ожиданий Pre-Wait / Post-Wait.
 - События Fade Out с включённым `Stop target when fade finished` отменяют ожидающие Pre-Wait / Post-Wait и подготовленные дочерние запуски целевых групп; события Fade In / Fade Out не блокируют Continue-цепочки целей и выполняют собственный режим Continue.
 - Сохранение проектов и повторное открытие с восстановлением настроек проекта.
 - Stop для отдельной Cue и Stop All.
@@ -95,7 +95,7 @@ This document describes the features available in TaSQ 0.9.27 Beta and capabilit
 - Create, edit, and play Audio Cues.
 - Cue groups and Normal, Playlist, All Cues, and Timeline modes.
 - Auto-Continue and Auto-Follow, including automatic sequences in nested groups.
-- Pause and resume are supported for Audio Cues, Fade In / Fade Out events (freezing the envelope and remaining duration), and Pre-Wait / Post-Wait delays.
+- Pause and resume are supported for Audio Cues, Fade In / Fade Out events (freezing the envelope, active `Auto-Continue` `Post-Wait`, and remaining duration, including when `Post-Wait` exceeds the fade duration), and Pre-Wait / Post-Wait delays.
 - Fade Out events with `Stop target when fade finished` enabled cancel pending Pre-Wait / Post-Wait and queued child launches in target groups; Fade In / Fade Out events do not suppress target Continue chains and execute their own Continue mode.
 - Save projects and reopen them with project settings restored.
 - Stop an individual Cue and Stop All.
