@@ -66,6 +66,49 @@ fn inspector_notes_editor_size(
     )
 }
 
+pub(crate) fn show_bounded_notes_editor(
+    ui: &mut Ui,
+    scroll_id: impl std::hash::Hash,
+    notes: &mut String,
+    outer_size: Vec2,
+    hint_text: &str,
+) -> Rect {
+    let margin = Theme::text_edit_margin();
+    let margin_x = f32::from(margin.left + margin.right);
+    let margin_y = f32::from(margin.top + margin.bottom);
+    let inner_w = (outer_size.x - margin_x).max(1.0);
+    let inner_h = (outer_size.y - margin_y).max(1.0);
+
+    egui::Frame::NONE
+        .fill(ui.visuals().extreme_bg_color)
+        .inner_margin(margin)
+        .corner_radius(ui.visuals().widgets.inactive.corner_radius)
+        .show(ui, |ui| {
+            ui.set_min_size(vec2(inner_w, inner_h));
+            ui.set_max_size(vec2(inner_w, inner_h));
+            egui::ScrollArea::vertical()
+                .id_salt(scroll_id)
+                .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
+                .min_scrolled_width(0.0)
+                .max_width(inner_w)
+                .max_height(inner_h)
+                .show(ui, |ui| {
+                    let text_w = ui.available_width().max(1.0);
+                    ui.add_sized(
+                        vec2(text_w, inner_h),
+                        TextEdit::multiline(notes)
+                            .frame(false)
+                            .desired_width(text_w)
+                            .desired_rows(1)
+                            .hint_text(hint_text),
+                    );
+                });
+        })
+        .response
+        .rect
+}
+
 fn show_resizable_inspector_notes(ui: &mut Ui, cue_id: Uuid, notes: &mut String) {
     const RESIZE_GRIP_SIZE: f32 = 14.0;
 
@@ -84,22 +127,17 @@ fn show_resizable_inspector_notes(ui: &mut Ui, cue_id: Uuid, notes: &mut String)
     let available_height = (ui.clip_rect().bottom() - ui.cursor().top()).max(1.0);
     let editor_size =
         inspector_notes_editor_size(available_width, available_height, preferred_size);
-    let editor_size = vec2(
-        (editor_size.x + 6.0).min(available_width),
-        (editor_size.y + 6.0).min(available_height),
-    );
 
-    let editor_response = ui.add_sized(
+    let editor_rect = show_bounded_notes_editor(
+        ui,
+        ("inspector_notes_scroll", cue_id),
+        notes,
         editor_size,
-        TextEdit::multiline(notes)
-            .margin(Theme::text_edit_margin())
-            .desired_width(editor_size.x)
-            .desired_rows(3)
-            .hint_text("Notes for selected event…"),
+        "Notes for selected event…",
     );
 
     let handle_rect = Rect::from_min_size(
-        editor_response.rect.right_bottom() - vec2(RESIZE_GRIP_SIZE, RESIZE_GRIP_SIZE),
+        editor_rect.right_bottom() - vec2(RESIZE_GRIP_SIZE, RESIZE_GRIP_SIZE),
         vec2(RESIZE_GRIP_SIZE, RESIZE_GRIP_SIZE),
     )
     .intersect(ui.clip_rect());
@@ -142,14 +180,8 @@ fn show_resizable_inspector_notes(ui: &mut Ui, cue_id: Uuid, notes: &mut String)
     for offset in [4.0_f32, 8.0, 12.0] {
         painter.line_segment(
             [
-                pos2(
-                    editor_response.rect.right() - offset,
-                    editor_response.rect.bottom() - 2.0,
-                ),
-                pos2(
-                    editor_response.rect.right() - 2.0,
-                    editor_response.rect.bottom() - offset,
-                ),
+                pos2(editor_rect.right() - offset, editor_rect.bottom() - 2.0),
+                pos2(editor_rect.right() - 2.0, editor_rect.bottom() - offset),
             ],
             Stroke::new(1.0_f32, grip_color),
         );
@@ -1197,10 +1229,8 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                                         .size(Theme::scaled_font_size(9.5)),
                                 );
                                 let mut master_db = vol_to_db(cue.volume);
-                                let slider = Slider::new(&mut master_db, -60.0..=6.0)
-                                    .vertical()
-                                    .show_value(false);
-                                let slider_response = ui.add_sized([30.0, 116.0], slider);
+                                let slider_response =
+                                    Self::vertical_fader(ui, &mut master_db, -60.0..=6.0, 116.0);
                                 let reset_to_zero =
                                     Self::fader_double_clicked(ui, &slider_response);
                                 let slider_changed = slider_response.changed() || reset_to_zero;
@@ -1279,11 +1309,12 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                                             .color(Theme::text_dim())
                                             .size(Theme::scaled_font_size(9.5)),
                                     );
-                                    let output_slider = Slider::new(output_gain_db, -60.0..=18.0)
-                                        .vertical()
-                                        .show_value(false);
-                                    let slider_response =
-                                        ui.add_sized([30.0, 116.0], output_slider);
+                                    let slider_response = Self::vertical_fader(
+                                        ui,
+                                        output_gain_db,
+                                        -60.0..=18.0,
+                                        116.0,
+                                    );
                                     let reset_to_zero =
                                         Self::fader_double_clicked(ui, &slider_response);
                                     let slider_changed = slider_response.changed() || reset_to_zero;
@@ -1547,10 +1578,8 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                                         .size(Theme::scaled_font_size(9.5)),
                                 );
                                 let mut master_db = vol_to_db(cue.volume);
-                                let master_slider = Slider::new(&mut master_db, -60.0..=6.0)
-                                    .vertical()
-                                    .show_value(false);
-                                let slider_response = ui.add_sized([30.0, 116.0], master_slider);
+                                let slider_response =
+                                    Self::vertical_fader(ui, &mut master_db, -60.0..=6.0, 116.0);
                                 let reset_to_zero =
                                     Self::fader_double_clicked(ui, &slider_response);
                                 let slider_changed = slider_response.changed() || reset_to_zero;
@@ -1628,12 +1657,12 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
                                             .color(Theme::text_dim())
                                             .size(Theme::scaled_font_size(9.5)),
                                     );
-                                    let source_slider =
-                                        Slider::new(&mut route.gain_db, -60.0..=18.0)
-                                            .vertical()
-                                            .show_value(false);
-                                    let slider_response =
-                                        ui.add_sized([30.0, 116.0], source_slider);
+                                    let slider_response = Self::vertical_fader(
+                                        ui,
+                                        &mut route.gain_db,
+                                        -60.0..=18.0,
+                                        116.0,
+                                    );
                                     let reset_to_zero =
                                         Self::fader_double_clicked(ui, &slider_response);
                                     let slider_changed = slider_response.changed() || reset_to_zero;
@@ -2229,6 +2258,31 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
         });
     }
 
+    /// A centered vertical fader spanning the full width of the enclosing mixer strip.
+    pub(crate) fn vertical_fader(
+        ui: &mut Ui,
+        value: &mut f32,
+        range: std::ops::RangeInclusive<f32>,
+        height: f32,
+    ) -> Response {
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width().max(1.0), height),
+            Layout::left_to_right(Align::Center),
+            |row_ui| {
+                row_ui.spacing_mut().slider_width = height;
+                // egui::Slider::vertical() runs ui.vertical() internally (Align::Min),
+                // so horizontal centering requires explicit leading space in left_to_right.
+                let thickness = row_ui
+                    .text_style_height(&TextStyle::Body)
+                    .at_least(row_ui.spacing().interact_size.y);
+                let left_pad = ((row_ui.available_width() - thickness) * 0.5).max(0.0);
+                row_ui.add_space(left_pad);
+                row_ui.add(Slider::new(value, range).vertical().show_value(false))
+            },
+        )
+        .inner
+    }
+
     /// Detect a double-click anywhere on the visible fader hit area.
     ///
     /// egui's Slider response only covers the narrow interactive widget itself.
@@ -2280,6 +2334,8 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
         // Centre the editable dB value itself directly beneath the fader;
         // the unit label follows to its right.
         let field_width = 62.0;
+        let margin = Theme::text_edit_margin_with_padding(2_i8);
+        let text_w = (field_width - f32::from(margin.left + margin.right)).max(24.0);
         let field_outer_margin = 2.0;
         let centered_outer_width = field_width + field_outer_margin * 2.0;
         let left_padding = ((ui.available_width() - centered_outer_width) * 0.5).max(0.0);
@@ -2289,10 +2345,10 @@ CueType::Group { mode, children, fade_in_secs, fade_out_secs } => {
             .show(ui, |ui| {
                 Theme::input_scope(ui, |ui| {
                     ui.add_sized(
-                        [62.0, 28.0],
+                        [field_width, 28.0],
                         TextEdit::singleline(&mut text)
-                            .margin(Theme::text_edit_margin_with_padding(2_i8))
-                            .desired_width(62.0)
+                            .margin(margin)
+                            .desired_width(text_w)
                             .horizontal_align(Align::Center)
                             .font(FontId::monospace(Theme::scaled_font_size(10.0))),
                     )
@@ -2398,6 +2454,111 @@ mod inspector_notes_editor_size_tests {
         let size = inspector_notes_editor_size(700.0, 240.0, Vec2::new(560.0, 180.0));
         assert!((size.x - 560.0).abs() < 0.01);
         assert!((size.y - 180.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn top_bar_bounded_notes_keeps_exact_47px_height() {
+        let ctx = egui::Context::default();
+        let cue_id = uuid::Uuid::new_v4();
+        let mut notes = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5".to_string();
+        let width = 320.0_f32;
+        let mut measured = Vec2::ZERO;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = crate::ui::theme::Theme::input_scope(ui, |ui| {
+                        super::show_bounded_notes_editor(
+                            ui,
+                            ("top_bar_notes_scroll", cue_id),
+                            &mut notes,
+                            egui::vec2(width, 47.0),
+                            "Notes for selected event…",
+                        )
+                    });
+                    measured = resp.response.rect.size();
+                });
+            },
+        );
+        assert!(
+            (measured.x - width).abs() < 0.5 && (measured.y - 47.0).abs() < 0.5,
+            "Top-bar Notes exceeded 47px reserved slot: measured={measured:?}, expected=({width}, 47.0)"
+        );
+    }
+
+    #[test]
+    fn rendered_notes_editor_stays_within_reserved_slot_with_margin_and_multiline_text() {
+        let ctx = egui::Context::default();
+        let cue_id = uuid::Uuid::new_v4();
+        let mut notes = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6".to_string();
+        let slot_w = 420.0_f32;
+        let slot_h = 120.0_f32;
+        let mut actual_size = Vec2::ZERO;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (slot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(slot_w, slot_h), egui::Sense::hover());
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(slot_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    crate::ui::theme::Theme::input_scope(&mut child, |ui| {
+                        super::show_resizable_inspector_notes(ui, cue_id, &mut notes);
+                    });
+                    actual_size = child.min_rect().size();
+                });
+            },
+        );
+        assert!(
+            actual_size.x <= slot_w - 5.9 && actual_size.y <= 70.5,
+            "Notes editor exceeded reserved bounds: actual={actual_size:?}, slot=({slot_w}, {slot_h})"
+        );
+    }
+
+    #[test]
+    fn vertical_fader_is_centered_inside_mixer_strip() {
+        let ctx = egui::Context::default();
+        let mut level_db = 0.0_f32;
+        let mut fader_center_x = 0.0_f32;
+        let mut strip_center_x = 0.0_f32;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    super::Inspector::mixer_strip(ui, 288.0, |ui| {
+                        strip_center_x = ui.max_rect().center().x;
+                        let resp =
+                            super::Inspector::vertical_fader(ui, &mut level_db, -60.0..=6.0, 116.0);
+                        fader_center_x = resp.rect.center().x;
+                    });
+                });
+            },
+        );
+        assert!(
+            (fader_center_x - strip_center_x).abs() < 0.5,
+            "Vertical fader was not centered in mixer_strip: fader_center_x={fader_center_x}, strip_center_x={strip_center_x}"
+        );
     }
 }
 

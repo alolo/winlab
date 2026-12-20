@@ -1748,70 +1748,94 @@ impl TheatreShowCueApp {
         next_manual_after_group_auto_chain_in(&self.cue_list.cues, group_id)
     }
 
+    fn resume_paused_group(
+        &mut self,
+        group_id: Uuid,
+        allow_group_auto_continue: bool,
+    ) -> Option<bool> {
+        let snapshot = self.cue_list.find(group_id).cloned()?;
+        let CueType::Group { mode, .. } = &snapshot.cue_type else {
+            return None;
+        };
+        let descendants = self.group_descendant_ids(group_id);
+        let has_paused_descendant = descendants.iter().any(|cue_id| {
+            self.cue_list
+                .find(*cue_id)
+                .is_some_and(|cue| cue.state == CueState::Paused)
+        });
+        let has_paused_timeline = self
+            .active_timelines
+            .iter()
+            .any(|run| run.group_id == group_id && run.paused_at.is_some());
+        if !has_paused_descendant && !has_paused_timeline && snapshot.state != CueState::Paused {
+            return Some(false);
+        }
+        if !self.preflight_group(group_id) {
+            // A paused Group still gets the same all-or-nothing validation
+            // before any of its paused descendants are resumed.
+            return Some(true);
+        }
+
+        self.begin_launch_transaction();
+        self.resume_timeline_scheduler(group_id);
+        let now = Instant::now();
+        let mut resumed_ids = Vec::new();
+        for cue_id in descendants.into_iter().filter(|cue_id| *cue_id != group_id) {
+            if self.resume_paused_cue_transport(cue_id, now).is_some() {
+                resumed_ids.push(cue_id);
+            }
+        }
+        resume_matching_pending_triggers(&mut self.pending_triggers, now, |trigger| {
+            trigger.cue_id == group_id
+                || (allow_group_auto_continue && trigger.source_cue_id == Some(group_id))
+        });
+        if let Some(group) = self.cue_list.find_mut(group_id) {
+            if group.state == CueState::Paused {
+                group.state = if self.fade_stopping_groups.contains_key(&group_id) {
+                    CueState::FadingOut
+                } else {
+                    CueState::Playing
+                };
+            }
+        }
+        for cue_id in resumed_ids {
+            self.restore_auto_continue_after_resume(cue_id);
+        }
+        // Normal Group restores its own continuation chain when resumed via GO.
+        // Managed Group modes dispatch the Group Cue's Auto-Continue at the
+        // original group start; replaying it here could trigger the next
+        // parent-level Cue twice. Their child order remains owned by the
+        // Playlist / All Cues / Timeline scheduler.
+        if allow_group_auto_continue && *mode == GroupMode::Normal {
+            self.restore_auto_continue_after_resume(group_id);
+        }
+        self.end_launch_transaction();
+        info!(
+            "RESUME_GROUP: group_id={}, allow_group_auto_continue={}, resumed_descendants={}, timeline_scheduler_resumed={}",
+            group_id,
+            allow_group_auto_continue,
+            self.group_descendant_ids(group_id)
+                .iter()
+                .filter(|cue_id| self.cue_list.find(**cue_id).is_some_and(|cue| cue.state == CueState::Playing))
+                .count(),
+            has_paused_timeline
+        );
+        Some(true)
+    }
+
     fn resume_selected_for_go(&mut self, selected_id: Uuid, go_received_at: Instant) -> bool {
         let Some(snapshot) = self.cue_list.find(selected_id).cloned() else {
             return false;
         };
 
         if matches!(&snapshot.cue_type, CueType::Group { .. }) {
-            let descendants = self.group_descendant_ids(selected_id);
-            let has_paused_descendant = descendants.iter().any(|cue_id| {
-                self.cue_list
-                    .find(*cue_id)
-                    .is_some_and(|cue| cue.state == CueState::Paused)
-            });
-            let has_paused_timeline = self
-                .active_timelines
-                .iter()
-                .any(|run| run.group_id == selected_id && run.paused_at.is_some());
-            if !has_paused_descendant && !has_paused_timeline {
+            let Some(resumed) = self.resume_paused_group(selected_id, true) else {
+                return false;
+            };
+            if !resumed {
                 return false;
             }
-            if !self.preflight_group(selected_id) {
-                // A paused Group still gets the same all-or-nothing validation
-                // before any of its paused descendants are resumed.
-                return true;
-            }
-
             self.record_go_received_at(go_received_at);
-            self.begin_launch_transaction();
-            self.resume_timeline_scheduler(selected_id);
-            let now = Instant::now();
-            let mut resumed_ids = Vec::new();
-            for cue_id in descendants
-                .into_iter()
-                .filter(|cue_id| *cue_id != selected_id)
-            {
-                if self.resume_paused_cue_transport(cue_id, now).is_some() {
-                    resumed_ids.push(cue_id);
-                }
-            }
-            resume_matching_pending_triggers(&mut self.pending_triggers, now, |trigger| {
-                trigger.cue_id == selected_id || trigger.source_cue_id == Some(selected_id)
-            });
-            if let Some(group) = self.cue_list.find_mut(selected_id) {
-                if group.state == CueState::Paused {
-                    group.state = CueState::Playing;
-                }
-            }
-            for cue_id in resumed_ids {
-                self.restore_auto_continue_after_resume(cue_id);
-            }
-            // Normal Group restores its own continuation chain when resumed.
-            // Managed Group modes dispatch the Group Cue's Auto-Continue at the
-            // original group start; replaying it here could trigger the next
-            // parent-level Cue twice. Their child order remains owned by the
-            // Playlist / All Cues / Timeline scheduler.
-            if matches!(
-                &snapshot.cue_type,
-                CueType::Group {
-                    mode: GroupMode::Normal,
-                    ..
-                }
-            ) {
-                self.restore_auto_continue_after_resume(selected_id);
-            }
-            self.end_launch_transaction();
             if matches!(
                 &snapshot.cue_type,
                 CueType::Group {
@@ -1833,15 +1857,6 @@ impl TheatreShowCueApp {
                 }
             }
             self.status_msg = format!("▶ Resumed group: {}", snapshot.name);
-            info!(
-                "GO_RESUME_GROUP: group_id={}, resumed_descendants={}, timeline_scheduler_resumed={}",
-                selected_id,
-                self.group_descendant_ids(selected_id)
-                    .iter()
-                    .filter(|cue_id| self.cue_list.find(**cue_id).is_some_and(|cue| cue.state == CueState::Playing))
-                    .count(),
-                has_paused_timeline
-            );
             return true;
         }
 
@@ -6023,16 +6038,10 @@ impl TheatreShowCueApp {
         let Some(snapshot) = self.cue_list.find(id).cloned() else {
             return;
         };
-        if matches!(&snapshot.cue_type, CueType::Group { .. }) {
-            self.status_msg =
-                "Resume Selected applies to one Cue; use GO to resume a Group.".to_string();
-            info!("RESUME_SELECTED_IGNORED_GROUP: group_id={id}");
-            return;
-        }
 
-        // Unlike GO, Resume Selected never resumes a Group, follows an
-        // automatic chain, or starts another Cue. The suppression is runtime-only
-        // and expires when this Cue completes or is stopped. Keep this Cue's own
+        // Unlike GO, Resume Selected never follows an outgoing automatic chain
+        // after the selected Cue/Group. The suppression is runtime-only and
+        // expires when this Cue/Group completes or is stopped. Keep the Cue's own
         // ExecuteCue / CompleteCue trigger so a paused Pre-Wait or Post-Wait finishes.
         self.continuation_suppressed_once.insert(id);
         self.retain_pending_triggers(|trigger| {
@@ -6046,6 +6055,19 @@ impl TheatreShowCueApp {
                 );
             !is_outgoing_auto_chain && (trigger.cue_id == id || trigger.source_cue_id != Some(id))
         });
+
+        if matches!(&snapshot.cue_type, CueType::Group { .. }) {
+            if self.resume_paused_group(id, false) == Some(true) {
+                self.status_msg = format!("▶ Resumed selected group: {}", snapshot.name);
+                info!(
+                    "RESUME_SELECTED_GROUP: group_id={}, name='{}', automatic_continuation_suppressed=true",
+                    snapshot.id, snapshot.name
+                );
+            } else if !self.trigger_cue(id) {
+                self.continuation_suppressed_once.remove(&id);
+            }
+            return;
+        }
 
         if self
             .resume_paused_cue_transport(id, Instant::now())
@@ -13331,11 +13353,12 @@ impl eframe::App for TheatreShowCueApp {
                                         if let Some(selected_id) = self.selected {
                                             if let Some(cue) = self.cue_list.find_mut(selected_id) {
                                                 Theme::input_scope(ui, |ui| {
-                                                    ui.add_sized(
-                                                        [notes_width, 53.0],
-                                                        egui::TextEdit::multiline(&mut cue.notes).margin(Theme::text_edit_margin())
-                                                            .desired_rows(2)
-                                                            .hint_text("Notes for selected event…"),
+                                                    crate::ui::inspector::show_bounded_notes_editor(
+                                                        ui,
+                                                        ("top_bar_notes_scroll", selected_id),
+                                                        &mut cue.notes,
+                                                        egui::vec2(notes_width, 47.0),
+                                                        "Notes for selected event…",
                                                     );
                                                 });
                                             } else {
@@ -13589,6 +13612,11 @@ impl eframe::App for TheatreShowCueApp {
                                 inserts: bus.inserts.clone(),
                             });
                         }
+                    }
+                    if self.cue_insert_ui.rta.enabled
+                        || self.cue_insert_ui.rta.has_visible_activity()
+                    {
+                        ctx.request_repaint_after(Duration::from_millis(33));
                     }
                 }
             }

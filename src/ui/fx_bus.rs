@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 const MIXER_STRIP_HEIGHT: f32 = 288.0;
-const FADER_ROW_SIZE: Vec2 = Vec2::new(108.0, 116.0);
-const FADER_SLIDER_SIZE: [f32; 2] = [30.0, 116.0];
+const FADER_ROW_SIZE: Vec2 = Vec2::new(116.0, 116.0);
+const FADER_HEIGHT: f32 = 116.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct FxReturnsUiState {
@@ -101,7 +101,7 @@ pub fn show_cue_sends_panel(
             ui,
             add_popup_id,
             &add_btn,
-            egui::PopupCloseBehavior::CloseOnClickOutside,
+            egui::PopupCloseBehavior::CloseOnClick,
             |ui| {
                 ui.set_min_width(180.0);
                 for bus in fx_returns {
@@ -109,7 +109,7 @@ pub fn show_cue_sends_panel(
                         let next_id = next_cue_send_id(&cue.sends);
                         cue.sends.push(CueSendSlot::new(next_id, bus.id));
                         action.changed = true;
-                        ui.close_menu();
+                        ui.memory_mut(|mem| mem.close_popup());
                     }
                 }
             },
@@ -241,11 +241,12 @@ pub fn show_cue_sends_panel(
                                         .size(Theme::scaled_font_size(9.5)),
                                 );
 
-                                let send_slider =
-                                    Slider::new(&mut slot.level_db, SEND_MIN_DB..=SEND_MAX_DB)
-                                        .vertical()
-                                        .show_value(false);
-                                let slider_response = ui.add_sized(FADER_SLIDER_SIZE, send_slider);
+                                let slider_response = Inspector::vertical_fader(
+                                    ui,
+                                    &mut slot.level_db,
+                                    SEND_MIN_DB..=SEND_MAX_DB,
+                                    FADER_HEIGHT,
+                                );
                                 let reset_to_zero =
                                     Inspector::fader_double_clicked(ui, &slider_response);
                                 let slider_changed = slider_response.changed() || reset_to_zero;
@@ -272,10 +273,20 @@ pub fn show_cue_sends_panel(
                                 }
 
                                 ui.horizontal(|ui| {
-                                    let pad = ((ui.available_width() - 88.0) * 0.5).max(0.0);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
+                                    let btn_w = 40.0_f32;
+                                    let btn_h = 22.0_f32;
+                                    let total_w = btn_w * 2.0 + 6.0;
+                                    let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
                                     ui.add_space(pad);
                                     if ui
-                                        .selectable_label(slot.tap == SendTap::PostFader, "Post")
+                                        .add_sized(
+                                            [btn_w, btn_h],
+                                            egui::Button::new("Post")
+                                                .selected(slot.tap == SendTap::PostFader)
+                                                .min_size(Vec2::new(btn_w, btn_h)),
+                                        )
                                         .on_hover_text("Post-Fader (follows Cue Volume & Fade)")
                                         .clicked()
                                     {
@@ -283,7 +294,12 @@ pub fn show_cue_sends_panel(
                                         action.changed = true;
                                     }
                                     if ui
-                                        .selectable_label(slot.tap == SendTap::PreFader, "Pre")
+                                        .add_sized(
+                                            [btn_w, btn_h],
+                                            egui::Button::new("Pre")
+                                                .selected(slot.tap == SendTap::PreFader)
+                                                .min_size(Vec2::new(btn_w, btn_h)),
+                                        )
                                         .on_hover_text("Pre-Fader (before Cue Volume & Fade)")
                                         .clicked()
                                     {
@@ -437,13 +453,18 @@ pub fn show_fx_returns_panel(
                                     FADER_ROW_SIZE,
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |row_ui| {
-                                        row_ui.add_space(32.0_f32);
+                                        row_ui.spacing_mut().slider_width = FADER_HEIGHT;
+                                        let fader_w = row_ui
+                                            .text_style_height(&egui::TextStyle::Body)
+                                            .max(row_ui.spacing().interact_size.y);
+                                        let left_pad =
+                                            ((row_ui.available_width() - fader_w) * 0.5).max(0.0);
+                                        row_ui.add_space(left_pad);
 
                                         let slider = Slider::new(&mut return_db, -60.0..=12.0)
                                             .vertical()
                                             .show_value(false);
-                                        let slider_response =
-                                            row_ui.add_sized(FADER_SLIDER_SIZE, slider);
+                                        let slider_response = row_ui.add(slider);
                                         let reset_to_zero = Inspector::fader_double_clicked(
                                             row_ui,
                                             &slider_response,
@@ -456,7 +477,7 @@ pub fn show_fx_returns_panel(
                                             bus.volume = db_to_vol(return_db);
                                             outcome.mix_changed_bus = Some(bus.id);
                                         }
-                                        row_ui.add_space(6.0);
+                                        row_ui.add_space(8.0);
                                         draw_vertical_meter(row_ui, peak, 100.0);
                                     },
                                 );
@@ -478,6 +499,9 @@ pub fn show_fx_returns_panel(
                                 ui.separator();
 
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let pad = ((ui.available_width() - 98.0) * 0.5).max(0.0);
+                                    ui.add_space(pad);
                                     if ui.checkbox(&mut bus.muted, "Mute").changed() {
                                         outcome.mix_changed_bus = Some(bus.id);
                                     }

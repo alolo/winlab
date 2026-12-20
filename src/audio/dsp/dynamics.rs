@@ -445,15 +445,16 @@ impl CompressorProcessor {
 
     fn style_multipliers(&self) -> (f64, f64, f64, f64) {
         // Returns (attack_scale, release_scale, knee_offset_db, feedback_blend)
+        let knee_bonus = f64::from(self.settings.style.knee_bonus_db());
         match self.settings.style {
-            CompStyle::Clean => (1.0, 1.0, 0.0, 0.0),
-            CompStyle::Classic => (0.85, 0.90, 2.0, 0.25),
-            CompStyle::Opto => (1.60, 2.20, 6.0, 0.10),
-            CompStyle::Vocal => (0.75, 0.85, 8.0, 0.15),
-            CompStyle::Mastering => (1.35, 1.45, 4.0, 0.05),
-            CompStyle::Bus => (0.90, 0.75, 3.0, 0.20),
-            CompStyle::Punch => (2.10, 0.70, 0.0, 0.10),
-            CompStyle::Pumping => (0.55, 0.45, 0.0, 0.15),
+            CompStyle::Clean => (1.0, 1.0, knee_bonus, 0.0),
+            CompStyle::Classic => (0.85, 0.90, knee_bonus, 0.25),
+            CompStyle::Opto => (1.60, 2.20, knee_bonus, 0.10),
+            CompStyle::Vocal => (0.75, 0.85, knee_bonus, 0.15),
+            CompStyle::Mastering => (1.35, 1.45, knee_bonus, 0.05),
+            CompStyle::Bus => (0.90, 0.75, knee_bonus, 0.20),
+            CompStyle::Punch => (2.10, 0.70, knee_bonus, 0.10),
+            CompStyle::Pumping => (0.55, 0.45, knee_bonus, 0.15),
         }
     }
 

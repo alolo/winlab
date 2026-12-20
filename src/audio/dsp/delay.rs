@@ -1,4 +1,4 @@
-//! Real-time safe, N-channel Delay processor (FabFilter Timeless 3-inspired)
+//! Real-time safe, N-channel Delay processor
 //! with fractional Catmull-Rom delay taps, Parallel & circular Ping-Pong routing,
 //! feedback HPF/LPF filters, tape saturation, LFO modulation, and per-channel participation.
 

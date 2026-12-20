@@ -2,7 +2,7 @@
 
 ## Русская версия
 
-Этот документ описывает возможности TaSQ 0.9.27 Beta и функции, которые ещё находятся в разработке. Проверка на отдельных конфигурациях не означает гарантированной совместимости со всеми компьютерами и аудиодрайверами.
+Этот документ описывает возможности TaSQ 0.9.3 Beta и функции, которые ещё находятся в разработке. Проверка на отдельных конфигурациях не означает гарантированной совместимости со всеми компьютерами и аудиодрайверами.
 
 ### Реализовано
 
@@ -11,7 +11,7 @@
 - Создание, редактирование и воспроизведение Audio Cue.
 - Группы и режимы Normal, Playlist, All Cues и Timeline.
 - Auto-Continue и Auto-Follow, включая автоматические цепочки вложенных групп.
-- Пауза и возобновление поддерживаются для Audio Cue, событий Fade In / Fade Out (с заморозкой огибающей, активного `Post-Wait` при `Auto-Continue` и оставшейся длительности, включая случаи `Post-Wait` длиннее фейда) и ожиданий Pre-Wait / Post-Wait.
+- Пауза и возобновление поддерживаются для Audio Cue, групп (включая `Resume Selected`), событий Fade In / Fade Out (с заморозкой огибающей, активного `Post-Wait` при `Auto-Continue` и оставшейся длительности, включая случаи `Post-Wait` длиннее фейда) и ожиданий Pre-Wait / Post-Wait.
 - События Fade Out с включённым `Stop target when fade finished` отменяют ожидающие Pre-Wait / Post-Wait и подготовленные дочерние запуски целевых групп; события Fade In / Fade Out не блокируют Continue-цепочки целей и выполняют собственный режим Continue.
 - Сохранение проектов и повторное открытие с восстановлением настроек проекта.
 - Stop для отдельной Cue и Stop All.
@@ -37,11 +37,11 @@
 
 **DSP и эффекты**
 
-- Панель `Insert` для `Audio Cue` с кнопкой `+` для добавления эффектов; обработка выполняется после громкости события (`Cue Volume` / `Fade`) и до `Channel Routing` в `Legacy` и `Sparse Runtime`.
-- Посылы `Send` (`Audio Cue` и `Group`, `Pre-Fader` / `Post-Fader`) и логические шины `FX Returns` с вертикальными канальными фейдерами (`I/O Routing` / `Trim`), пиковыми индикаторами, `Mute`, `Flush` и автоматическим возвратом на аудиоустройство и выходы исходной `Cue`.
+- Панель `Insert` для `Audio Cue` с кнопкой `+`, единым выравниванием слотов со стрелками `->` и заменой эффекта по правому клику; обработка выполняется после громкости события (`Cue Volume` / `Fade`) и до `Channel Routing` в `Legacy` и `Sparse Runtime`.
+- Посылы `Send` (`Audio Cue` и `Group`, `Pre-Fader` / `Post-Fader`, автозакрытие списка `+ Add Send`) и логические шины `FX Returns` с отцентрированными вертикальными канальными фейдерами (`I/O Routing` / `Trim`), пиковыми индикаторами, `Mute`, `Flush` и автоматическим возвратом на аудиоустройство и выходы исходной `Cue`.
 - `Parametric EQ` с переворотом фазы (`Ø Polarity`), `Bypass`, произвольным числом полос (`Bell`, `Low Shelf`, `High Shelf`, `Notch`; крайние полосы могут работать как `HPF` / `LPF`), интерактивным графиком, встроенным `RTA` (`20 Hz .. 20 kHz`, `-90 .. 0 dBFS`, `Peak Hold`, `Clear Peaks`) и защитой окна от сквозных кликов.
-- `Compressor` (стиль Pro-C 2: 8 алгоритмов, `Range`, `Hold`, `Auto-Release`, `Auto-Makeup`, `Lookahead`, Sidechain `HPF`/`LPF`/`Audition`, `Mix`, `Linked` / `Per-Ch`) и `Limiter` (стиль Pro-L 2: 8 алгоритмов, `Attack`, `Lookahead`, `1x..4x Oversampling`, `4x True Peak (ISP)`, `LUFS-M`, `Soft-Clip`, `Audition Δ`, `Linked` / `Per-Ch`) с живыми графиками, осциллографом и компактными окнами.
-- Пространственный N-канальный `Delay` (стиль Timeless 3: `ms` / `BPM Sync`, `Tap Tempo`, `Parallel` / `Ping-Pong`, `Cross-Feed`, `HPF`/`LPF` и `Drive` в обратной связи, модуляция, `Dry` / `Wet` / `Mix`, выборочное участие каналов `Ch 1..N`). Пространственные хвосты в `Cue Insert` и `FX Returns` доигрывают до конца при `EOF`, `Cue End`, `Pause` (с бесшовным `Resume`), `Stop`, `Fade Out + Stop target when fade finished` и `Stop All` в `Legacy` и `Sparse Runtime`.
+- `Compressor` (стиль Pro-C 2: 8 алгоритмов с отражением колена на кривой, `Range`, `Hold`, `Auto-Release`, `Auto-Makeup`, `Lookahead`, Sidechain `HPF`/`LPF`/`Audition`, `Mix`, `Linked` / `Per-Ch`) и `Limiter` (стиль Pro-L 2: 8 алгоритмов, `Attack`, `Lookahead`, `1x..4x Oversampling`, `4x True Peak (ISP)`, `LUFS-M`, `Soft-Clip`, `Audition Δ`, `Linked` / `Per-Ch`) с живыми графиками, осциллографом, рамками секций и компактными стабильными окнами.
+- Пространственные N-канальные `Delay` (`ms` / `BPM Sync`, `Tap Tempo`, `Parallel` / `Ping-Pong`, `Cross-Feed`, `HPF`/`LPF` и `Drive` в обратной связи, модуляция, `Dry` / `Wet` / `Mix`, выборочное участие каналов `Ch 1..N`, рамки колонок параметров и стабильный размер окна) и `Reverb` (`Space`, `Decay`, динамический `Decay Rate EQ` и динамический `Post-EQ` со свободным созданием/удалением точек, зарезервированной строкой настроек выбранной полосы и режимами `HPF`/`Low Shelf`/`Bell`/`High Shelf`/`LPF`, `Brightness`, `Character`, `Distance`, `Pre-Delay`, `Stereo Width`, `Ducking`, `Auto-Gate`, `Freeze`, живой `RTA` с `Peak Hold` в `Cue Insert` и `FX Returns`, `Dry` / `Wet` / `Mix`, выборочное участие каналов `Ch 1..N`). Пространственные хвосты в `Cue Insert` и `FX Returns` естественно доигрывают до конца при `EOF`, `Cue End`, `Pause Selected`, `Pause All` (без повторного запуска хвоста при последующем `Stop` / `Stop All`), `Resume`, `Stop`, `Fade Out + Stop target when fade finished` и `Stop All` в `Legacy` и `Sparse Runtime`.
 
 **Inspector и управление**
 
@@ -68,7 +68,7 @@
 
 ### В разработке и планах
 
-- **Native DSP Effects & Routing:** `Reverb` (стиль FabFilter Pro-R 2), `Gate`, а также мультибэнд-компрессор / динамический подавитель резонансов (стиль `oeksound soothe3`).
+- **Native DSP Effects & Routing:** `Gate` и мультибэнд-компрессор / динамический подавитель резонансов (стиль `oeksound soothe3`).
 - **Generic MIDI Learn / MIDI Map Mode:** назначение MIDI-сообщений на фейдеры, потенциометры, кнопки, команды и параметры эффектов независимо от производителя контроллера.
 - **Playlist:** случайный порядок, бесконечный цикл группы и Crossfade между аудиособытиями.
 - Undo / Redo.
@@ -94,7 +94,7 @@
 
 ## English version
 
-This document describes the features available in TaSQ 0.9.27 Beta and capabilities that are still in development. Testing with selected configurations does not guarantee compatibility with every computer or audio driver.
+This document describes the features available in TaSQ 0.9.3 Beta and capabilities that are still in development. Testing with selected configurations does not guarantee compatibility with every computer or audio driver.
 
 ### Implemented
 
@@ -103,7 +103,7 @@ This document describes the features available in TaSQ 0.9.27 Beta and capabilit
 - Create, edit, and play Audio Cues.
 - Cue groups and Normal, Playlist, All Cues, and Timeline modes.
 - Auto-Continue and Auto-Follow, including automatic sequences in nested groups.
-- Pause and resume are supported for Audio Cues, Fade In / Fade Out events (freezing the envelope, active `Auto-Continue` `Post-Wait`, and remaining duration, including when `Post-Wait` exceeds the fade duration), and Pre-Wait / Post-Wait delays.
+- Pause and resume are supported for Audio Cues, Group cues (including `Resume Selected`), Fade In / Fade Out events (freezing the envelope, active `Auto-Continue` `Post-Wait`, and remaining duration, including when `Post-Wait` exceeds the fade duration), and Pre-Wait / Post-Wait delays.
 - Fade Out events with `Stop target when fade finished` enabled cancel pending Pre-Wait / Post-Wait and queued child launches in target groups; Fade In / Fade Out events do not suppress target Continue chains and execute their own Continue mode.
 - Save projects and reopen them with project settings restored.
 - Stop an individual Cue and Stop All.
@@ -129,11 +129,11 @@ This document describes the features available in TaSQ 0.9.27 Beta and capabilit
 
 **DSP & Effects**
 
-- `Insert` panel for `Audio Cue` events with a `+` menu button; insert processing runs post-Cue Volume/Fade and pre-Channel Routing in both `Legacy` and `Sparse Runtime`.
-- `Send` routing (`Audio Cue` and `Group`, `Pre-Fader` / `Post-Fader`) and logical `FX Returns` buses with vertical channel faders matching `I/O Routing` / `Trim`, peak meters, `Mute`, `Flush`, and automatic return to each sending Cue's output endpoint and channels.
+- `Insert` panel for `Audio Cue` events with a `+` menu button, aligned single-row slot cards connected by `->` arrows, and right-click slot replacement; insert processing runs post-Cue Volume/Fade and pre-Channel Routing in both `Legacy` and `Sparse Runtime`.
+- `Send` routing (`Audio Cue` and `Group`, `Pre-Fader` / `Post-Fader`, auto-closing `+ Add Send` picker) and logical `FX Returns` buses with centered vertical channel faders matching `I/O Routing` / `Trim`, peak meters, `Mute`, `Flush`, and automatic return to each sending Cue's output endpoint and channels.
 - Built-in `Parametric EQ` with `Ø Polarity` phase inversion, `Bypass`, arbitrary bands (`Bell`, `Low Shelf`, `High Shelf`, `Notch`, with `HPF` / `LPF` at the outermost frequency edges), interactive plot editing, live post-EQ `RTA` (`20 Hz .. 20 kHz`, `-90 .. 0 dBFS`, `Peak Hold`, `Clear Peaks`), and click-through protection across the EQ window.
-- `Compressor` (Pro-C 2-style: 8 styles, `Range`, `Hold`, `Auto-Release`, `Auto-Makeup`, `Lookahead`, sidechain `HPF`/`LPF`/`Audition`, `Mix`, `Linked` / `Per-Ch`) and `Limiter` (Pro-L 2-style: 8 styles, `Attack`, `Lookahead`, `1x..4x Oversampling`, `4x True Peak (ISP)`, `LUFS-M`, `Soft-Clip`, `Audition Δ`, `Linked` / `Per-Ch`) with live graphs, history scope, and compact stable windows.
-- Spatial N-channel `Delay` (Timeless 3-style: `ms` / `BPM Sync`, `Tap Tempo`, `Parallel` / `Ping-Pong`, feedback `Cross-Feed`, `HPF`/`LPF`, `Drive`, modulation, `Dry` / `Wet` / `Mix`, per-channel participation `Ch 1..N`). Spatial tails in both `Cue Insert` and `FX Returns` continue ringing out across `EOF`, `Cue End`, `Pause` (with seamless `Resume`), `Stop`, `Fade Out + Stop target when fade finished`, and `Stop All` in `Legacy` and `Sparse Runtime`.
+- `Compressor` (Pro-C 2-style: 8 styles reflected on the knee curve, `Range`, `Hold`, `Auto-Release`, `Auto-Makeup`, `Lookahead`, sidechain `HPF`/`LPF`/`Audition`, `Mix`, `Linked` / `Per-Ch`) and `Limiter` (Pro-L 2-style: 8 styles, `Attack`, `Lookahead`, `1x..4x Oversampling`, `4x True Peak (ISP)`, `LUFS-M`, `Soft-Clip`, `Audition Δ`, `Linked` / `Per-Ch`) with live graphs, history scope, framed parameter columns, and compact stable windows.
+- Spatial N-channel `Delay` (`ms` / `BPM Sync`, `Tap Tempo`, `Parallel` / `Ping-Pong`, feedback `Cross-Feed`, `HPF`/`LPF`, `Drive`, modulation, `Dry` / `Wet` / `Mix`, per-channel participation `Ch 1..N`, framed parameter sections, fixed window sizing at extreme settings) and `Reverb` (`Space`, `Decay`, dynamic `Decay Rate EQ` and dynamic `Post-EQ` with user-created/deleted nodes, fixed-height selected-band strip, and `HPF`/`Low Shelf`/`Bell`/`High Shelf`/`LPF` mode switching, `Brightness`, `Character`, `Distance`, `Pre-Delay`, `Stereo Width`, `Ducking`, `Auto-Gate`, `Freeze`, live `RTA` with `Peak Hold` across both `Cue Insert` and `FX Returns`, `Dry` / `Wet` / `Mix`, per-channel participation `Ch 1..N`). Spatial tails in both `Cue Insert` and `FX Returns` naturally ring out across `EOF`, `Cue End`, `Pause Selected`, `Pause All` (without later resuming the tail on `Stop` / `Stop All`), `Resume`, `Stop`, `Fade Out + Stop target when fade finished`, and `Stop All` in both `Legacy` and `Sparse Runtime`.
 
 **Inspector and controls**
 
@@ -160,7 +160,7 @@ A long-duration Loop test used TASCAM US-366 ASIO: 12 simultaneously sounding Cu
 
 ### In development and planned
 
-- **Native DSP Effects & Routing:** `Reverb` (FabFilter Pro-R 2-style), `Gate`, and a multiband compressor / dynamic resonance suppressor (`oeksound soothe3`-style).
+- **Native DSP Effects & Routing:** `Gate`, and a multiband compressor / dynamic resonance suppressor (`oeksound soothe3`-style).
 - **Generic MIDI Learn / MIDI Map Mode:** map MIDI messages to faders, knobs, buttons, commands, and effect parameters independently of controller brand.
 - **Playlist:** random playback order, infinite group loop, and crossfade between audio events.
 - Undo / Redo.

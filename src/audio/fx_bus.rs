@@ -7,6 +7,7 @@
 
 use crate::audio::dsp::control::{normalize_cue_inserts, CueInsertControl, DspRenderOwner};
 use crate::audio::dsp::dynamics::{DynamicsMeterSnapshot, DynamicsTelemetryTarget};
+use crate::audio::dsp::rta::{RtaAnalyzer, RtaSpectrumFrame, RtaTap};
 use crate::audio::dsp::{DspAudioBlock, DspChain, DspFormat, DspProcessSpec};
 use crate::cue::{ChannelRoute, CueInsertSlot, OutputChannelSetting, SendTap};
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -375,6 +376,7 @@ struct ReturnSlotInstall {
     muted: Arc<AtomicBool>,
     flush_requested: Arc<AtomicBool>,
     peak_bits: Arc<AtomicU32>,
+    rta_tap: Arc<RtaTap>,
     routes: Arc<RwLock<Vec<ChannelRoute>>>,
     output_gains: Arc<RwLock<Vec<f32>>>,
     route_revision: Arc<AtomicU64>,
@@ -393,6 +395,7 @@ struct ManagedReturnSlot {
     muted: Arc<AtomicBool>,
     flush_requested: Arc<AtomicBool>,
     peak_bits: Arc<AtomicU32>,
+    rta_tap: Arc<RtaTap>,
     routes: Arc<RwLock<Vec<ChannelRoute>>>,
     output_gains: Arc<RwLock<Vec<f32>>>,
     route_revision: Arc<AtomicU64>,
@@ -406,6 +409,7 @@ pub struct EndpointReturnControl {
     cmd_tx: Sender<ReturnRenderCmd>,
     slots: [Option<ManagedReturnSlot>; MAX_FX_RETURNS_PER_ENDPOINT],
     active_keys: Vec<(Uuid, u64)>,
+    rta_target: Option<Uuid>,
 }
 
 impl EndpointReturnControl {
@@ -426,6 +430,7 @@ impl EndpointReturnControl {
             cmd_tx,
             slots: std::array::from_fn(|_| None),
             active_keys: Vec::with_capacity(MAX_FX_RETURNS_PER_ENDPOINT),
+            rta_target: None,
         };
         let processor = EndpointReturnProcessor {
             output_channels,
@@ -517,6 +522,8 @@ impl EndpointReturnControl {
                 let muted = Arc::new(AtomicBool::new(spec.muted));
                 let flush_requested = Arc::new(AtomicBool::new(false));
                 let peak_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+                let rta_tap = Arc::new(RtaTap::new(self.sample_rate));
+                rta_tap.set_enabled(self.rta_target == Some(spec.id));
                 let routes = Arc::new(RwLock::new(sanitize_stereo_routes(
                     &spec.channel_routes,
                     self.output_channels,
@@ -542,6 +549,7 @@ impl EndpointReturnControl {
                             muted: muted.clone(),
                             flush_requested: flush_requested.clone(),
                             peak_bits: peak_bits.clone(),
+                            rta_tap: rta_tap.clone(),
                             routes: routes.clone(),
                             output_gains: output_gains.clone(),
                             route_revision: route_revision.clone(),
@@ -555,6 +563,7 @@ impl EndpointReturnControl {
                     muted,
                     flush_requested,
                     peak_bits,
+                    rta_tap,
                     routes,
                     output_gains,
                     route_revision,
@@ -653,6 +662,28 @@ impl EndpointReturnControl {
         }
         merged
     }
+
+    pub fn set_rta_target(&mut self, target_id: Option<Uuid>) {
+        self.rta_target = target_id;
+        for slot in self.slots.iter().flatten() {
+            slot.rta_tap.set_enabled(target_id == Some(slot.id));
+        }
+    }
+
+    pub fn analyze_rta_target(
+        &self,
+        analyzer: &mut RtaAnalyzer,
+        target_id: Uuid,
+    ) -> Option<RtaSpectrumFrame> {
+        for slot in self.slots.iter().flatten() {
+            if slot.id == target_id && slot.rta_tap.is_enabled() {
+                if let Some(frame) = analyzer.analyze_tap(target_id, &slot.rta_tap) {
+                    return Some(frame);
+                }
+            }
+        }
+        None
+    }
 }
 
 fn sanitize_stereo_routes(raw: &[ChannelRoute], output_channels: usize) -> Vec<ChannelRoute> {
@@ -726,6 +757,7 @@ struct ReturnRenderSlot {
     muted: Arc<AtomicBool>,
     flush_requested: Arc<AtomicBool>,
     peak_bits: Arc<AtomicU32>,
+    rta_tap: Arc<RtaTap>,
     routes: Arc<RwLock<Vec<ChannelRoute>>>,
     output_gains: Arc<RwLock<Vec<f32>>>,
     route_revision: Arc<AtomicU64>,
@@ -809,6 +841,7 @@ impl EndpointReturnProcessor {
                         muted,
                         flush_requested,
                         peak_bits,
+                        rta_tap,
                         routes,
                         output_gains,
                         route_revision,
@@ -842,6 +875,7 @@ impl EndpointReturnProcessor {
                         muted,
                         flush_requested,
                         peak_bits,
+                        rta_tap,
                         routes,
                         output_gains,
                         route_revision,
@@ -937,6 +971,7 @@ impl EndpointReturnProcessor {
                     let _ = slot.dsp_owner.process_active_block(&mut block);
                 }
             }
+            slot.rta_tap.push_frame(&slot.stereo_buf);
 
             let target_vol = if slot.muted.load(Ordering::Acquire) {
                 0.0
@@ -1173,5 +1208,77 @@ mod tests {
         assert_eq!(frame[0], 0.0);
         assert_eq!(frame[1], 0.0);
         assert!(frame[2] > 0.05 && frame[3] > 0.02);
+    }
+
+    #[test]
+    fn fx_return_reverb_feeds_rta_tap_and_rings_out_after_send_stops() {
+        use crate::cue::{CueInsertEffect, CueInsertSlot, ReverbSettings, SendTap};
+
+        let output_settings = Arc::new(RwLock::new(vec![OutputChannelSetting::default(); 2]));
+        let (mut control, mut processor, accum) =
+            EndpointReturnControl::new(2, 48_000, output_settings, None);
+
+        let return_id = Uuid::new_v4();
+        let reverb = ReverbSettings {
+            decay_secs: 0.6,
+            pre_delay_ms: 1.0,
+            ..ReverbSettings::default_for_fx_return()
+        };
+        control.configure_returns(&[FxReturnRuntimeSpec {
+            id: return_id,
+            route_signature: 0,
+            volume: 1.0,
+            muted: false,
+            inserts: vec![CueInsertSlot {
+                id: 1,
+                bypass: false,
+                effect: CueInsertEffect::Reverb(reverb),
+            }],
+            channel_routes: Vec::new(),
+            output_gains_db: vec![0.0, 0.0],
+        }]);
+        control.set_rta_target(Some(return_id));
+
+        let (_send_ctrl, mut send_reader) = CueSendsControl::new(vec![CompiledSend {
+            return_id,
+            route_signature: 0,
+            gain_linear: 1.0,
+            tap: SendTap::PostFader,
+        }]);
+        send_reader.poll_and_resolve(&accum);
+
+        for i in 0..256 {
+            let s = (i as f32 * 0.17).sin() * 0.5;
+            send_reader.push_post_fader(&accum, &[s, -s]);
+            let mut frame = [0.0_f32; 2];
+            processor.process_output_frame(&mut frame);
+        }
+
+        // Stop feeding the send; Reverb tail must still emit wet energy for subsequent frames.
+        let mut tail_energy = 0.0_f32;
+        for _ in 0..2_048 {
+            let mut frame = [0.0_f32; 2];
+            processor.process_output_frame(&mut frame);
+            tail_energy += frame[0].abs() + frame[1].abs();
+        }
+        assert!(
+            tail_energy > 1.0,
+            "FX Return Reverb tail must ring after send input stops: tail_energy={tail_energy}"
+        );
+
+        let mut analyzer = crate::audio::dsp::rta::RtaAnalyzer::new();
+        let rta = control
+            .analyze_rta_target(&mut analyzer, return_id)
+            .expect("RTA tap for FX Return should emit a spectrum frame");
+        assert!(rta.bins_db.iter().all(|v| v.is_finite()));
+        let peak_bin = rta
+            .bins_db
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            peak_bin > -85.0,
+            "RTA spectrum on active FX Return Reverb should show signal energy, got {peak_bin} dB"
+        );
     }
 }

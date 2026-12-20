@@ -20,6 +20,7 @@ pub mod control;
 pub mod delay;
 pub mod dynamics;
 pub mod parametric_eq;
+pub mod reverb;
 pub mod rta;
 
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};

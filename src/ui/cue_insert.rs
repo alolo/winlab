@@ -5,7 +5,7 @@ use crate::audio::dsp::rta::{
 use crate::cue::{
     CompStyle, CompressorSettings, Cue, CueInsertEffect, CueInsertSlot, CueState, CueType,
     DynamicsDetectorMode, DynamicsLinkMode, EqBand, EqFilterType, FxReturnBus, LimOversampling,
-    LimStyle, LimiterSettings, ParametricEqSettings,
+    LimStyle, LimiterSettings, ParametricEqSettings, ReverbSettings,
 };
 use crate::ui::theme::Theme;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
@@ -146,7 +146,7 @@ impl EqWindowTarget {
     pub fn cue_id(self) -> Option<Uuid> {
         match self {
             Self::Cue { cue_id, .. } => Some(cue_id),
-            Self::FxReturn { .. } => None,
+            Self::FxReturn { bus_id, .. } => Some(bus_id),
         }
     }
 
@@ -311,6 +311,19 @@ pub enum DelayDragHandle {
     Lpf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReverbCurveEditMode {
+    #[default]
+    DecayRate,
+    PostEq,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReverbDragHandle {
+    DecayNode(u64),
+    PostEqBand(u64),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CueInsertUiState {
     pub open_eq_window: Option<EqWindowTarget>,
@@ -321,6 +334,9 @@ pub struct CueInsertUiState {
     pub dragging_dynamics_handle: Option<DynamicsDragHandle>,
     pub delay_tap_times: Vec<Instant>,
     pub dragging_delay_handle: Option<DelayDragHandle>,
+    pub reverb_curve_mode: ReverbCurveEditMode,
+    pub dragging_reverb_handle: Option<ReverbDragHandle>,
+    pub selected_reverb_node: Option<ReverbDragHandle>,
 }
 
 impl CueInsertUiState {
@@ -378,7 +394,7 @@ pub fn show_cue_insert_panel(
                     .color(Theme::text()),
             );
             ui.label(
-                egui::RichText::new("Post-Insert → Cue Volume / Fade → I/O Routing")
+                egui::RichText::new("Post-Insert -> Cue Volume / Fade -> I/O Routing")
                     .small()
                     .color(Theme::text_dim()),
             );
@@ -396,30 +412,17 @@ pub fn show_cue_insert_panel(
     changed
 }
 
-/// Shared horizontal Insert chain editor reused for both Audio Cue Inserts and FX Return Buses.
-fn show_add_effect_menu_items(
+/// Renders the shared effect picker menu used by both `+ Add` and right-click `Replace`.
+fn pick_effect_from_menu(
     ui: &mut egui::Ui,
-    inserts: &mut Vec<CueInsertSlot>,
-    owner_template: EqWindowTarget,
-    state: &mut CueInsertUiState,
-) -> bool {
-    let mut changed = false;
-    let next_id = inserts
-        .iter()
-        .map(|s| s.id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
+    is_fx_return: bool,
+) -> Option<(CueInsertEffect, Option<u64>)> {
+    let mut picked: Option<(CueInsertEffect, Option<u64>)> = None;
     if ui.button("Parametric EQ").clicked() {
-        inserts.push(CueInsertSlot {
-            id: next_id,
-            bypass: false,
-            effect: CueInsertEffect::ParametricEq(ParametricEqSettings::default()),
-        });
-        state.open_eq_window = Some(owner_template.with_slot(next_id));
-        state.selected_band_id = None;
-        changed = true;
-        ui.close_menu();
+        picked = Some((
+            CueInsertEffect::ParametricEq(ParametricEqSettings::default()),
+            None,
+        ));
     }
     if ui.button("Parametric EQ (HPF + 3 Bands)").clicked() {
         let mut eq = ParametricEqSettings {
@@ -431,57 +434,102 @@ fn show_add_effect_menu_items(
             invert_polarity: false,
         };
         eq.normalize();
-        inserts.push(CueInsertSlot {
-            id: next_id,
-            bypass: false,
-            effect: CueInsertEffect::ParametricEq(eq),
-        });
-        state.open_eq_window = Some(owner_template.with_slot(next_id));
-        state.selected_band_id = Some(2);
-        changed = true;
-        ui.close_menu();
+        picked = Some((CueInsertEffect::ParametricEq(eq), Some(2)));
     }
     ui.separator();
     if ui.button("Compressor").clicked() {
-        inserts.push(CueInsertSlot {
-            id: next_id,
-            bypass: false,
-            effect: CueInsertEffect::Compressor(CompressorSettings::default()),
-        });
-        state.open_eq_window = Some(owner_template.with_slot(next_id));
-        state.selected_band_id = None;
-        changed = true;
-        ui.close_menu();
+        picked = Some((
+            CueInsertEffect::Compressor(CompressorSettings::default()),
+            None,
+        ));
     }
     if ui.button("Limiter").clicked() {
-        inserts.push(CueInsertSlot {
-            id: next_id,
-            bypass: false,
-            effect: CueInsertEffect::Limiter(LimiterSettings::default()),
-        });
-        state.open_eq_window = Some(owner_template.with_slot(next_id));
-        state.selected_band_id = None;
-        changed = true;
-        ui.close_menu();
+        picked = Some((CueInsertEffect::Limiter(LimiterSettings::default()), None));
     }
     ui.separator();
-    if ui.button("Delay (Timeless)").clicked() {
-        let delay = if matches!(owner_template, EqWindowTarget::FxReturn { .. }) {
+    if ui.button("Delay").clicked() {
+        let delay = if is_fx_return {
             crate::cue::DelaySettings::default_for_fx_return()
         } else {
             crate::cue::DelaySettings::default()
         };
-        inserts.push(CueInsertSlot {
-            id: next_id,
-            bypass: false,
-            effect: CueInsertEffect::Delay(delay),
-        });
-        state.open_eq_window = Some(owner_template.with_slot(next_id));
-        state.selected_band_id = None;
-        state.dragging_delay_handle = None;
-        changed = true;
+        picked = Some((CueInsertEffect::Delay(delay), None));
+    }
+    if ui.button("Reverb").clicked() {
+        let reverb = if is_fx_return {
+            ReverbSettings::default_for_fx_return()
+        } else {
+            ReverbSettings::default()
+        };
+        picked = Some((CueInsertEffect::Reverb(reverb), None));
+    }
+    if picked.is_some() {
         ui.close_menu();
     }
+    picked
+}
+
+fn reset_effect_interaction_state(state: &mut CueInsertUiState, selected_band_id: Option<u64>) {
+    state.selected_band_id = selected_band_id;
+    state.dragging_band_id = None;
+    state.dragging_dynamics_handle = None;
+    state.dragging_delay_handle = None;
+    state.dragging_reverb_handle = None;
+    state.selected_reverb_node = None;
+    state.dynamics.reset();
+}
+
+/// Shared horizontal Insert chain editor reused for both Audio Cue Inserts and FX Return Buses.
+fn show_add_effect_menu_items(
+    ui: &mut egui::Ui,
+    inserts: &mut Vec<CueInsertSlot>,
+    owner_template: EqWindowTarget,
+    state: &mut CueInsertUiState,
+) -> bool {
+    let is_fx_return = matches!(owner_template, EqWindowTarget::FxReturn { .. });
+    let Some((effect, selected_band)) = pick_effect_from_menu(ui, is_fx_return) else {
+        return false;
+    };
+    let next_id = inserts
+        .iter()
+        .map(|s| s.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    inserts.push(CueInsertSlot {
+        id: next_id,
+        bypass: false,
+        effect,
+    });
+    state.open_eq_window = Some(owner_template.with_slot(next_id));
+    reset_effect_interaction_state(state, selected_band);
+    true
+}
+
+fn apply_slot_replace_context_menu(
+    response: egui::Response,
+    slot: &mut CueInsertSlot,
+    target: EqWindowTarget,
+    is_fx_return: bool,
+    state: &mut CueInsertUiState,
+) -> bool {
+    let mut changed = false;
+    response.context_menu(|ui| {
+        ui.set_min_width(185.0);
+        ui.label(
+            egui::RichText::new("Replace effect with:")
+                .small()
+                .color(Theme::text_dim()),
+        );
+        ui.separator();
+        if let Some((new_effect, selected_band)) = pick_effect_from_menu(ui, is_fx_return) {
+            slot.effect = new_effect;
+            slot.bypass = false;
+            state.open_eq_window = Some(target);
+            reset_effect_interaction_state(state, selected_band);
+            changed = true;
+        }
+    });
     changed
 }
 
@@ -548,6 +596,23 @@ fn insert_slot_summary(slot: &CueInsertSlot, compact: bool) -> String {
                         delay.feedback * 100.0
                     ),
                 }
+            };
+            if !compact && slot.bypass {
+                parts.push_str(" [BYPASS]");
+            }
+            parts
+        }
+        CueInsertEffect::Reverb(rev) => {
+            let mut parts = if compact {
+                if rev.freeze {
+                    "Rev FRZ".to_string()
+                } else {
+                    format!("Rev {:.1}s", rev.decay_secs)
+                }
+            } else if rev.freeze {
+                "Reverb (Freeze)".to_string()
+            } else {
+                format!("Reverb ({:.1}s · {:.0}%)", rev.decay_secs, rev.mix * 100.0)
             };
             if !compact && slot.bypass {
                 parts.push_str(" [BYPASS]");
@@ -633,19 +698,21 @@ pub fn show_fx_return_insert_slots_compact(
                         } else {
                             Theme::button_bg()
                         });
-                        if ui
+                        let effect_resp = ui
                             .add(effect_btn)
-                            .on_hover_text("Open effect settings")
-                            .clicked()
-                        {
+                            .on_hover_text("Click to open settings · Right-click to replace");
+                        if effect_resp.clicked() {
                             state.open_eq_window = Some(target);
                             state.selected_band_id = match &slot.effect {
                                 CueInsertEffect::ParametricEq(eq) => eq.bands.first().map(|b| b.id),
                                 CueInsertEffect::Compressor(_)
                                 | CueInsertEffect::Limiter(_)
-                                | CueInsertEffect::Delay(_) => None,
+                                | CueInsertEffect::Delay(_)
+                                | CueInsertEffect::Reverb(_) => None,
                             };
                         }
+                        changed |=
+                            apply_slot_replace_context_menu(effect_resp, slot, target, true, state);
 
                         if ui
                             .small_button("X")
@@ -685,121 +752,153 @@ pub fn show_insert_slots_strip(
         EqWindowTarget::FxReturn { bus_id, .. } => ("fx_return_insert_chain", bus_id),
     };
 
+    const CHAIN_ROW_HEIGHT: f32 = 40.0;
     egui::ScrollArea::horizontal()
         .id_salt(owner_salt)
+        .auto_shrink([false, true])
+        .min_scrolled_height(0.0)
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (idx, slot) in inserts.iter_mut().enumerate() {
-                    let target = owner_template.with_slot(slot.id);
-                    let is_open = state.open_eq_window == Some(target);
-                    let frame_stroke = if is_open {
-                        Stroke::new(1.5_f32, Theme::accent())
-                    } else {
-                        Stroke::new(1.0_f32, Theme::border())
-                    };
-                    let bg = if slot.bypass {
-                        Theme::bg_dark()
-                    } else {
-                        Theme::bg_panel()
-                    };
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width().max(1.0), CHAIN_ROW_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_height(CHAIN_ROW_HEIGHT);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (idx, slot) in inserts.iter_mut().enumerate() {
+                        let target = owner_template.with_slot(slot.id);
+                        let is_open = state.open_eq_window == Some(target);
+                        let frame_stroke = if is_open {
+                            Stroke::new(1.5_f32, Theme::accent())
+                        } else {
+                            Stroke::new(1.0_f32, Theme::border())
+                        };
+                        let bg = if slot.bypass {
+                            Theme::bg_dark()
+                        } else {
+                            Theme::bg_panel()
+                        };
 
-                    egui::Frame::new()
-                        .fill(bg)
-                        .stroke(frame_stroke)
-                        .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let bypass_label = if slot.bypass { "OFF" } else { "ON" };
-                                let bypass_color = if slot.bypass {
-                                    Theme::bg_dark()
-                                } else {
-                                    Theme::accent()
-                                };
-                                let bypass_btn = egui::Button::new(
-                                    egui::RichText::new(bypass_label)
-                                        .small()
-                                        .strong()
-                                        .color(Theme::contrasting_text_color(bypass_color)),
-                                )
-                                .fill(bypass_color);
-                                if ui
-                                    .add(bypass_btn)
-                                    .on_hover_text("Bypass this Insert slot")
-                                    .clicked()
-                                {
-                                    slot.bypass = !slot.bypass;
-                                    changed = true;
-                                }
-
-                                let summary = insert_slot_summary(slot, false);
-                                let effect_btn = egui::Button::new(
-                                    egui::RichText::new(summary).color(if slot.bypass {
-                                        Theme::text_dim()
-                                    } else {
-                                        Theme::text()
-                                    }),
-                                )
-                                .fill(if is_open {
-                                    Theme::bg_active()
-                                } else {
-                                    Theme::button_bg()
-                                });
-                                if ui
-                                    .add(effect_btn)
-                                    .on_hover_text("Open effect settings window")
-                                    .clicked()
-                                {
-                                    state.open_eq_window = Some(target);
-                                    state.selected_band_id = match &slot.effect {
-                                        CueInsertEffect::ParametricEq(eq) => {
-                                            eq.bands.first().map(|b| b.id)
+                        egui::Frame::new()
+                            .fill(bg)
+                            .stroke(frame_stroke)
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+                                        let bypass_label = if slot.bypass { "OFF" } else { "ON" };
+                                        let bypass_color = if slot.bypass {
+                                            Theme::bg_dark()
+                                        } else {
+                                            Theme::accent()
+                                        };
+                                        let bypass_btn = egui::Button::new(
+                                            egui::RichText::new(bypass_label)
+                                                .small()
+                                                .strong()
+                                                .color(Theme::contrasting_text_color(bypass_color)),
+                                        )
+                                        .fill(bypass_color);
+                                        if ui
+                                            .add(bypass_btn)
+                                            .on_hover_text("Bypass this Insert slot")
+                                            .clicked()
+                                        {
+                                            slot.bypass = !slot.bypass;
+                                            changed = true;
                                         }
-                                        CueInsertEffect::Compressor(_)
-                                        | CueInsertEffect::Limiter(_)
-                                        | CueInsertEffect::Delay(_) => None,
-                                    };
-                                }
 
-                                if ui
-                                    .small_button("X")
-                                    .on_hover_text("Remove Insert")
-                                    .clicked()
-                                {
-                                    remove_slot_idx = Some(idx);
-                                }
+                                        let summary = insert_slot_summary(slot, false);
+                                        let effect_btn = egui::Button::new(
+                                            egui::RichText::new(summary).color(if slot.bypass {
+                                                Theme::text_dim()
+                                            } else {
+                                                Theme::text()
+                                            }),
+                                        )
+                                        .fill(if is_open {
+                                            Theme::bg_active()
+                                        } else {
+                                            Theme::button_bg()
+                                        });
+                                        let effect_resp = ui.add(effect_btn).on_hover_text(
+                                            "Click to open settings · Right-click to replace",
+                                        );
+                                        if effect_resp.clicked() {
+                                            state.open_eq_window = Some(target);
+                                            state.selected_band_id = match &slot.effect {
+                                                CueInsertEffect::ParametricEq(eq) => {
+                                                    eq.bands.first().map(|b| b.id)
+                                                }
+                                                CueInsertEffect::Compressor(_)
+                                                | CueInsertEffect::Limiter(_)
+                                                | CueInsertEffect::Delay(_)
+                                                | CueInsertEffect::Reverb(_) => None,
+                                            };
+                                        }
+                                        changed |= apply_slot_replace_context_menu(
+                                            effect_resp,
+                                            slot,
+                                            target,
+                                            matches!(
+                                                owner_template,
+                                                EqWindowTarget::FxReturn { .. }
+                                            ),
+                                            state,
+                                        );
+
+                                        if ui
+                                            .small_button("X")
+                                            .on_hover_text("Remove Insert")
+                                            .clicked()
+                                        {
+                                            remove_slot_idx = Some(idx);
+                                        }
+                                    },
+                                );
                             });
-                        });
 
-                    if idx + 1 < slot_count {
-                        ui.label(egui::RichText::new("→").color(Theme::text_dim()));
+                        if idx + 1 < slot_count {
+                            ui.label(
+                                egui::RichText::new("->")
+                                    .monospace()
+                                    .strong()
+                                    .color(Theme::text_dim()),
+                            );
+                        }
                     }
-                }
 
-                if !inserts.is_empty() {
-                    ui.add_space(4.0);
-                }
+                    if !inserts.is_empty() {
+                        ui.add_space(4.0);
+                    }
 
-                let add_menu = ui
-                    .scope(|ui| {
-                        ui.style_mut().spacing.button_padding = Vec2::new(12.0, 4.0);
-                        ui.menu_button(
-                            egui::RichText::new("+")
-                                .size(20.0_f32)
-                                .strong()
-                                .color(Theme::text()),
-                            |ui| {
-                                ui.set_min_width(180.0);
-                                changed |=
-                                    show_add_effect_menu_items(ui, inserts, owner_template, state);
-                            },
-                        )
-                    })
-                    .inner;
-                add_menu
-                    .response
-                    .on_hover_text("Add effect to Insert chain");
-            });
+                    let add_menu = ui
+                        .scope(|ui| {
+                            ui.style_mut().spacing.button_padding = Vec2::new(12.0, 4.0);
+                            ui.menu_button(
+                                egui::RichText::new("+")
+                                    .size(20.0_f32)
+                                    .strong()
+                                    .color(Theme::text()),
+                                |ui| {
+                                    ui.set_min_width(180.0);
+                                    changed |= show_add_effect_menu_items(
+                                        ui,
+                                        inserts,
+                                        owner_template,
+                                        state,
+                                    );
+                                },
+                            )
+                        })
+                        .inner;
+                    add_menu
+                        .response
+                        .on_hover_text("Add effect to Insert chain");
+                },
+            );
         });
 
     if let Some(remove_idx) = remove_slot_idx {
@@ -871,7 +970,7 @@ pub fn show_parametric_eq_window(
                 )
             }
             EqWindowTarget::FxReturn { bus_id, .. } => {
-                state.rta.reset_for_cue(None);
+                state.rta.tick(bus_id, true, Instant::now());
                 let Some(bus) = target_fx_return.filter(|b| b.id == bus_id) else {
                     state.open_eq_window = None;
                     state.dynamics.reset();
@@ -899,17 +998,37 @@ pub fn show_parametric_eq_window(
 
     if matches!(
         &slot.effect,
-        CueInsertEffect::Compressor(_) | CueInsertEffect::Limiter(_) | CueInsertEffect::Delay(_)
+        CueInsertEffect::Compressor(_)
+            | CueInsertEffect::Limiter(_)
+            | CueInsertEffect::Delay(_)
+            | CueInsertEffect::Reverb(_)
     ) {
-        state.rta.reset_for_cue(None);
+        if !matches!(&slot.effect, CueInsertEffect::Reverb(_)) {
+            state.rta.reset_for_cue(None);
+        }
         state
             .dynamics
             .tick(dyn_target, is_rendering_audio, Instant::now());
-        if state.dynamics.has_visible_activity() || is_rendering_audio {
+        if state.dynamics.has_visible_activity()
+            || is_rendering_audio
+            || (matches!(&slot.effect, CueInsertEffect::Reverb(_))
+                && (state.rta.enabled || state.rta.has_visible_activity()))
+        {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
         if matches!(&slot.effect, CueInsertEffect::Delay(_)) {
             return show_delay_effect_window(
+                ctx,
+                target,
+                &title_label,
+                is_cue_target,
+                channel_count_hint,
+                slot,
+                state,
+            );
+        }
+        if matches!(&slot.effect, CueInsertEffect::Reverb(_)) {
+            return show_reverb_effect_window(
                 ctx,
                 target,
                 &title_label,
@@ -954,15 +1073,13 @@ pub fn show_parametric_eq_window(
                 } else {
                     Theme::button_bg()
                 };
-                let pol_btn = egui::Button::new(
-                    egui::RichText::new("Ø Polarity")
-                        .strong()
-                        .color(if eq.invert_polarity {
-                            Theme::contrasting_text_color(pol_bg)
-                        } else {
-                            Theme::text()
-                        }),
-                )
+                let pol_btn = egui::Button::new(egui::RichText::new("Ø Polarity").strong().color(
+                    if eq.invert_polarity {
+                        Theme::contrasting_text_color(pol_bg)
+                    } else {
+                        Theme::text()
+                    },
+                ))
                 .fill(pol_bg);
                 if ui
                     .add(pol_btn)
@@ -978,20 +1095,14 @@ pub fn show_parametric_eq_window(
                 } else {
                     Theme::button_bg()
                 };
-                let byp_text = if slot.bypass {
-                    "BYPASSED"
-                } else {
-                    "Bypass"
-                };
-                let byp_btn = egui::Button::new(
-                    egui::RichText::new(byp_text)
-                        .strong()
-                        .color(if slot.bypass {
-                            Theme::contrasting_text_color(byp_bg)
-                        } else {
-                            Theme::text()
-                        }),
-                )
+                let byp_text = if slot.bypass { "BYPASSED" } else { "Bypass" };
+                let byp_btn = egui::Button::new(egui::RichText::new(byp_text).strong().color(
+                    if slot.bypass {
+                        Theme::contrasting_text_color(byp_bg)
+                    } else {
+                        Theme::text()
+                    },
+                ))
                 .fill(byp_bg);
                 if ui
                     .add(byp_btn)
@@ -1011,13 +1122,8 @@ pub fn show_parametric_eq_window(
                 {
                     let new_freq = pick_free_frequency(eq);
                     let new_id = eq.next_band_id();
-                    eq.bands.push(EqBand::new(
-                        new_id,
-                        EqFilterType::Bell,
-                        new_freq,
-                        0.0,
-                        1.0,
-                    ));
+                    eq.bands
+                        .push(EqBand::new(new_id, EqFilterType::Bell, new_freq, 0.0, 1.0));
                     eq.normalize();
                     state.selected_band_id = Some(new_id);
                     changed = true;
@@ -1038,15 +1144,13 @@ pub fn show_parametric_eq_window(
                     } else {
                         Theme::button_bg()
                     };
-                    let rta_btn = egui::Button::new(
-                        egui::RichText::new("RTA")
-                            .strong()
-                            .color(if state.rta.enabled {
-                                Theme::contrasting_text_color(rta_bg)
-                            } else {
-                                Theme::text()
-                            }),
-                    )
+                    let rta_btn = egui::Button::new(egui::RichText::new("RTA").strong().color(
+                        if state.rta.enabled {
+                            Theme::contrasting_text_color(rta_bg)
+                        } else {
+                            Theme::text()
+                        },
+                    ))
                     .fill(rta_bg);
                     if ui
                         .add(rta_btn)
@@ -1072,12 +1176,9 @@ pub fn show_parametric_eq_window(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{} bands · Mix 100%",
-                            eq.bands.len()
-                        ))
-                        .small()
-                        .color(Theme::text_dim()),
+                        egui::RichText::new(format!("{} bands · Mix 100%", eq.bands.len()))
+                            .small()
+                            .color(Theme::text_dim()),
                     );
                 });
             });
@@ -1087,10 +1188,8 @@ pub fn show_parametric_eq_window(
             // Interactive FabFilter-style response plot
             let avail_w = ui.available_width().max(320.0);
             let plot_h = (ui.available_height() - 88.0).clamp(180.0, 380.0);
-            let (plot_rect, response) = ui.allocate_exact_size(
-                Vec2::new(avail_w, plot_h),
-                Sense::click_and_drag(),
-            );
+            let (plot_rect, response) =
+                ui.allocate_exact_size(Vec2::new(avail_w, plot_h), Sense::click_and_drag());
             let painter = ui.painter_at(plot_rect);
             let bg = Theme::bg_dark();
             painter.rect_filled(plot_rect, 6.0, bg);
@@ -1115,13 +1214,8 @@ pub fn show_parametric_eq_window(
                     let gain = y_to_db(pos.y, plot_rect);
                     freq = clamp_interior_against_edge_filters(eq, None, freq);
                     let new_id = eq.next_band_id();
-                    eq.bands.push(EqBand::new(
-                        new_id,
-                        EqFilterType::Bell,
-                        freq,
-                        gain,
-                        1.0,
-                    ));
+                    eq.bands
+                        .push(EqBand::new(new_id, EqFilterType::Bell, freq, gain, 1.0));
                     eq.normalize();
                     state.selected_band_id = Some(new_id);
                     changed = true;
@@ -1130,7 +1224,7 @@ pub fn show_parametric_eq_window(
 
             if response.drag_started() || response.clicked() {
                 if let Some(pos) = pointer_pos {
-                    if let Some(hit_id) = find_nearest_band_handle(eq, plot_rect, pos, 14.0) {
+                    if let Some(hit_id) = find_nearest_band_handle(eq, plot_rect, pos, 20.0) {
                         state.selected_band_id = Some(hit_id);
                         if response.drag_started() {
                             state.dragging_band_id = Some(hit_id);
@@ -1143,8 +1237,7 @@ pub fn show_parametric_eq_window(
                 if let (Some(drag_id), Some(pos)) = (state.dragging_band_id, pointer_pos) {
                     if let Some(idx) = eq.bands.iter().position(|b| b.id == drag_id) {
                         let raw_freq = x_to_freq(pos.x, plot_rect);
-                        let clamped_freq =
-                            clamp_freq_preserving_outermost(eq, idx, raw_freq);
+                        let clamped_freq = clamp_freq_preserving_outermost(eq, idx, raw_freq);
                         let filter_type = eq.bands[idx].filter_type;
                         if filter_type.uses_gain() {
                             let new_gain = y_to_db(pos.y, plot_rect);
@@ -1169,7 +1262,7 @@ pub fn show_parametric_eq_window(
 
             if response.secondary_clicked() {
                 if let Some(pos) = pointer_pos {
-                    if let Some(hit_id) = find_nearest_band_handle(eq, plot_rect, pos, 14.0) {
+                    if let Some(hit_id) = find_nearest_band_handle(eq, plot_rect, pos, 20.0) {
                         eq.bands.retain(|b| b.id != hit_id);
                         eq.normalize();
                         if state.selected_band_id == Some(hit_id) {
@@ -1185,15 +1278,13 @@ pub fn show_parametric_eq_window(
                 if scroll_y.abs() > 0.01 {
                     let target_id = ui
                         .input(|i| i.pointer.hover_pos())
-                        .and_then(|pos| find_nearest_band_handle(eq, plot_rect, pos, 16.0))
+                        .and_then(|pos| find_nearest_band_handle(eq, plot_rect, pos, 22.0))
                         .or(state.selected_band_id);
                     if let Some(bid) = target_id {
                         if let Some(band) = eq.bands.iter_mut().find(|b| b.id == bid) {
                             let mult = if scroll_y > 0.0 { 1.08 } else { 1.0 / 1.08 };
-                            band.q = (band.q * mult).clamp(
-                                ParametricEqSettings::MIN_Q,
-                                ParametricEqSettings::MAX_Q,
-                            );
+                            band.q = (band.q * mult)
+                                .clamp(ParametricEqSettings::MIN_Q, ParametricEqSettings::MAX_Q);
                             state.selected_band_id = Some(bid);
                             changed = true;
                         }
@@ -1206,136 +1297,13 @@ pub fn show_parametric_eq_window(
             ui.add_space(6.0);
 
             // Bottom bar: Selected band controls & HPF/LPF boundary-enforced selector
-            let selected_idx = state
-                .selected_band_id
-                .and_then(|sid| eq.bands.iter().position(|b| b.id == sid))
-                .or_else(|| (!eq.bands.is_empty()).then_some(0));
-
-            if let Some(idx) = selected_idx {
-                let band_id = eq.bands[idx].id;
-                state.selected_band_id = Some(band_id);
-                let can_hpf = eq.can_band_be_hpf(idx);
-                let can_lpf = eq.can_band_be_lpf(idx);
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("Band #{}", idx + 1))
-                            .strong()
-                            .color(Theme::text()),
-                    );
-                    if ui.checkbox(&mut eq.bands[idx].enabled, "On").changed() {
-                        changed = true;
-                    }
-
-                    ui.separator();
-
-                    for filter_type in [
-                        EqFilterType::Hpf,
-                        EqFilterType::LowShelf,
-                        EqFilterType::Bell,
-                        EqFilterType::HighShelf,
-                        EqFilterType::Lpf,
-                    ] {
-                        let allowed = match filter_type {
-                            EqFilterType::Hpf => can_hpf,
-                            EqFilterType::Lpf => can_lpf,
-                            _ => true,
-                        };
-                        let active = eq.bands[idx].filter_type == filter_type;
-                        let btn = egui::Button::new(filter_type.label()).fill(if active {
-                            Theme::accent()
-                        } else {
-                            Theme::button_bg()
-                        });
-                        let resp = ui.add_enabled(allowed, btn);
-                        let resp = match filter_type {
-                            EqFilterType::Hpf if !allowed => resp.on_disabled_hover_text(
-                                "HPF доступен только для крайней левой (самой низкочастотной) точки",
-                            ),
-                            EqFilterType::Lpf if !allowed => resp.on_disabled_hover_text(
-                                "LPF доступен только для крайней правой (самой высокочастотной) точки",
-                            ),
-                            _ => resp,
-                        };
-                        if resp.clicked() {
-                            eq.bands[idx].filter_type = filter_type;
-                            if !filter_type.uses_gain() {
-                                eq.bands[idx].gain_db = 0.0;
-                            }
-                            eq.normalize();
-                            changed = true;
-                        }
-                    }
-
-                    ui.separator();
-
-                    ui.label("Freq:");
-                    let mut freq = eq.bands[idx].freq_hz;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut freq)
-                                .range(20.0..=20_000.0)
-                                .speed(1.0)
-                                .suffix(" Hz")
-                                .max_decimals(1),
-                        )
-                        .changed()
-                    {
-                        eq.bands[idx].freq_hz =
-                            clamp_freq_preserving_outermost(eq, idx, freq);
-                        eq.normalize();
-                        changed = true;
-                    }
-
-                    let uses_gain = eq.bands[idx].filter_type.uses_gain();
-                    ui.label("Gain:");
-                    let mut gain = eq.bands[idx].gain_db;
-                    if ui
-                        .add_enabled(
-                            uses_gain,
-                            egui::DragValue::new(&mut gain)
-                                .range(
-                                    ParametricEqSettings::MIN_GAIN_DB
-                                        ..=ParametricEqSettings::MAX_GAIN_DB,
-                                )
-                                .speed(0.1)
-                                .suffix(" dB")
-                                .max_decimals(1),
-                        )
-                        .changed()
-                    {
-                        eq.bands[idx].gain_db = gain;
-                        changed = true;
-                    }
-
-                    ui.label("Q:");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut eq.bands[idx].q)
-                                .range(0.1..=18.0)
-                                .speed(0.02)
-                                .max_decimals(2),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-
-                    if ui.button("Delete Band").clicked() {
-                        eq.bands.retain(|b| b.id != band_id);
-                        eq.normalize();
-                        state.selected_band_id = eq.bands.first().map(|b| b.id);
-                        changed = true;
-                    }
-                });
-            } else {
-                ui.label(
-                    egui::RichText::new(
-                        "Double-click on the frequency graph or click '+ Add Band' to create an EQ band.",
-                    )
-                    .color(Theme::text_dim()),
-                );
-            }
+            changed |= show_eq_band_inspector_row(
+                ui,
+                eq,
+                &mut state.selected_band_id,
+                "Double-click on the frequency graph or click '+ Add Band' to create an EQ band.",
+                false,
+            );
         });
 
     if !open {
@@ -1592,8 +1560,8 @@ fn show_dynamics_effect_window(
         .interactable(true)
         .resizable(true)
         .collapsible(false)
-        .default_size(Vec2::new(620.0, 465.0))
-        .min_size(Vec2::new(500.0, 390.0))
+        .default_size(Vec2::new(640.0, 515.0))
+        .min_size(Vec2::new(540.0, 430.0))
         .show(ctx, |ui| {
             ui.interact(
                 ui.max_rect(),
@@ -1664,7 +1632,9 @@ fn show_dynamics_effect_window(
                     match &mut slot.effect {
                         CueInsertEffect::Compressor(c) => *c = CompressorSettings::default(),
                         CueInsertEffect::Limiter(l) => *l = LimiterSettings::default(),
-                        CueInsertEffect::ParametricEq(_) | CueInsertEffect::Delay(_) => {}
+                        CueInsertEffect::ParametricEq(_)
+                        | CueInsertEffect::Delay(_)
+                        | CueInsertEffect::Reverb(_) => {}
                     }
                     changed = true;
                 }
@@ -1757,350 +1727,406 @@ fn show_dynamics_effect_window(
 
             ui.separator();
 
-            // Tier 2: Compact two-column parameters sized strictly inside window width
+            // Tier 2: Compact two-column framed parameters sized strictly inside window width
             egui::ScrollArea::vertical()
                 .id_salt("dynamics_params_scroll")
-                .auto_shrink([true, false])
+                .auto_shrink([false, false])
                 .show(ui, |ui| match &mut slot.effect {
                     CueInsertEffect::Compressor(comp) => {
                         comp.normalize();
                         let def = CompressorSettings::default();
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("Style").color(Theme::text_dim()));
-                            egui::ComboBox::from_id_salt("comp_style_combo")
-                                .selected_text(comp.style.label())
-                                .width(92.0)
-                                .show_ui(ui, |ui| {
-                                    for style in CompStyle::ALL {
-                                        if ui
-                                            .selectable_value(&mut comp.style, style, style.label())
-                                            .changed()
-                                        {
-                                            changed = true;
+                        ui.group(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("Style").color(Theme::text_dim()));
+                                egui::ComboBox::from_id_salt("comp_style_combo")
+                                    .selected_text(comp.style.label())
+                                    .width(92.0)
+                                    .show_ui(ui, |ui| {
+                                        for style in CompStyle::ALL {
+                                            if ui
+                                                .selectable_label(
+                                                    comp.style == style,
+                                                    style.label(),
+                                                )
+                                                .clicked()
+                                            {
+                                                comp.apply_style_voicing(style);
+                                                changed = true;
+                                            }
                                         }
+                                    });
+                                ui.separator();
+                                for mode in [DynamicsDetectorMode::Rms, DynamicsDetectorMode::Peak]
+                                {
+                                    if ui
+                                        .selectable_value(&mut comp.detector, mode, mode.label())
+                                        .changed()
+                                    {
+                                        changed = true;
                                     }
-                                });
-                            ui.separator();
-                            for mode in [DynamicsDetectorMode::Rms, DynamicsDetectorMode::Peak] {
-                                if ui
-                                    .selectable_value(&mut comp.detector, mode, mode.label())
-                                    .changed()
-                                {
-                                    changed = true;
                                 }
-                            }
-                            ui.separator();
-                            ui.label(egui::RichText::new("Ch").color(Theme::text_dim()));
-                            for mode in [DynamicsLinkMode::Linked, DynamicsLinkMode::PerChannel] {
-                                if ui
-                                    .selectable_value(&mut comp.link, mode, mode.label())
-                                    .changed()
+                                ui.separator();
+                                ui.label(egui::RichText::new("Ch").color(Theme::text_dim()));
+                                for mode in [DynamicsLinkMode::Linked, DynamicsLinkMode::PerChannel]
                                 {
-                                    changed = true;
+                                    if ui
+                                        .selectable_value(&mut comp.link, mode, mode.label())
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
                                 }
-                            }
+                            });
                         });
                         ui.add_space(4.0);
 
                         ui.columns(2, |cols| {
+                            // Constant slider width breaks egui's column-vs-group measurement feedback loop.
                             for col in cols.iter_mut() {
-                                let cw = col.available_width();
-                                col.spacing_mut().slider_width = (cw - 148.0).clamp(54.0, 120.0);
+                                col.spacing_mut().slider_width = 96.0;
                             }
 
-                            changed |= dynamics_param_slider(
-                                &mut cols[0],
-                                "Threshold",
-                                &mut comp.threshold_db,
-                                -60.0..=0.0,
-                                def.threshold_db,
-                                " dB",
-                                false,
-                            );
-                            changed |= dynamics_param_slider(
-                                &mut cols[0],
-                                "Ratio",
-                                &mut comp.ratio,
-                                1.0..=20.0,
-                                def.ratio,
-                                " :1",
-                                false,
-                            );
-                            changed |= dynamics_param_slider(
-                                &mut cols[0],
-                                "Knee",
-                                &mut comp.knee_db,
-                                0.0..=24.0,
-                                def.knee_db,
-                                " dB",
-                                false,
-                            );
-                            changed |= dynamics_param_slider(
-                                &mut cols[0],
-                                "Range",
-                                &mut comp.range_db,
-                                0.0..=60.0,
-                                def.range_db,
-                                " dB",
-                                false,
-                            );
-                            changed |= dynamics_param_slider(
-                                &mut cols[0],
-                                "Makeup",
-                                &mut comp.makeup_db,
-                                -12.0..=24.0,
-                                def.makeup_db,
-                                " dB",
-                                false,
-                            );
-                            let mut mix_pct = comp.mix * 100.0;
-                            if dynamics_param_slider(
-                                &mut cols[0],
-                                "Mix",
-                                &mut mix_pct,
-                                0.0..=100.0,
-                                def.mix * 100.0,
-                                "%",
-                                false,
-                            ) {
-                                comp.mix = (mix_pct / 100.0).clamp(0.0, 1.0);
-                                changed = true;
-                            }
-
-                            changed |= dynamics_param_slider(
-                                &mut cols[1],
-                                "Attack",
-                                &mut comp.attack_ms,
-                                0.05..=250.0,
-                                def.attack_ms,
-                                " ms",
-                                true,
-                            );
-                            changed |= dynamics_param_slider(
-                                &mut cols[1],
-                                "Hold",
-                                &mut comp.hold_ms,
-                                0.0..=500.0,
-                                def.hold_ms,
-                                " ms",
-                                false,
-                            );
-                            changed |= dynamics_param_slider(
-                                &mut cols[1],
-                                "Release",
-                                &mut comp.release_ms,
-                                5.0..=2500.0,
-                                def.release_ms,
-                                " ms",
-                                true,
-                            );
-                            changed |= dynamics_param_slider(
-                                &mut cols[1],
-                                "Lookahead",
-                                &mut comp.lookahead_ms,
-                                0.0..=20.0,
-                                def.lookahead_ms,
-                                " ms",
-                                false,
-                            );
-                            cols[1].horizontal_wrapped(|ui| {
-                                changed |=
-                                    ui.checkbox(&mut comp.auto_release, "Auto Rel").changed();
-                                changed |=
-                                    ui.checkbox(&mut comp.auto_makeup, "Auto Gain").changed();
-                            });
-                            cols[1].horizontal_wrapped(|ui| {
+                            cols[0].group(|ui| {
                                 ui.label(
-                                    egui::RichText::new("SC")
+                                    egui::RichText::new("Threshold & Gain")
                                         .small()
                                         .strong()
                                         .color(Theme::text()),
                                 );
-                                changed |= ui.checkbox(&mut comp.sc_hpf_enabled, "HPF").changed();
-                                changed |= ui.checkbox(&mut comp.sc_lpf_enabled, "LPF").changed();
-                                let aud_bg = if comp.sc_audition {
-                                    Theme::accent2()
-                                } else {
-                                    Theme::button_bg()
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Audition").small().color(
-                                                if comp.sc_audition {
-                                                    Theme::contrasting_text_color(aud_bg)
-                                                } else {
-                                                    Theme::text()
-                                                },
-                                            ),
-                                        )
-                                        .fill(aud_bg),
-                                    )
-                                    .on_hover_text(
-                                        "Listen to the filtered sidechain detector signal",
-                                    )
-                                    .clicked()
-                                {
-                                    comp.sc_audition = !comp.sc_audition;
+                                changed |= dynamics_param_slider(
+                                    ui,
+                                    "Threshold",
+                                    &mut comp.threshold_db,
+                                    -60.0..=0.0,
+                                    def.threshold_db,
+                                    " dB",
+                                    false,
+                                );
+                                changed |= dynamics_param_slider(
+                                    ui,
+                                    "Ratio",
+                                    &mut comp.ratio,
+                                    1.0..=20.0,
+                                    def.ratio,
+                                    " :1",
+                                    false,
+                                );
+                                changed |= dynamics_param_slider(
+                                    ui,
+                                    "Knee",
+                                    &mut comp.knee_db,
+                                    0.0..=24.0,
+                                    def.knee_db,
+                                    " dB",
+                                    false,
+                                );
+                                changed |= dynamics_param_slider(
+                                    ui,
+                                    "Range",
+                                    &mut comp.range_db,
+                                    0.0..=60.0,
+                                    def.range_db,
+                                    " dB",
+                                    false,
+                                );
+                                changed |= dynamics_param_slider(
+                                    ui,
+                                    "Makeup",
+                                    &mut comp.makeup_db,
+                                    -12.0..=24.0,
+                                    def.makeup_db,
+                                    " dB",
+                                    false,
+                                );
+                                let mut mix_pct = comp.mix * 100.0;
+                                if dynamics_param_slider(
+                                    ui,
+                                    "Mix",
+                                    &mut mix_pct,
+                                    0.0..=100.0,
+                                    def.mix * 100.0,
+                                    "%",
+                                    false,
+                                ) {
+                                    comp.mix = (mix_pct / 100.0).clamp(0.0, 1.0);
                                     changed = true;
                                 }
                             });
-                            if comp.sc_hpf_enabled {
+
+                            cols[1].group(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Timing & Sidechain")
+                                        .small()
+                                        .strong()
+                                        .color(Theme::text()),
+                                );
                                 changed |= dynamics_param_slider(
-                                    &mut cols[1],
-                                    "SC HPF",
-                                    &mut comp.sc_hpf_hz,
-                                    20.0..=2_000.0,
-                                    def.sc_hpf_hz,
-                                    " Hz",
+                                    ui,
+                                    "Attack",
+                                    &mut comp.attack_ms,
+                                    0.05..=250.0,
+                                    def.attack_ms,
+                                    " ms",
                                     true,
                                 );
-                            }
-                            if comp.sc_lpf_enabled {
                                 changed |= dynamics_param_slider(
-                                    &mut cols[1],
-                                    "SC LPF",
-                                    &mut comp.sc_lpf_hz,
-                                    1_000.0..=20_000.0,
-                                    def.sc_lpf_hz,
-                                    " Hz",
+                                    ui,
+                                    "Hold",
+                                    &mut comp.hold_ms,
+                                    0.0..=500.0,
+                                    def.hold_ms,
+                                    " ms",
+                                    false,
+                                );
+                                changed |= dynamics_param_slider(
+                                    ui,
+                                    "Release",
+                                    &mut comp.release_ms,
+                                    5.0..=2500.0,
+                                    def.release_ms,
+                                    " ms",
                                     true,
                                 );
-                            }
+                                changed |= dynamics_param_slider(
+                                    ui,
+                                    "Lookahead",
+                                    &mut comp.lookahead_ms,
+                                    0.0..=20.0,
+                                    def.lookahead_ms,
+                                    " ms",
+                                    false,
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    changed |=
+                                        ui.checkbox(&mut comp.auto_release, "Auto Rel").changed();
+                                    changed |=
+                                        ui.checkbox(&mut comp.auto_makeup, "Auto Gain").changed();
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("SC")
+                                            .small()
+                                            .strong()
+                                            .color(Theme::text()),
+                                    );
+                                    changed |=
+                                        ui.checkbox(&mut comp.sc_hpf_enabled, "HPF").changed();
+                                    changed |=
+                                        ui.checkbox(&mut comp.sc_lpf_enabled, "LPF").changed();
+                                    let aud_bg = if comp.sc_audition {
+                                        Theme::accent2()
+                                    } else {
+                                        Theme::button_bg()
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Audition").small().color(
+                                                    if comp.sc_audition {
+                                                        Theme::contrasting_text_color(aud_bg)
+                                                    } else {
+                                                        Theme::text()
+                                                    },
+                                                ),
+                                            )
+                                            .fill(aud_bg),
+                                        )
+                                        .on_hover_text(
+                                            "Listen to the filtered sidechain detector signal",
+                                        )
+                                        .clicked()
+                                    {
+                                        comp.sc_audition = !comp.sc_audition;
+                                        changed = true;
+                                    }
+                                });
+                                if comp.sc_hpf_enabled {
+                                    changed |= dynamics_param_slider(
+                                        ui,
+                                        "SC HPF",
+                                        &mut comp.sc_hpf_hz,
+                                        20.0..=2_000.0,
+                                        def.sc_hpf_hz,
+                                        " Hz",
+                                        true,
+                                    );
+                                }
+                                if comp.sc_lpf_enabled {
+                                    changed |= dynamics_param_slider(
+                                        ui,
+                                        "SC LPF",
+                                        &mut comp.sc_lpf_hz,
+                                        1_000.0..=20_000.0,
+                                        def.sc_lpf_hz,
+                                        " Hz",
+                                        true,
+                                    );
+                                }
+                            });
                         });
                     }
                     CueInsertEffect::Limiter(lim) => {
                         lim.normalize();
                         let def = LimiterSettings::default();
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("Style").color(Theme::text_dim()));
-                            egui::ComboBox::from_id_salt("lim_style_combo")
-                                .selected_text(lim.style.label())
-                                .width(98.0)
-                                .show_ui(ui, |ui| {
-                                    for style in LimStyle::ALL {
-                                        if ui
-                                            .selectable_value(&mut lim.style, style, style.label())
-                                            .changed()
-                                        {
-                                            changed = true;
+                        ui.group(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("Style").color(Theme::text_dim()));
+                                egui::ComboBox::from_id_salt("lim_style_combo")
+                                    .selected_text(lim.style.label())
+                                    .width(98.0)
+                                    .show_ui(ui, |ui| {
+                                        for style in LimStyle::ALL {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut lim.style,
+                                                    style,
+                                                    style.label(),
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
                                         }
+                                    });
+                                ui.separator();
+                                ui.label(egui::RichText::new("OS").color(Theme::text_dim()));
+                                for os in LimOversampling::ALL {
+                                    if ui
+                                        .selectable_value(&mut lim.oversampling, os, os.label())
+                                        .on_hover_text(
+                                            "Oversampling for alias-free ceiling limiting",
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
                                     }
-                                });
-                            ui.separator();
-                            ui.label(egui::RichText::new("OS").color(Theme::text_dim()));
-                            for os in LimOversampling::ALL {
-                                if ui
-                                    .selectable_value(&mut lim.oversampling, os, os.label())
-                                    .on_hover_text("Oversampling for alias-free ceiling limiting")
-                                    .changed()
-                                {
-                                    changed = true;
                                 }
-                            }
-                            ui.separator();
-                            ui.label(egui::RichText::new("Ch").color(Theme::text_dim()));
-                            for mode in [DynamicsLinkMode::Linked, DynamicsLinkMode::PerChannel] {
-                                if ui
-                                    .selectable_value(&mut lim.link, mode, mode.label())
-                                    .changed()
+                                ui.separator();
+                                ui.label(egui::RichText::new("Ch").color(Theme::text_dim()));
+                                for mode in [DynamicsLinkMode::Linked, DynamicsLinkMode::PerChannel]
                                 {
-                                    changed = true;
+                                    if ui
+                                        .selectable_value(&mut lim.link, mode, mode.label())
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
                                 }
-                            }
+                            });
                         });
                         ui.add_space(4.0);
 
                         ui.columns(2, |cols| {
+                            // Constant slider width breaks egui's column-vs-group measurement feedback loop.
                             for col in cols.iter_mut() {
-                                let cw = col.available_width();
-                                col.spacing_mut().slider_width = (cw - 148.0).clamp(54.0, 120.0);
+                                col.spacing_mut().slider_width = 96.0;
                             }
 
-                            changed |= dynamics_param_slider(
-                                &mut cols[0],
-                                "Ceiling",
-                                &mut lim.ceiling_db,
-                                -24.0..=0.0,
-                                def.ceiling_db,
-                                " dB",
-                                false,
-                            );
-                            changed |= dynamics_param_slider(
-                                &mut cols[0],
-                                "Drive",
-                                &mut lim.input_gain_db,
-                                -12.0..=24.0,
-                                def.input_gain_db,
-                                " dB",
-                                false,
-                            );
-                            changed |= dynamics_param_slider(
-                                &mut cols[0],
-                                "Lookahead",
-                                &mut lim.lookahead_ms,
-                                0.0..=10.0,
-                                def.lookahead_ms,
-                                " ms",
-                                false,
-                            );
+                            cols[0].group(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Ceiling & Input")
+                                        .small()
+                                        .strong()
+                                        .color(Theme::text()),
+                                );
+                                changed |= dynamics_param_slider(
+                                    ui,
+                                    "Ceiling",
+                                    &mut lim.ceiling_db,
+                                    -24.0..=0.0,
+                                    def.ceiling_db,
+                                    " dB",
+                                    false,
+                                );
+                                changed |= dynamics_param_slider(
+                                    ui,
+                                    "Drive",
+                                    &mut lim.input_gain_db,
+                                    -12.0..=24.0,
+                                    def.input_gain_db,
+                                    " dB",
+                                    false,
+                                );
+                                changed |= dynamics_param_slider(
+                                    ui,
+                                    "Lookahead",
+                                    &mut lim.lookahead_ms,
+                                    0.0..=10.0,
+                                    def.lookahead_ms,
+                                    " ms",
+                                    false,
+                                );
+                            });
 
-                            changed |= dynamics_param_slider(
-                                &mut cols[1],
-                                "Attack",
-                                &mut lim.attack_ms,
-                                0.05..=50.0,
-                                def.attack_ms,
-                                " ms",
-                                true,
-                            );
-                            changed |= dynamics_param_slider(
-                                &mut cols[1],
-                                "Release",
-                                &mut lim.release_ms,
-                                5.0..=1000.0,
-                                def.release_ms,
-                                " ms",
-                                true,
-                            );
-                            cols[1].horizontal_wrapped(|ui| {
-                                changed |= ui
-                                    .checkbox(&mut lim.true_peak, "True Peak (ISP)")
-                                    .on_hover_text(
-                                        "Detect and prevent 4x inter-sample overshoots (dBTP)",
-                                    )
-                                    .changed();
-                                changed |= ui.checkbox(&mut lim.soft_clip, "Soft-Clip").changed();
-                                let aud_bg = if lim.audition_delta {
-                                    Theme::accent2()
-                                } else {
-                                    Theme::button_bg()
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Audition Δ").small().color(
-                                                if lim.audition_delta {
-                                                    Theme::contrasting_text_color(aud_bg)
-                                                } else {
-                                                    Theme::text()
-                                                },
-                                            ),
+                            cols[1].group(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Ballistics & ISP")
+                                        .small()
+                                        .strong()
+                                        .color(Theme::text()),
+                                );
+                                changed |= dynamics_param_slider(
+                                    ui,
+                                    "Attack",
+                                    &mut lim.attack_ms,
+                                    0.05..=50.0,
+                                    def.attack_ms,
+                                    " ms",
+                                    true,
+                                );
+                                changed |= dynamics_param_slider(
+                                    ui,
+                                    "Release",
+                                    &mut lim.release_ms,
+                                    5.0..=1000.0,
+                                    def.release_ms,
+                                    " ms",
+                                    true,
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    changed |= ui
+                                        .checkbox(&mut lim.true_peak, "True Peak (ISP)")
+                                        .on_hover_text(
+                                            "Detect and prevent 4x inter-sample overshoots (dBTP)",
                                         )
-                                        .fill(aud_bg),
-                                    )
-                                    .on_hover_text(
-                                        "Listen only to the peaks removed by the limiter",
-                                    )
-                                    .clicked()
-                                {
-                                    lim.audition_delta = !lim.audition_delta;
-                                    changed = true;
-                                }
+                                        .changed();
+                                    changed |=
+                                        ui.checkbox(&mut lim.soft_clip, "Soft-Clip").changed();
+                                    let aud_bg = if lim.audition_delta {
+                                        Theme::accent2()
+                                    } else {
+                                        Theme::button_bg()
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Audition Δ").small().color(
+                                                    if lim.audition_delta {
+                                                        Theme::contrasting_text_color(aud_bg)
+                                                    } else {
+                                                        Theme::text()
+                                                    },
+                                                ),
+                                            )
+                                            .fill(aud_bg),
+                                        )
+                                        .on_hover_text(
+                                            "Listen only to the peaks removed by the limiter",
+                                        )
+                                        .clicked()
+                                    {
+                                        lim.audition_delta = !lim.audition_delta;
+                                        changed = true;
+                                    }
+                                });
                             });
                         });
                     }
-                    CueInsertEffect::ParametricEq(_) | CueInsertEffect::Delay(_) => {}
+                    CueInsertEffect::ParametricEq(_)
+                    | CueInsertEffect::Delay(_)
+                    | CueInsertEffect::Reverb(_) => {}
                 });
         });
 
@@ -2227,8 +2253,8 @@ fn show_delay_effect_window(
         .interactable(true)
         .resizable(true)
         .collapsible(false)
-        .default_size(Vec2::new(760.0, 515.0))
-        .min_size(Vec2::new(620.0, 440.0))
+        .default_size(Vec2::new(860.0, 530.0))
+        .min_size(Vec2::new(720.0, 460.0))
         .show(ctx, |ui| {
             ui.interact(
                 ui.max_rect(),
@@ -2237,7 +2263,7 @@ fn show_delay_effect_window(
             );
 
             // Top bar: Presets, Kill Dry, Bypass, Reset, Live Timing Readout
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt("delay_preset_combo")
                     .selected_text("Presets")
                     .width(105.0)
@@ -2322,22 +2348,25 @@ fn show_delay_effect_window(
                             delay.feedback * 100.0
                         )
                     };
-                    ui.label(
-                        egui::RichText::new(readout)
-                            .monospace()
-                            .strong()
-                            .color(Theme::accent()),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(readout)
+                                .monospace()
+                                .strong()
+                                .color(Theme::accent()),
+                        )
+                        .truncate(),
                     );
                 });
             });
 
             ui.add_space(6.0);
 
-            // Interactive Timeless 3 Display (Echo Timeline + Feedback HPF/LPF Curve) + Live Meters
+            // Interactive Delay Display (Echo Timeline + Feedback HPF/LPF Curve) + Live Meters
             let canvas_height = 224.0_f32;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let meter_reserve = 62.0_f32;
+                let meter_reserve = 80.0_f32;
                 let graph_w = (ui.available_width() - meter_reserve).max(240.0);
                 let (rect, response) = ui.allocate_exact_size(
                     Vec2::new(graph_w, canvas_height),
@@ -2367,8 +2396,13 @@ fn show_delay_effect_window(
                 crate::cue::DelaySettings::default_for_fx_return()
             };
             ui.columns(3, |cols| {
+                // Constant slider width breaks egui's column-vs-group measurement feedback loop.
+                for col in cols.iter_mut() {
+                    col.spacing_mut().slider_width = 72.0;
+                }
+
                 // Column 1: Time & BPM Sync
-                cols[0].vertical(|ui| {
+                cols[0].group(|ui| {
                     ui.label(
                         egui::RichText::new("Time & Sync")
                             .strong()
@@ -2559,7 +2593,7 @@ fn show_delay_effect_window(
                 });
 
                 // Column 2: Feedback, Filters & Tape Modulation
-                cols[1].vertical(|ui| {
+                cols[1].group(|ui| {
                     ui.label(
                         egui::RichText::new("Feedback & Tone")
                             .strong()
@@ -2671,7 +2705,7 @@ fn show_delay_effect_window(
                 });
 
                 // Column 3: Output Stage (Dry / Wet / Mix) & Native Channel Participation
-                cols[2].vertical(|ui| {
+                cols[2].group(|ui| {
                     ui.label(
                         egui::RichText::new("Output & Channels")
                             .strong()
@@ -2780,6 +2814,1408 @@ fn show_delay_effect_window(
         let win_rect = win_resp.as_ref().map(|r| r.response.rect);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("parametric_eq_window_rect"), win_rect));
     }
+
+    changed
+}
+
+fn reverb_preset_apply(
+    reverb: &mut crate::cue::ReverbSettings,
+    is_cue_target: bool,
+    preset: usize,
+) {
+    let prev_dry = reverb.dry_db;
+    let prev_wet = reverb.wet_db;
+    let prev_mix = reverb.mix;
+    let prev_part = reverb.channel_participation.clone();
+    let prev_decay_nodes = reverb.decay_nodes.clone();
+    let prev_post_eq = reverb.post_eq.clone();
+
+    let mut next = if is_cue_target {
+        crate::cue::ReverbSettings::default()
+    } else {
+        crate::cue::ReverbSettings::default_for_fx_return()
+    };
+
+    match preset {
+        1 => {
+            // Vocal Plate
+            next.space = 0.42;
+            next.decay_secs = 1.65;
+            next.brightness = 0.28;
+            next.character = 0.52;
+            next.distance = 0.40;
+            next.pre_delay_ms = 24.0;
+            next.stereo_width = 1.05;
+            next.ducking_amount = 0.25;
+        }
+        2 => {
+            // Warm Chamber
+            next.space = 0.52;
+            next.decay_secs = 1.40;
+            next.brightness = -0.22;
+            next.character = 0.65;
+            next.distance = 0.58;
+            next.pre_delay_ms = 12.0;
+            next.stereo_width = 0.90;
+        }
+        3 => {
+            // Concert Hall
+            next.space = 0.78;
+            next.decay_secs = 2.85;
+            next.brightness = 0.05;
+            next.character = 0.48;
+            next.distance = 0.68;
+            next.pre_delay_ms = 32.0;
+            next.stereo_width = 1.15;
+        }
+        4 => {
+            // Ambient Cathedral
+            next.space = 0.95;
+            next.decay_secs = 6.50;
+            next.brightness = 0.18;
+            next.character = 0.72;
+            next.distance = 0.80;
+            next.pre_delay_ms = 48.0;
+            next.stereo_width = 1.30;
+            next.ducking_amount = 0.20;
+        }
+        5 => {
+            // Gated Hall / SFX
+            next.space = 0.62;
+            next.decay_secs = 1.90;
+            next.brightness = 0.30;
+            next.character = 0.55;
+            next.distance = 0.45;
+            next.pre_delay_ms = 10.0;
+            next.auto_gate_enabled = true;
+            next.auto_gate_threshold_db = -38.0;
+            next.auto_gate_release_ms = 160.0;
+        }
+        6 => {
+            // Shimmer Freeze Pad
+            next.space = 0.90;
+            next.decay_secs = 8.00;
+            next.brightness = 0.45;
+            next.character = 0.85;
+            next.distance = 0.75;
+            next.pre_delay_ms = 35.0;
+            next.stereo_width = 1.40;
+            next.freeze = true;
+        }
+        _ => {}
+    }
+
+    if preset != 0 {
+        next.dry_db = prev_dry;
+        next.wet_db = prev_wet;
+        next.mix = prev_mix;
+        next.decay_nodes = prev_decay_nodes;
+        next.post_eq = prev_post_eq;
+    }
+    next.channel_participation = prev_part;
+    next.normalize();
+    *reverb = next;
+}
+
+#[allow(clippy::too_many_lines)]
+fn show_reverb_effect_window(
+    ctx: &egui::Context,
+    target: EqWindowTarget,
+    title_label: &str,
+    is_cue_target: bool,
+    channel_count_hint: usize,
+    slot: &mut CueInsertSlot,
+    state: &mut CueInsertUiState,
+) -> bool {
+    let CueInsertEffect::Reverb(reverb) = &mut slot.effect else {
+        return false;
+    };
+    reverb.normalize();
+
+    let defaults = if is_cue_target {
+        crate::cue::ReverbSettings::default()
+    } else {
+        crate::cue::ReverbSettings::default_for_fx_return()
+    };
+
+    let mut open = true;
+    let mut changed = false;
+
+    let win_resp = egui::Window::new(format!("Reverb — {title_label}"))
+        .id(egui::Id::new(("parametric_eq_window", target)))
+        .open(&mut open)
+        .interactable(true)
+        .resizable(true)
+        .collapsible(false)
+        .default_size(Vec2::new(860.0, 570.0))
+        .min_size(Vec2::new(720.0, 480.0))
+        .show(ctx, |ui| {
+            ui.interact(
+                ui.max_rect(),
+                ui.id().with("reverb_window_bg_blocker"),
+                Sense::click_and_drag(),
+            );
+
+            // Top bar: Presets, Freeze, Kill Dry, Bypass, Reset, RTA, Readout
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("reverb_preset_combo")
+                    .selected_text("Presets")
+                    .width(98.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in [
+                            (0usize, "Default"),
+                            (1, "Vocal Plate"),
+                            (2, "Warm Chamber"),
+                            (3, "Concert Hall"),
+                            (4, "Ambient Cathedral"),
+                            (5, "Gated Hall / SFX"),
+                            (6, "Shimmer Freeze"),
+                        ] {
+                            if ui.selectable_label(false, name).clicked() {
+                                reverb_preset_apply(reverb, is_cue_target, idx);
+                                changed = true;
+                            }
+                        }
+                    });
+
+                let frz_bg = if reverb.freeze {
+                    Theme::accent2()
+                } else {
+                    Theme::button_bg()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("Freeze").color(if reverb.freeze {
+                            Theme::contrasting_text_color(frz_bg)
+                        } else {
+                            Theme::text()
+                        }))
+                        .fill(frz_bg),
+                    )
+                    .on_hover_text("Hold the reverberation tail indefinitely while new inputs stop feeding")
+                    .clicked()
+                {
+                    reverb.freeze = !reverb.freeze;
+                    changed = true;
+                }
+
+                let kill_dry = reverb.dry_db <= -59.5;
+                let kd_bg = if kill_dry {
+                    Theme::accent2()
+                } else {
+                    Theme::button_bg()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("Kill Dry").color(if kill_dry {
+                            Theme::contrasting_text_color(kd_bg)
+                        } else {
+                            Theme::text()
+                        }))
+                        .fill(kd_bg),
+                    )
+                    .on_hover_text("Mute Dry path (-60 dB) for wet-only Reverb / FX Return output")
+                    .clicked()
+                {
+                    reverb.dry_db = if kill_dry { 0.0 } else { -60.0 };
+                    changed = true;
+                }
+
+                let byp_bg = if slot.bypass {
+                    Theme::warning_text()
+                } else {
+                    Theme::button_bg()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(if slot.bypass { "Bypassed" } else { "Bypass" })
+                                .color(if slot.bypass {
+                                    Theme::contrasting_text_color(byp_bg)
+                                } else {
+                                    Theme::text()
+                                }),
+                        )
+                        .fill(byp_bg),
+                    )
+                    .clicked()
+                {
+                    slot.bypass = !slot.bypass;
+                    changed = true;
+                }
+
+                if ui.button("Reset").clicked() {
+                    *reverb = defaults.clone();
+                    state.dragging_reverb_handle = None;
+                    state.selected_reverb_node = None;
+                    changed = true;
+                }
+
+                let rta_bg = if state.rta.enabled {
+                    Theme::accent()
+                } else {
+                    Theme::button_bg()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("RTA").color(if state.rta.enabled {
+                            Theme::contrasting_text_color(rta_bg)
+                        } else {
+                            Theme::text()
+                        }))
+                        .fill(rta_bg),
+                    )
+                    .on_hover_text("Show live real-time spectrum analyzer behind the Decay Rate & Post-EQ curves")
+                    .clicked()
+                {
+                    state.rta.enabled = !state.rta.enabled;
+                    if !state.rta.enabled {
+                        state.rta.clear_peaks();
+                    }
+                }
+                if state.rta.enabled && ui.small_button("Clr Pk").clicked() {
+                    state.rta.clear_peaks();
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let prefix = if reverb.freeze { "FROZEN · " } else { "" };
+                    let readout = format!(
+                        "{prefix}{:.2}s · Pre {:.0}ms",
+                        reverb.decay_secs, reverb.pre_delay_ms
+                    );
+                    ui.label(
+                        egui::RichText::new(readout)
+                            .monospace()
+                            .strong()
+                            .color(if reverb.freeze {
+                                Theme::accent2()
+                            } else {
+                                Theme::accent()
+                            }),
+                    );
+                });
+            });
+
+            ui.add_space(4.0);
+
+            // Curve edit mode switch + selected node summary
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Edit Curve:")
+                        .small()
+                        .color(Theme::text_dim()),
+                );
+                let dr_selected = state.reverb_curve_mode == ReverbCurveEditMode::DecayRate;
+                let dr_bg = if dr_selected {
+                    Theme::accent()
+                } else {
+                    Theme::button_bg()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(format!(
+                                "Decay Rate EQ ({})",
+                                reverb.decay_nodes.len()
+                            ))
+                            .small()
+                            .color(if dr_selected {
+                                Theme::contrasting_text_color(dr_bg)
+                            } else {
+                                Theme::text()
+                            }),
+                        )
+                        .fill(dr_bg),
+                    )
+                    .clicked()
+                {
+                    state.reverb_curve_mode = ReverbCurveEditMode::DecayRate;
+                    state.dragging_reverb_handle = None;
+                }
+
+                let peq_selected = state.reverb_curve_mode == ReverbCurveEditMode::PostEq;
+                let peq_bg = if peq_selected {
+                    Theme::accent2()
+                } else {
+                    Theme::button_bg()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(format!("Post-EQ ({})", reverb.post_eq.bands.len()))
+                                .small()
+                                .color(if peq_selected {
+                                    Theme::contrasting_text_color(peq_bg)
+                                } else {
+                                    Theme::text()
+                                }),
+                        )
+                        .fill(peq_bg),
+                    )
+                    .clicked()
+                {
+                    state.reverb_curve_mode = ReverbCurveEditMode::PostEq;
+                    state.dragging_reverb_handle = None;
+                }
+
+                if dr_selected {
+                    let can_add = reverb.decay_nodes.len() < crate::cue::MAX_REVERB_DECAY_NODES;
+                    if ui
+                        .add_enabled(can_add, egui::Button::new("+ Add Node").small())
+                        .on_hover_text(
+                            "Add a Decay Rate EQ node (or double-click on the frequency graph)",
+                        )
+                        .clicked()
+                    {
+                        let new_freq = pick_free_decay_frequency(&reverb.decay_nodes);
+                        let new_id = reverb.next_decay_node_id();
+                        reverb
+                            .decay_nodes
+                            .push(crate::cue::ReverbDecayNode::new(new_id, new_freq, 1.0));
+                        reverb.normalize();
+                        state.selected_reverb_node = Some(ReverbDragHandle::DecayNode(new_id));
+                        changed = true;
+                    }
+                } else {
+                    let can_add = reverb.post_eq.bands.len() < crate::cue::MAX_REVERB_POST_EQ_BANDS;
+                    if ui
+                        .add_enabled(can_add, egui::Button::new("+ Add Band").small())
+                        .on_hover_text("Add a Post-EQ point (or double-click on the frequency graph)")
+                        .clicked()
+                    {
+                        let new_freq = pick_free_frequency(&reverb.post_eq);
+                        let new_id = reverb.post_eq.next_band_id();
+                        reverb.post_eq.bands.push(EqBand::new(
+                            new_id,
+                            EqFilterType::Bell,
+                            new_freq,
+                            0.0,
+                            1.0,
+                        ));
+                        reverb.post_eq.normalize();
+                        state.selected_reverb_node = Some(ReverbDragHandle::PostEqBand(new_id));
+                        changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(2.0);
+            // Always reserve a dedicated fixed-height compact strip for the selected Decay / Post-EQ controls
+            // so switching modes or selecting/deselecting points never resizes the window under any theme padding.
+            let strip_h = (ui.spacing().interact_size.y + 10.0).max(30.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), strip_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_size(Vec2::new(ui.available_width(), strip_h));
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+                    match state.reverb_curve_mode {
+                    ReverbCurveEditMode::DecayRate => {
+                        let selected_id = match state.selected_reverb_node {
+                            Some(ReverbDragHandle::DecayNode(id)) => Some(id),
+                            _ => None,
+                        };
+                        let idx_opt = selected_id
+                            .and_then(|sid| reverb.decay_nodes.iter().position(|n| n.id == sid))
+                            .or_else(|| (!reverb.decay_nodes.is_empty()).then_some(0));
+                        if let Some(idx) = idx_opt {
+                            let nid = reverb.decay_nodes[idx].id;
+                            state.selected_reverb_node = Some(ReverbDragHandle::DecayNode(nid));
+                            ui.label(
+                                egui::RichText::new(format!("Node #{}", idx + 1))
+                                    .strong()
+                                    .color(Theme::text()),
+                            );
+                            if ui
+                                .checkbox(&mut reverb.decay_nodes[idx].enabled, "On")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.separator();
+
+                            let can_hpf = reverb.can_decay_node_be_hpf(idx);
+                            let can_lpf = reverb.can_decay_node_be_lpf(idx);
+                            for filter_type in [
+                                EqFilterType::Hpf,
+                                EqFilterType::LowShelf,
+                                EqFilterType::Bell,
+                                EqFilterType::HighShelf,
+                                EqFilterType::Lpf,
+                            ] {
+                                let allowed = match filter_type {
+                                    EqFilterType::Hpf => can_hpf,
+                                    EqFilterType::Lpf => can_lpf,
+                                    _ => true,
+                                };
+                                let active = reverb.decay_nodes[idx].filter_type == filter_type;
+                                let text = match filter_type {
+                                    EqFilterType::LowShelf => "LoSh",
+                                    EqFilterType::HighShelf => "HiSh",
+                                    _ => filter_type.label(),
+                                };
+                                let btn = egui::Button::new(text).fill(if active {
+                                    Theme::accent()
+                                } else {
+                                    Theme::button_bg()
+                                });
+                                let resp = ui.add_enabled(allowed, btn);
+                                let resp = match filter_type {
+                                    EqFilterType::Hpf if !allowed => resp.on_disabled_hover_text(
+                                        "HPF доступен только для крайней левой (самой низкочастотной) точки",
+                                    ),
+                                    EqFilterType::Lpf if !allowed => resp.on_disabled_hover_text(
+                                        "LPF доступен только для крайней правой (самой высокочастотной) точки",
+                                    ),
+                                    _ => resp,
+                                };
+                                if resp.clicked() {
+                                    reverb.decay_nodes[idx].filter_type = filter_type;
+                                    if !filter_type.uses_gain() {
+                                        reverb.decay_nodes[idx].rate = 1.0;
+                                    }
+                                    reverb.normalize();
+                                    changed = true;
+                                }
+                            }
+
+                            ui.separator();
+                            ui.label("Freq:");
+                            let mut freq = reverb.decay_nodes[idx].freq_hz;
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut freq)
+                                        .range(20.0..=20_000.0)
+                                        .speed(1.0)
+                                        .suffix(" Hz")
+                                        .max_decimals(0),
+                                )
+                                .changed()
+                            {
+                                reverb.decay_nodes[idx].freq_hz =
+                                    clamp_decay_freq_preserving_outermost(reverb, idx, freq);
+                                reverb.normalize();
+                                changed = true;
+                            }
+                            let uses_rate = reverb.decay_nodes[idx].filter_type.uses_gain();
+                            ui.label("Rate:");
+                            if ui
+                                .add_enabled(
+                                    uses_rate,
+                                    egui::DragValue::new(&mut reverb.decay_nodes[idx].rate)
+                                        .range(0.25..=4.0)
+                                        .speed(0.01)
+                                        .suffix("x")
+                                        .max_decimals(2),
+                                )
+                                .changed()
+                            {
+                                reverb.normalize();
+                                changed = true;
+                            }
+                            ui.label("Q:");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut reverb.decay_nodes[idx].q)
+                                        .range(
+                                            crate::cue::MIN_DECAY_NODE_Q
+                                                ..=crate::cue::MAX_DECAY_NODE_Q,
+                                        )
+                                        .speed(0.02)
+                                        .max_decimals(2),
+                                )
+                                .changed()
+                            {
+                                reverb.normalize();
+                                changed = true;
+                            }
+                            let eff_secs = reverb.decay_secs * reverb.decay_nodes[idx].rate;
+                            ui.label(
+                                egui::RichText::new(format!("({eff_secs:.2}s)"))
+                                    .small()
+                                    .color(Theme::text_dim()),
+                            );
+                            if ui.button("Del").clicked() {
+                                reverb.decay_nodes.retain(|n| n.id != nid);
+                                reverb.normalize();
+                                state.selected_reverb_node = reverb
+                                    .decay_nodes
+                                    .first()
+                                    .map(|n| ReverbDragHandle::DecayNode(n.id));
+                                changed = true;
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Double-click graph or '+ Add Node' (right-click node to delete).",
+                                )
+                                .small()
+                                .color(Theme::text_dim()),
+                            );
+                        }
+                    }
+                    ReverbCurveEditMode::PostEq => {
+                        let mut selected_eq_id = match state.selected_reverb_node {
+                            Some(ReverbDragHandle::PostEqBand(id)) => Some(id),
+                            _ => None,
+                        };
+                        if show_eq_band_inspector_row(
+                            ui,
+                            &mut reverb.post_eq,
+                            &mut selected_eq_id,
+                            "Double-click graph or '+ Add Band' (right-click node to delete).",
+                            true,
+                        ) {
+                            changed = true;
+                        }
+                        state.selected_reverb_node =
+                            selected_eq_id.map(ReverbDragHandle::PostEqBand);
+                    }
+                    }
+                },
+            );
+
+            ui.add_space(4.0);
+
+            // Tier 1: Interactive Decay Rate / Post-EQ + Live RTA Display + IN / DK / OUT Meters
+            let canvas_height = 200.0_f32;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let meter_reserve = 116.0_f32;
+                let graph_w = (ui.available_width() - meter_reserve).max(240.0);
+                let (rect, response) = ui.allocate_exact_size(
+                    Vec2::new(graph_w, canvas_height),
+                    Sense::click_and_drag(),
+                );
+                let plot_changed = interact_and_draw_reverb_display(
+                    ui,
+                    rect,
+                    &response,
+                    reverb,
+                    &defaults,
+                    state,
+                );
+                changed |= plot_changed;
+
+                let meter_h = (canvas_height - 18.0).max(80.0);
+                draw_level_meter_bar(ui, "IN", state.dynamics.input_peak_db, false, meter_h);
+                draw_level_meter_bar(ui, "DK", state.dynamics.gr_db, true, meter_h);
+                draw_level_meter_bar(ui, "OUT", state.dynamics.output_peak_db, false, meter_h);
+            });
+
+            ui.add_space(6.0);
+
+            // Tier 2: Compact 3-Column Reverb Controls
+            ui.columns(3, |cols| {
+                // Constant slider width breaks egui's column-vs-group measurement feedback loop.
+                for col in cols.iter_mut() {
+                    col.spacing_mut().slider_width = 72.0;
+                }
+
+                // Column 1: Space & Decay
+                cols[0].group(|ui| {
+                    ui.label(
+                        egui::RichText::new("Space & Tone")
+                            .small()
+                            .strong()
+                            .color(Theme::text()),
+                    );
+                    let mut space_pct = reverb.space * 100.0;
+                    if dynamics_param_slider(
+                        ui,
+                        "Space",
+                        &mut space_pct,
+                        0.0..=100.0,
+                        defaults.space * 100.0,
+                        "%",
+                        false,
+                    ) {
+                        reverb.space = (space_pct / 100.0).clamp(0.0, 1.0);
+                        changed = true;
+                    }
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Decay",
+                        &mut reverb.decay_secs,
+                        crate::cue::MIN_REVERB_DECAY_SECS..=crate::cue::MAX_REVERB_DECAY_SECS,
+                        defaults.decay_secs,
+                        " s",
+                        true,
+                    );
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Pre-Delay",
+                        &mut reverb.pre_delay_ms,
+                        0.0..=crate::cue::MAX_REVERB_PRE_DELAY_MS,
+                        defaults.pre_delay_ms,
+                        " ms",
+                        false,
+                    );
+                    let mut bright_pct = reverb.brightness * 100.0;
+                    if dynamics_param_slider(
+                        ui,
+                        "Brightness",
+                        &mut bright_pct,
+                        -100.0..=100.0,
+                        defaults.brightness * 100.0,
+                        "%",
+                        false,
+                    ) {
+                        reverb.brightness = (bright_pct / 100.0).clamp(-1.0, 1.0);
+                        changed = true;
+                    }
+                    let mut char_pct = reverb.character * 100.0;
+                    if dynamics_param_slider(
+                        ui,
+                        "Character",
+                        &mut char_pct,
+                        0.0..=100.0,
+                        defaults.character * 100.0,
+                        "%",
+                        false,
+                    ) {
+                        reverb.character = (char_pct / 100.0).clamp(0.0, 1.0);
+                        changed = true;
+                    }
+                    let mut dist_pct = reverb.distance * 100.0;
+                    if dynamics_param_slider(
+                        ui,
+                        "Distance",
+                        &mut dist_pct,
+                        0.0..=100.0,
+                        defaults.distance * 100.0,
+                        "%",
+                        false,
+                    ) {
+                        reverb.distance = (dist_pct / 100.0).clamp(0.0, 1.0);
+                        changed = true;
+                    }
+                });
+
+                // Column 2: Stereo Width, Ducking & Auto-Gate
+                cols[1].group(|ui| {
+                    ui.label(
+                        egui::RichText::new("Width, Ducking & Gate")
+                            .small()
+                            .strong()
+                            .color(Theme::text()),
+                    );
+                    let mut width_pct = reverb.stereo_width * 100.0;
+                    if dynamics_param_slider(
+                        ui,
+                        "Width",
+                        &mut width_pct,
+                        0.0..=150.0,
+                        defaults.stereo_width * 100.0,
+                        "%",
+                        false,
+                    ) {
+                        reverb.stereo_width = (width_pct / 100.0).clamp(0.0, 1.5);
+                        changed = true;
+                    }
+                    let mut duck_pct = reverb.ducking_amount * 100.0;
+                    if dynamics_param_slider(
+                        ui,
+                        "Ducking",
+                        &mut duck_pct,
+                        0.0..=100.0,
+                        defaults.ducking_amount * 100.0,
+                        "%",
+                        false,
+                    ) {
+                        reverb.ducking_amount = (duck_pct / 100.0).clamp(0.0, 1.0);
+                        changed = true;
+                    }
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Duck Atk",
+                        &mut reverb.ducking_attack_ms,
+                        1.0..=100.0,
+                        defaults.ducking_attack_ms,
+                        " ms",
+                        true,
+                    );
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Duck Rel",
+                        &mut reverb.ducking_release_ms,
+                        20.0..=1_500.0,
+                        defaults.ducking_release_ms,
+                        " ms",
+                        true,
+                    );
+                    changed |= ui
+                        .checkbox(&mut reverb.auto_gate_enabled, "Auto-Gate")
+                        .changed();
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Gate Thr",
+                        &mut reverb.auto_gate_threshold_db,
+                        -80.0..=-18.0,
+                        defaults.auto_gate_threshold_db,
+                        " dB",
+                        false,
+                    );
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Gate Rel",
+                        &mut reverb.auto_gate_release_ms,
+                        30.0..=1_500.0,
+                        defaults.auto_gate_release_ms,
+                        " ms",
+                        true,
+                    );
+                });
+
+                // Column 3: Output & Per-Channel Participation
+                cols[2].group(|ui| {
+                    ui.label(
+                        egui::RichText::new("Output & Channels")
+                            .small()
+                            .strong()
+                            .color(Theme::text()),
+                    );
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Dry",
+                        &mut reverb.dry_db,
+                        -60.0..=12.0,
+                        defaults.dry_db,
+                        " dB",
+                        false,
+                    );
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Wet",
+                        &mut reverb.wet_db,
+                        -60.0..=12.0,
+                        defaults.wet_db,
+                        " dB",
+                        false,
+                    );
+                    let mut mix_pct = reverb.mix * 100.0;
+                    if dynamics_param_slider(
+                        ui,
+                        "Mix",
+                        &mut mix_pct,
+                        0.0..=100.0,
+                        defaults.mix * 100.0,
+                        "%",
+                        false,
+                    ) {
+                        reverb.mix = (mix_pct / 100.0).clamp(0.0, 1.0);
+                        changed = true;
+                    }
+
+                    ui.add_space(4.0);
+                    let ch_total = channel_count_hint
+                        .max(reverb.channel_participation.len())
+                        .clamp(1, crate::cue::MAX_SPATIAL_PARTICIPATION_CHANNELS);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Channels")
+                                .small()
+                                .color(Theme::text_dim()),
+                        );
+                        if ui
+                            .small_button("All")
+                            .on_hover_text("Enable Reverb processing on every channel")
+                            .clicked()
+                        {
+                            reverb.channel_participation.clear();
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for ch in 0..ch_total {
+                            let active = reverb.channel_weight(ch) > 0.5;
+                            let bg = if active {
+                                Theme::accent()
+                            } else {
+                                Theme::button_bg()
+                            };
+                            let txt_col = if active {
+                                Theme::contrasting_text_color(bg)
+                            } else {
+                                Theme::text_dim()
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(format!("Ch {}", ch + 1))
+                                            .small()
+                                            .color(txt_col),
+                                    )
+                                    .fill(bg),
+                                )
+                                .on_hover_text(if active {
+                                    "Active in Reverb (click to leave dry)"
+                                } else {
+                                    "Bypassed from Reverb (click to include)"
+                                })
+                                .clicked()
+                            {
+                                if reverb.channel_participation.len() <= ch {
+                                    reverb.channel_participation.resize(ch + 1, 1.0);
+                                }
+                                reverb.channel_participation[ch] = if active { 0.0 } else { 1.0 };
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+            });
+            reverb.normalize();
+        });
+
+    if !open {
+        state.open_eq_window = None;
+        state.dynamics.reset();
+        state.dragging_reverb_handle = None;
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("parametric_eq_window_rect"), None::<Rect>));
+    } else {
+        let win_rect = win_resp.as_ref().map(|r| r.response.rect);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("parametric_eq_window_rect"), win_rect));
+    }
+
+    changed
+}
+
+#[inline]
+fn decay_rate_to_y(rate: f32, rect: Rect) -> f32 {
+    let norm = ((rate.clamp(0.25, 4.0).log2() + 2.0) / 4.0).clamp(0.0, 1.0);
+    rect.bottom() - (0.125 + norm * 0.75) * rect.height()
+}
+
+#[inline]
+fn y_to_decay_rate(y: f32, rect: Rect) -> f32 {
+    let norm = (((rect.bottom() - y) / rect.height().max(1.0) - 0.125) / 0.75).clamp(0.0, 1.0);
+    (-2.0 + norm * 4.0).exp2().clamp(0.25, 4.0)
+}
+
+fn draw_reverb_grid(painter: &egui::Painter, rect: Rect, mode: ReverbCurveEditMode) {
+    let grid_color = Color32::from_rgba_unmultiplied(128, 136, 150, 38);
+    let zero_color = Color32::from_rgba_unmultiplied(180, 190, 210, 90);
+    let label_color = Theme::text_dim();
+
+    for (freq, label) in [
+        (20.0, "20"),
+        (50.0, "50"),
+        (100.0, "100"),
+        (200.0, "200"),
+        (500.0, "500"),
+        (1_000.0, "1k"),
+        (2_000.0, "2k"),
+        (5_000.0, "5k"),
+        (10_000.0, "10k"),
+        (20_000.0, "20k"),
+    ] {
+        let x = freq_to_x(freq, rect);
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.0_f32, grid_color),
+        );
+        if freq > 20.0 && freq < 20_000.0 {
+            painter.text(
+                Pos2::new(x + 2.0, rect.bottom() - 4.0),
+                egui::Align2::LEFT_BOTTOM,
+                label,
+                egui::FontId::proportional(10.0),
+                label_color,
+            );
+        }
+    }
+
+    match mode {
+        ReverbCurveEditMode::DecayRate => {
+            for (rate, label) in [
+                (4.0_f32, "4.0x"),
+                (2.0, "2.0x"),
+                (1.0, "1.0x"),
+                (0.5, "0.5x"),
+                (0.25, "0.25x"),
+            ] {
+                let y = decay_rate_to_y(rate, rect);
+                let stroke = if (rate - 1.0).abs() < 0.01 {
+                    Stroke::new(1.2_f32, zero_color)
+                } else {
+                    Stroke::new(1.0_f32, grid_color)
+                };
+                painter.line_segment(
+                    [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                    stroke,
+                );
+                painter.text(
+                    Pos2::new(rect.left() + 4.0, y - 2.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    label,
+                    egui::FontId::proportional(10.0),
+                    label_color,
+                );
+            }
+        }
+        ReverbCurveEditMode::PostEq => {
+            for db in [-18.0_f32, -12.0, -6.0, 0.0, 6.0, 12.0, 18.0] {
+                let y = db_to_y(db, rect);
+                let stroke = if db == 0.0 {
+                    Stroke::new(1.2_f32, zero_color)
+                } else {
+                    Stroke::new(1.0_f32, grid_color)
+                };
+                painter.line_segment(
+                    [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                    stroke,
+                );
+                if db != 0.0 {
+                    painter.text(
+                        Pos2::new(rect.left() + 4.0, y - 2.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        format!("{db:+.0}"),
+                        egui::FontId::proportional(10.0),
+                        label_color,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn interact_and_draw_reverb_display(
+    ui: &egui::Ui,
+    rect: Rect,
+    response: &egui::Response,
+    reverb: &mut crate::cue::ReverbSettings,
+    _defaults: &crate::cue::ReverbSettings,
+    state: &mut CueInsertUiState,
+) -> bool {
+    let mut changed = false;
+    let active_mode = state.reverb_curve_mode;
+    let handle_radius = 20.0_f32;
+
+    if response.drag_started() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            match active_mode {
+                ReverbCurveEditMode::DecayRate => {
+                    if let Some(hit_id) = find_nearest_decay_node_handle(
+                        &reverb.decay_nodes,
+                        rect,
+                        pointer,
+                        handle_radius,
+                    ) {
+                        let handle = ReverbDragHandle::DecayNode(hit_id);
+                        state.dragging_reverb_handle = Some(handle);
+                        state.selected_reverb_node = Some(handle);
+                    }
+                }
+                ReverbCurveEditMode::PostEq => {
+                    if let Some(hit_id) =
+                        find_nearest_band_handle(&reverb.post_eq, rect, pointer, handle_radius)
+                    {
+                        let handle = ReverbDragHandle::PostEqBand(hit_id);
+                        state.dragging_reverb_handle = Some(handle);
+                        state.selected_reverb_node = Some(handle);
+                    }
+                }
+            }
+        }
+    }
+
+    if response.dragged() {
+        if let (Some(handle), Some(pointer)) = (
+            state.dragging_reverb_handle,
+            response.interact_pointer_pos(),
+        ) {
+            let raw_freq = x_to_freq(pointer.x, rect);
+            match handle {
+                ReverbDragHandle::DecayNode(node_id) => {
+                    if let Some(idx) = reverb.decay_nodes.iter().position(|n| n.id == node_id) {
+                        let clamped_freq =
+                            clamp_decay_freq_preserving_outermost(reverb, idx, raw_freq);
+                        let ftype = reverb.decay_nodes[idx].filter_type;
+                        reverb.decay_nodes[idx].freq_hz = clamped_freq;
+                        reverb.decay_nodes[idx].enabled = true;
+                        if ftype.uses_gain() {
+                            reverb.decay_nodes[idx].rate = y_to_decay_rate(pointer.y, rect);
+                        } else {
+                            let delta_y = ui.input(|i| i.pointer.delta().y);
+                            let q_factor = (1.0 - delta_y * 0.01).clamp(0.85, 1.15);
+                            reverb.decay_nodes[idx].q = (reverb.decay_nodes[idx].q * q_factor)
+                                .clamp(crate::cue::MIN_DECAY_NODE_Q, crate::cue::MAX_DECAY_NODE_Q);
+                        }
+                        reverb.normalize();
+                        changed = true;
+                    }
+                }
+                ReverbDragHandle::PostEqBand(band_id) => {
+                    if let Some(idx) = reverb.post_eq.bands.iter().position(|b| b.id == band_id) {
+                        let clamped_freq =
+                            clamp_freq_preserving_outermost(&reverb.post_eq, idx, raw_freq);
+                        let ftype = reverb.post_eq.bands[idx].filter_type;
+                        reverb.post_eq.bands[idx].freq_hz = clamped_freq;
+                        reverb.post_eq.bands[idx].enabled = true;
+                        if ftype.uses_gain() {
+                            reverb.post_eq.bands[idx].gain_db = y_to_db(pointer.y, rect);
+                        } else {
+                            let delta_y = ui.input(|i| i.pointer.delta().y);
+                            let q_factor = (1.0 - delta_y * 0.01).clamp(0.85, 1.15);
+                            reverb.post_eq.bands[idx].q = (reverb.post_eq.bands[idx].q * q_factor)
+                                .clamp(ParametricEqSettings::MIN_Q, ParametricEqSettings::MAX_Q);
+                        }
+                        reverb.post_eq.normalize();
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if response.drag_stopped() {
+        state.dragging_reverb_handle = None;
+    }
+
+    if response.clicked() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            match active_mode {
+                ReverbCurveEditMode::DecayRate => {
+                    if let Some(hit_id) = find_nearest_decay_node_handle(
+                        &reverb.decay_nodes,
+                        rect,
+                        pointer,
+                        handle_radius,
+                    ) {
+                        state.selected_reverb_node = Some(ReverbDragHandle::DecayNode(hit_id));
+                    }
+                }
+                ReverbCurveEditMode::PostEq => {
+                    if let Some(hit_id) =
+                        find_nearest_band_handle(&reverb.post_eq, rect, pointer, handle_radius)
+                    {
+                        state.selected_reverb_node = Some(ReverbDragHandle::PostEqBand(hit_id));
+                    }
+                }
+            }
+        }
+    }
+
+    if response.secondary_clicked() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            match active_mode {
+                ReverbCurveEditMode::DecayRate => {
+                    if let Some(hit_id) = find_nearest_decay_node_handle(
+                        &reverb.decay_nodes,
+                        rect,
+                        pointer,
+                        handle_radius,
+                    ) {
+                        reverb.decay_nodes.retain(|n| n.id != hit_id);
+                        reverb.normalize();
+                        if state.selected_reverb_node == Some(ReverbDragHandle::DecayNode(hit_id)) {
+                            state.selected_reverb_node = reverb
+                                .decay_nodes
+                                .first()
+                                .map(|n| ReverbDragHandle::DecayNode(n.id));
+                        }
+                        changed = true;
+                    }
+                }
+                ReverbCurveEditMode::PostEq => {
+                    if let Some(hit_id) =
+                        find_nearest_band_handle(&reverb.post_eq, rect, pointer, handle_radius)
+                    {
+                        reverb.post_eq.bands.retain(|b| b.id != hit_id);
+                        reverb.post_eq.normalize();
+                        if state.selected_reverb_node == Some(ReverbDragHandle::PostEqBand(hit_id))
+                        {
+                            state.selected_reverb_node = reverb
+                                .post_eq
+                                .bands
+                                .first()
+                                .map(|b| ReverbDragHandle::PostEqBand(b.id));
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if response.double_clicked() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            match active_mode {
+                ReverbCurveEditMode::DecayRate => {
+                    if let Some(hit_id) = find_nearest_decay_node_handle(
+                        &reverb.decay_nodes,
+                        rect,
+                        pointer,
+                        handle_radius,
+                    ) {
+                        if let Some(node) = reverb.decay_nodes.iter_mut().find(|n| n.id == hit_id) {
+                            node.rate = 1.0;
+                            node.q = 1.0;
+                            changed = true;
+                        }
+                    } else if reverb.decay_nodes.len() < crate::cue::MAX_REVERB_DECAY_NODES {
+                        let raw_freq = x_to_freq(pointer.x, rect);
+                        let freq =
+                            clamp_decay_interior_against_edge_filters(reverb, None, raw_freq);
+                        let rate = y_to_decay_rate(pointer.y, rect);
+                        let new_id = reverb.next_decay_node_id();
+                        reverb
+                            .decay_nodes
+                            .push(crate::cue::ReverbDecayNode::new(new_id, freq, rate));
+                        reverb.normalize();
+                        state.selected_reverb_node = Some(ReverbDragHandle::DecayNode(new_id));
+                        changed = true;
+                    }
+                }
+                ReverbCurveEditMode::PostEq => {
+                    if let Some(hit_id) =
+                        find_nearest_band_handle(&reverb.post_eq, rect, pointer, handle_radius)
+                    {
+                        if let Some(band) = reverb.post_eq.bands.iter_mut().find(|b| b.id == hit_id)
+                        {
+                            band.gain_db = 0.0;
+                            band.q = 1.0;
+                            changed = true;
+                        }
+                    } else if reverb.post_eq.bands.len() < crate::cue::MAX_REVERB_POST_EQ_BANDS {
+                        let raw_freq = x_to_freq(pointer.x, rect);
+                        let freq =
+                            clamp_interior_against_edge_filters(&reverb.post_eq, None, raw_freq);
+                        let gain = y_to_db(pointer.y, rect);
+                        let new_id = reverb.post_eq.next_band_id();
+                        reverb.post_eq.bands.push(EqBand::new(
+                            new_id,
+                            EqFilterType::Bell,
+                            freq,
+                            gain,
+                            1.0,
+                        ));
+                        reverb.post_eq.normalize();
+                        state.selected_reverb_node = Some(ReverbDragHandle::PostEqBand(new_id));
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Mouse wheel adjusts Q on hovered/selected node for both Decay Rate EQ and Post-EQ
+    if response.hovered() {
+        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll_y.abs() > 0.1 {
+            let mult = if scroll_y > 0.0 { 1.08 } else { 1.0 / 1.08 };
+            match active_mode {
+                ReverbCurveEditMode::DecayRate => {
+                    let hover_hit = ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
+                        find_nearest_decay_node_handle(&reverb.decay_nodes, rect, pos, 22.0)
+                    });
+                    let selected_id = match state.selected_reverb_node {
+                        Some(ReverbDragHandle::DecayNode(id)) => Some(id),
+                        _ => None,
+                    };
+                    if let Some(nid) = hover_hit.or(selected_id) {
+                        if let Some(node) = reverb.decay_nodes.iter_mut().find(|n| n.id == nid) {
+                            node.q = (node.q * mult)
+                                .clamp(crate::cue::MIN_DECAY_NODE_Q, crate::cue::MAX_DECAY_NODE_Q);
+                            state.selected_reverb_node = Some(ReverbDragHandle::DecayNode(nid));
+                            changed = true;
+                        }
+                    }
+                }
+                ReverbCurveEditMode::PostEq => {
+                    let hover_hit = ui
+                        .input(|i| i.pointer.hover_pos())
+                        .and_then(|pos| find_nearest_band_handle(&reverb.post_eq, rect, pos, 22.0));
+                    let selected_id = match state.selected_reverb_node {
+                        Some(ReverbDragHandle::PostEqBand(id)) => Some(id),
+                        _ => None,
+                    };
+                    if let Some(bid) = hover_hit.or(selected_id) {
+                        if let Some(band) = reverb.post_eq.bands.iter_mut().find(|b| b.id == bid) {
+                            band.q = (band.q * mult)
+                                .clamp(ParametricEqSettings::MIN_Q, ParametricEqSettings::MAX_Q);
+                            state.selected_reverb_node = Some(ReverbDragHandle::PostEqBand(bid));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let bg = Theme::bg_dark();
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, bg);
+
+    // Live RTA overlay behind Reverb curves
+    draw_rta_spectrum(&painter, rect, &state.rta);
+    draw_reverb_grid(&painter, rect, active_mode);
+
+    let decay_col = Theme::contrast_safe_graphic_color(Theme::accent(), bg);
+    let post_eq_col = Theme::contrast_safe_graphic_color(Theme::accent2(), bg);
+
+    let sample_steps = 112usize;
+    let mut decay_pts = Vec::with_capacity(sample_steps);
+    let mut post_eq_pts = Vec::with_capacity(sample_steps);
+    for step in 0..sample_steps {
+        let x = rect.left() + rect.width() * (step as f32 / (sample_steps - 1) as f32);
+        let freq = x_to_freq(x, rect);
+        let mul = reverb.decay_multiplier_at(freq);
+        decay_pts.push(Pos2::new(x, decay_rate_to_y(mul, rect)));
+        let eq_db = reverb.post_eq_magnitude_db_at(freq, 48_000.0);
+        post_eq_pts.push(Pos2::new(x, db_to_y(eq_db, rect)));
+    }
+
+    // Draw inactive curve first in subdued alpha, then active curve prominently
+    match active_mode {
+        ReverbCurveEditMode::DecayRate => {
+            let dim_peq = Color32::from_rgba_unmultiplied(
+                post_eq_col.r(),
+                post_eq_col.g(),
+                post_eq_col.b(),
+                105,
+            );
+            painter.add(egui::Shape::line(
+                post_eq_pts,
+                Stroke::new(1.3_f32, dim_peq),
+            ));
+            let fill =
+                Color32::from_rgba_unmultiplied(decay_col.r(), decay_col.g(), decay_col.b(), 26);
+            let baseline_y = decay_rate_to_y(1.0, rect);
+            for w in decay_pts.windows(2) {
+                let mesh_pts = vec![
+                    w[0],
+                    w[1],
+                    Pos2::new(w[1].x, baseline_y),
+                    Pos2::new(w[0].x, baseline_y),
+                ];
+                painter.add(egui::Shape::convex_polygon(mesh_pts, fill, Stroke::NONE));
+            }
+            painter.add(egui::Shape::line(
+                decay_pts,
+                Stroke::new(2.2_f32, decay_col),
+            ));
+        }
+        ReverbCurveEditMode::PostEq => {
+            let dim_dec =
+                Color32::from_rgba_unmultiplied(decay_col.r(), decay_col.g(), decay_col.b(), 105);
+            painter.add(egui::Shape::line(decay_pts, Stroke::new(1.3_f32, dim_dec)));
+            let fill = Color32::from_rgba_unmultiplied(
+                post_eq_col.r(),
+                post_eq_col.g(),
+                post_eq_col.b(),
+                26,
+            );
+            let baseline_y = db_to_y(0.0, rect);
+            for w in post_eq_pts.windows(2) {
+                let mesh_pts = vec![
+                    w[0],
+                    w[1],
+                    Pos2::new(w[1].x, baseline_y),
+                    Pos2::new(w[0].x, baseline_y),
+                ];
+                painter.add(egui::Shape::convex_polygon(mesh_pts, fill, Stroke::NONE));
+            }
+            painter.add(egui::Shape::line(
+                post_eq_pts,
+                Stroke::new(2.2_f32, post_eq_col),
+            ));
+        }
+    }
+
+    // Draw interactive handles for the active curve mode
+    let hover_pos = response.hover_pos();
+    match active_mode {
+        ReverbCurveEditMode::DecayRate => {
+            for (idx, node) in reverb.decay_nodes.iter().enumerate() {
+                let hy = decay_rate_to_y(
+                    if node.filter_type.uses_gain() {
+                        node.rate
+                    } else {
+                        1.0
+                    },
+                    rect,
+                );
+                let center = Pos2::new(freq_to_x(node.freq_hz, rect), hy);
+                let is_sel =
+                    state.selected_reverb_node == Some(ReverbDragHandle::DecayNode(node.id));
+                let is_hov = hover_pos.is_some_and(|p| p.distance(center) <= handle_radius);
+                let fill = if node.enabled {
+                    decay_col
+                } else {
+                    Theme::button_bg()
+                };
+                if is_sel || is_hov {
+                    painter.circle_stroke(
+                        center,
+                        10.5,
+                        Stroke::new(1.4_f32, Color32::from_white_alpha(190)),
+                    );
+                }
+                painter.circle_filled(center, if is_sel { 8.5 } else { 7.5 }, fill);
+                painter.text(
+                    center,
+                    egui::Align2::CENTER_CENTER,
+                    format!("{}", idx + 1),
+                    egui::FontId::proportional(9.5),
+                    Theme::contrasting_text_color(fill),
+                );
+            }
+        }
+        ReverbCurveEditMode::PostEq => {
+            for (idx, band) in reverb.post_eq.bands.iter().enumerate() {
+                let hy = if band.filter_type.uses_gain() {
+                    db_to_y(band.gain_db, rect)
+                } else {
+                    db_to_y(0.0, rect)
+                };
+                let center = Pos2::new(freq_to_x(band.freq_hz, rect), hy);
+                let is_sel =
+                    state.selected_reverb_node == Some(ReverbDragHandle::PostEqBand(band.id));
+                let is_hov = hover_pos.is_some_and(|p| p.distance(center) <= handle_radius);
+                let fill = if band.enabled {
+                    post_eq_col
+                } else {
+                    Theme::button_bg()
+                };
+                if is_sel || is_hov {
+                    painter.circle_stroke(
+                        center,
+                        10.5,
+                        Stroke::new(1.4_f32, Color32::from_white_alpha(190)),
+                    );
+                }
+                painter.circle_filled(center, if is_sel { 8.5 } else { 7.5 }, fill);
+                painter.text(
+                    center,
+                    egui::Align2::CENTER_CENTER,
+                    format!("{}", idx + 1),
+                    egui::FontId::proportional(9.5),
+                    Theme::contrasting_text_color(fill),
+                );
+            }
+        }
+    }
+
+    if reverb.freeze {
+        painter.text(
+            Pos2::new(rect.right() - 8.0, rect.top() + 8.0),
+            egui::Align2::RIGHT_TOP,
+            "FREEZE",
+            egui::FontId::proportional(Theme::scaled_font_size(10.0)),
+            post_eq_col,
+        );
+    }
+
+    painter.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0_f32, Theme::border()),
+        egui::StrokeKind::Inside,
+    );
 
     changed
 }
@@ -2894,7 +4330,7 @@ fn interact_and_draw_delay_display(
     };
 
     let hit_test = |pos: Pos2, d: &crate::cue::DelaySettings| -> Option<DelayDragHandle> {
-        const R: f32 = 12.0;
+        const R: f32 = 20.0;
         let (p_pos, s_pos, hpf_pos, lpf_pos) = handle_positions(d);
         if let Some(sp) = s_pos {
             if sp.distance(pos) <= R {
@@ -3186,7 +4622,7 @@ fn interact_and_draw_delay_display(
     let active_h = (*dragging_handle).or(hovered);
 
     let draw_knob = |pos: Pos2, col: Color32, is_active: bool, text: &str| {
-        let r = if is_active { 7.5 } else { 5.5 };
+        let r = if is_active { 9.0 } else { 7.0 };
         painter.circle_filled(pos, r, col);
         if is_active {
             painter.circle_stroke(pos, r + 2.0, Stroke::new(1.2_f32, Theme::text()));
@@ -3272,12 +4708,26 @@ fn dynamics_param_slider(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
+        // Reserve fixed padding/DragValue sizing so live Theme button_padding
+        // and extreme values like `20000 Hz` or `4000.0 ms` never widen columns.
+        ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().interact_size.x = 68.0;
         let lbl_resp = ui.add_sized(
             [74.0, 20.0],
             egui::Label::new(egui::RichText::new(label).color(Theme::text_dim()))
                 .sense(Sense::click()),
         );
-        let mut slider = egui::Slider::new(value, range).suffix(suffix);
+        let max_decimals = if suffix.trim() == "Hz" && *range.end() >= 500.0 {
+            0
+        } else if *range.end() >= 50.0 {
+            1
+        } else {
+            2
+        };
+        let mut slider = egui::Slider::new(value, range)
+            .suffix(suffix)
+            .max_decimals(max_decimals);
         if logarithmic {
             slider = slider.logarithmic(true);
         }
@@ -3342,11 +4792,12 @@ fn dyn_y_to_db(y: f32, rect: Rect) -> f32 {
 
 #[inline]
 fn eval_comp_display_db(c: &CompressorSettings, in_db: f32) -> f32 {
+    let eff_knee = (c.knee_db + c.style.knee_bonus_db()).clamp(0.0, 30.0);
     let gr = CompressorSettings::static_gain_reduction_with_range_db(
         in_db,
         c.threshold_db,
         c.ratio,
-        c.knee_db,
+        eff_knee,
         c.range_db,
     );
     let wet_out = in_db + gr + c.effective_makeup_db();
@@ -3366,16 +4817,18 @@ fn interact_and_draw_dynamics_curve(
         .or_else(|| response.hover_pos());
 
     let comp_handles = |c: &CompressorSettings| -> [(DynamicsDragHandle, Pos2); 4] {
+        let eff_knee = (c.knee_db + c.style.knee_bonus_db()).clamp(0.0, 30.0);
         let thr_pos = dyn_db_to_pos(
             c.threshold_db,
             eval_comp_display_db(c, c.threshold_db),
             rect,
         );
-        let x_ratio = (c.threshold_db + c.knee_db * 0.5 + 14.0).clamp(c.threshold_db + 4.0, -2.0);
+        let r_min = (c.threshold_db + 2.0).min(-2.0);
+        let x_ratio = (c.threshold_db + eff_knee * 0.5 + 14.0).clamp(r_min, -1.0);
         let ratio_pos = dyn_db_to_pos(x_ratio, eval_comp_display_db(c, x_ratio), rect);
-        let x_makeup = (c.threshold_db - c.knee_db * 0.5 - 10.0).clamp(-55.0, -4.0);
+        let x_makeup = (c.threshold_db - eff_knee * 0.5 - 10.0).clamp(-55.0, -4.0);
         let makeup_pos = dyn_db_to_pos(x_makeup, eval_comp_display_db(c, x_makeup), rect);
-        let x_knee = (c.threshold_db - c.knee_db * 0.5).clamp(-58.0, -2.0);
+        let x_knee = (c.threshold_db - eff_knee * 0.5).clamp(-58.0, -2.0);
         let knee_pos = dyn_db_to_pos(x_knee, eval_comp_display_db(c, x_knee), rect);
         [
             (DynamicsDragHandle::CompThreshold, thr_pos),
@@ -3386,16 +4839,17 @@ fn interact_and_draw_dynamics_curve(
     };
 
     let lim_handles = |l: &LimiterSettings| -> (Pos2, Pos2, f32) {
-        let knee_x = (l.ceiling_db - l.input_gain_db).clamp(-56.0, -3.0);
-        let drive_pos = dyn_db_to_pos(knee_x, (knee_x + l.input_gain_db).min(l.ceiling_db), rect);
-        let ceil_x = (knee_x + 14.0).clamp(-40.0, -3.0);
+        let ramp_end = (l.ceiling_db - l.input_gain_db).clamp(-56.0, -4.0);
+        let drive_x = ((-58.0 + ramp_end) * 0.5).clamp(-54.0, -8.0);
+        let drive_pos = dyn_db_to_pos(drive_x, (drive_x + l.input_gain_db).min(l.ceiling_db), rect);
+        let ceil_x = (ramp_end * 0.5).clamp(-48.0, -4.0);
         let ceil_pos = dyn_db_to_pos(ceil_x, l.ceiling_db, rect);
         let cy = dyn_db_to_pos(0.0, l.ceiling_db, rect).y;
         (ceil_pos, drive_pos, cy)
     };
 
     let hit_test = |pos: Pos2, eff: &CueInsertEffect| -> Option<DynamicsDragHandle> {
-        const R: f32 = 11.0;
+        const R: f32 = 20.0;
         match eff {
             CueInsertEffect::Compressor(c) => {
                 let hs = comp_handles(c);
@@ -3405,7 +4859,7 @@ fn interact_and_draw_dynamics_curve(
                     }
                 }
                 let thr_x = dyn_db_to_pos(c.threshold_db, 0.0, rect).x;
-                if (pos.x - thr_x).abs() <= 6.0 {
+                if (pos.x - thr_x).abs() <= 11.0 {
                     return Some(DynamicsDragHandle::CompThreshold);
                 }
                 None
@@ -3421,13 +4875,13 @@ fn interact_and_draw_dynamics_curve(
                         start_x_db: dyn_x_to_db(pos.x, rect),
                     });
                 }
-                if (pos.y - cy).abs() <= 7.0 {
+                if (pos.y - cy).abs() <= 11.0 {
                     return Some(DynamicsDragHandle::LimCeiling);
                 }
                 let in_db = dyn_x_to_db(pos.x, rect);
                 let curve_y =
                     dyn_db_to_pos(in_db, (in_db + l.input_gain_db).min(l.ceiling_db), rect).y;
-                if (pos.y - curve_y).abs() <= 8.0 {
+                if (pos.y - curve_y).abs() <= 12.0 {
                     return Some(DynamicsDragHandle::LimDrive {
                         start_drive_db: l.input_gain_db,
                         start_x_db: in_db,
@@ -3435,7 +4889,9 @@ fn interact_and_draw_dynamics_curve(
                 }
                 None
             }
-            CueInsertEffect::ParametricEq(_) | CueInsertEffect::Delay(_) => None,
+            CueInsertEffect::ParametricEq(_)
+            | CueInsertEffect::Delay(_)
+            | CueInsertEffect::Reverb(_) => None,
         }
     };
 
@@ -3495,8 +4951,9 @@ fn interact_and_draw_dynamics_curve(
                     changed = true;
                 }
                 (CueInsertEffect::Compressor(c), DynamicsDragHandle::CompRatio) => {
-                    let x_r =
-                        (c.threshold_db + c.knee_db * 0.5 + 14.0).clamp(c.threshold_db + 4.0, -2.0);
+                    let eff_knee = (c.knee_db + c.style.knee_bonus_db()).clamp(0.0, 30.0);
+                    let r_min = (c.threshold_db + 2.0).min(-2.0);
+                    let x_r = (c.threshold_db + eff_knee * 0.5 + 14.0).clamp(r_min, -1.0);
                     let y_db = dyn_y_to_db(pos.y, rect);
                     let mix = c.mix.max(0.05);
                     let y_wet = (y_db - x_r * (1.0 - mix)) / mix;
@@ -3507,7 +4964,8 @@ fn interact_and_draw_dynamics_curve(
                     changed = true;
                 }
                 (CueInsertEffect::Compressor(c), DynamicsDragHandle::CompMakeup) => {
-                    let x_m = (c.threshold_db - c.knee_db * 0.5 - 10.0).clamp(-55.0, -4.0);
+                    let eff_knee = (c.knee_db + c.style.knee_bonus_db()).clamp(0.0, 30.0);
+                    let x_m = (c.threshold_db - eff_knee * 0.5 - 10.0).clamp(-55.0, -4.0);
                     let y_db = dyn_y_to_db(pos.y, rect);
                     let mix = c.mix.max(0.05);
                     let y_wet = (y_db - x_m * (1.0 - mix)) / mix;
@@ -3515,7 +4973,7 @@ fn interact_and_draw_dynamics_curve(
                         x_m,
                         c.threshold_db,
                         c.ratio,
-                        c.knee_db,
+                        eff_knee,
                     );
                     let auto_m = if c.auto_makeup {
                         CompressorSettings::auto_makeup_db(c.threshold_db, c.ratio)
@@ -3560,18 +5018,6 @@ fn interact_and_draw_dynamics_curve(
         }
     }
 
-    if let Some(h) = (*dragging_handle).or(hovered_handle) {
-        let cursor = match h {
-            DynamicsDragHandle::CompThreshold
-            | DynamicsDragHandle::CompKnee
-            | DynamicsDragHandle::LimDrive { .. } => egui::CursorIcon::ResizeHorizontal,
-            DynamicsDragHandle::CompRatio
-            | DynamicsDragHandle::CompMakeup
-            | DynamicsDragHandle::LimCeiling => egui::CursorIcon::ResizeVertical,
-        };
-        ui.ctx().set_cursor_icon(cursor);
-    }
-
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 6.0, Theme::bg_dark());
     let grid_stroke = Stroke::new(1.0_f32, Theme::border().gamma_multiply(0.45));
@@ -3599,7 +5045,9 @@ fn interact_and_draw_dynamics_curve(
         let out_db = match &*effect {
             CueInsertEffect::Compressor(c) => eval_comp_display_db(c, in_db),
             CueInsertEffect::Limiter(l) => (in_db + l.input_gain_db).min(l.ceiling_db),
-            CueInsertEffect::ParametricEq(_) | CueInsertEffect::Delay(_) => in_db,
+            CueInsertEffect::ParametricEq(_)
+            | CueInsertEffect::Delay(_)
+            | CueInsertEffect::Reverb(_) => in_db,
         }
         .clamp(-60.0, 0.0);
         pts.push(dyn_db_to_pos(in_db, out_db, rect));
@@ -3623,18 +5071,18 @@ fn interact_and_draw_dynamics_curve(
                 let active = (*dragging_handle).or(hovered_handle) == Some(handle);
                 let (fill, radius) = match handle {
                     DynamicsDragHandle::CompThreshold => {
-                        (Theme::accent2(), if active { 6.0 } else { 4.5 })
+                        (Theme::accent2(), if active { 9.0 } else { 7.0 })
                     }
                     DynamicsDragHandle::CompRatio => {
-                        (Theme::accent(), if active { 5.5 } else { 4.0 })
+                        (Theme::accent(), if active { 8.5 } else { 6.5 })
                     }
                     DynamicsDragHandle::CompMakeup => {
-                        (Theme::meter_green(), if active { 5.5 } else { 4.0 })
+                        (Theme::meter_green(), if active { 8.5 } else { 6.5 })
                     }
                     DynamicsDragHandle::CompKnee => {
-                        (Theme::meter_yellow(), if active { 5.0 } else { 3.5 })
+                        (Theme::meter_yellow(), if active { 8.0 } else { 6.0 })
                     }
-                    _ => (Theme::accent(), 4.0),
+                    _ => (Theme::accent(), 6.5),
                 };
                 painter.circle_filled(pos, radius, fill);
                 if active {
@@ -3652,28 +5100,24 @@ fn interact_and_draw_dynamics_curve(
                 (*dragging_handle).or(hovered_handle),
                 Some(DynamicsDragHandle::LimCeiling)
             );
-            painter.circle_filled(
-                ceil_pos,
-                if ceil_active { 6.0 } else { 4.5 },
-                Theme::accent2(),
-            );
+            let ceil_r = if ceil_active { 8.5 } else { 6.5 };
+            painter.circle_filled(ceil_pos, ceil_r, Theme::accent2());
             if ceil_active {
-                painter.circle_stroke(ceil_pos, 8.0, Stroke::new(1.2_f32, Theme::text()));
+                painter.circle_stroke(ceil_pos, ceil_r + 2.0, Stroke::new(1.2_f32, Theme::text()));
             }
             let drv_active = matches!(
                 (*dragging_handle).or(hovered_handle),
                 Some(DynamicsDragHandle::LimDrive { .. })
             );
-            painter.circle_filled(
-                drive_pos,
-                if drv_active { 6.0 } else { 4.5 },
-                Theme::accent(),
-            );
+            let drv_r = if drv_active { 8.5 } else { 6.5 };
+            painter.circle_filled(drive_pos, drv_r, Theme::accent());
             if drv_active {
-                painter.circle_stroke(drive_pos, 8.0, Stroke::new(1.2_f32, Theme::text()));
+                painter.circle_stroke(drive_pos, drv_r + 2.0, Stroke::new(1.2_f32, Theme::text()));
             }
         }
-        CueInsertEffect::ParametricEq(_) | CueInsertEffect::Delay(_) => {}
+        CueInsertEffect::ParametricEq(_)
+        | CueInsertEffect::Delay(_)
+        | CueInsertEffect::Reverb(_) => {}
     }
 
     if let Some(h) = (*dragging_handle).or(hovered_handle) {
@@ -4128,7 +5572,7 @@ fn draw_band_handles(
         } else {
             Theme::accent()
         };
-        let radius = if is_selected { 8.5 } else { 6.5 };
+        let radius = if is_selected { 9.0 } else { 7.0 };
         painter.circle_filled(center, radius, fill);
         painter.circle_stroke(
             center,
@@ -4152,10 +5596,258 @@ fn draw_band_handles(
     }
 }
 
+fn clamp_decay_interior_against_edge_filters(
+    reverb: &crate::cue::ReverbSettings,
+    skip_idx: Option<usize>,
+    freq: f32,
+) -> f32 {
+    let mut min_f = 20.0_f32;
+    let mut max_f = 20_000.0_f32;
+    if let Some(first) = reverb.decay_nodes.first() {
+        if skip_idx != Some(0) && first.filter_type == EqFilterType::Hpf {
+            min_f = min_f.max((first.freq_hz * 1.02).min(19_900.0));
+        }
+    }
+    if let Some(last) = reverb.decay_nodes.last() {
+        let last_idx = reverb.decay_nodes.len().saturating_sub(1);
+        if skip_idx != Some(last_idx) && last.filter_type == EqFilterType::Lpf {
+            max_f = max_f.min((last.freq_hz / 1.02).max(21.0));
+        }
+    }
+    if min_f > max_f {
+        return (min_f + max_f) * 0.5;
+    }
+    freq.clamp(min_f, max_f)
+}
+
+fn clamp_decay_freq_preserving_outermost(
+    reverb: &crate::cue::ReverbSettings,
+    idx: usize,
+    raw_freq: f32,
+) -> f32 {
+    let len = reverb.decay_nodes.len();
+    let Some(node) = reverb.decay_nodes.get(idx) else {
+        return raw_freq.clamp(20.0, 20_000.0);
+    };
+    if node.filter_type == EqFilterType::Hpf && len >= 2 {
+        let ceiling = (reverb.decay_nodes[1].freq_hz / 1.02).clamp(20.0, 20_000.0);
+        return raw_freq.clamp(20.0, ceiling);
+    }
+    if node.filter_type == EqFilterType::Lpf && len >= 2 {
+        let floor = (reverb.decay_nodes[len - 2].freq_hz * 1.02).clamp(20.0, 20_000.0);
+        return raw_freq.clamp(floor, 20_000.0);
+    }
+    clamp_decay_interior_against_edge_filters(reverb, Some(idx), raw_freq)
+}
+
+fn find_nearest_decay_node_handle(
+    nodes: &[crate::cue::ReverbDecayNode],
+    rect: Rect,
+    pointer: Pos2,
+    radius: f32,
+) -> Option<u64> {
+    let mut best: Option<(u64, f32)> = None;
+    for node in nodes {
+        let hy = decay_rate_to_y(
+            if node.filter_type.uses_gain() {
+                node.rate
+            } else {
+                1.0
+            },
+            rect,
+        );
+        let center = Pos2::new(freq_to_x(node.freq_hz, rect), hy);
+        let dist = pointer.distance(center);
+        if dist <= radius && best.is_none_or(|(_, d)| dist < d) {
+            best = Some((node.id, dist));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
+fn pick_free_decay_frequency(nodes: &[crate::cue::ReverbDecayNode]) -> f32 {
+    for &freq in &[
+        1_000.0_f32,
+        250.0,
+        4_000.0,
+        120.0,
+        8_000.0,
+        500.0,
+        2_000.0,
+        63.0,
+        12_000.0,
+    ] {
+        if nodes
+            .iter()
+            .all(|n| (n.freq_hz / freq).max(freq / n.freq_hz) > 1.15)
+        {
+            return freq;
+        }
+    }
+    1_000.0
+}
+
+fn show_eq_band_inspector_row(
+    ui: &mut egui::Ui,
+    eq: &mut ParametricEqSettings,
+    selected_band_id: &mut Option<u64>,
+    empty_hint: &str,
+    compact: bool,
+) -> bool {
+    let mut changed = false;
+    let selected_idx = selected_band_id
+        .and_then(|sid| eq.bands.iter().position(|b| b.id == sid))
+        .or_else(|| (!eq.bands.is_empty()).then_some(0));
+
+    let Some(idx) = selected_idx else {
+        ui.label(
+            egui::RichText::new(empty_hint)
+                .small()
+                .color(Theme::text_dim()),
+        );
+        return false;
+    };
+
+    let band_id = eq.bands[idx].id;
+    *selected_band_id = Some(band_id);
+    let can_hpf = eq.can_band_be_hpf(idx);
+    let can_lpf = eq.can_band_be_lpf(idx);
+
+    let render_inner = |ui: &mut egui::Ui| {
+        ui.label(
+            egui::RichText::new(format!("Band #{}", idx + 1))
+                .strong()
+                .color(Theme::text()),
+        );
+        if ui.checkbox(&mut eq.bands[idx].enabled, "On").changed() {
+            changed = true;
+        }
+
+        ui.separator();
+
+        for filter_type in [
+            EqFilterType::Hpf,
+            EqFilterType::LowShelf,
+            EqFilterType::Bell,
+            EqFilterType::HighShelf,
+            EqFilterType::Lpf,
+        ] {
+            let allowed = match filter_type {
+                EqFilterType::Hpf => can_hpf,
+                EqFilterType::Lpf => can_lpf,
+                _ => true,
+            };
+            let active = eq.bands[idx].filter_type == filter_type;
+            let text = if compact {
+                match filter_type {
+                    EqFilterType::LowShelf => "LoSh",
+                    EqFilterType::HighShelf => "HiSh",
+                    _ => filter_type.label(),
+                }
+            } else {
+                filter_type.label()
+            };
+            let btn = egui::Button::new(text).fill(if active {
+                Theme::accent()
+            } else {
+                Theme::button_bg()
+            });
+            let resp = ui.add_enabled(allowed, btn);
+            let resp = match filter_type {
+                EqFilterType::Hpf if !allowed => resp.on_disabled_hover_text(
+                    "HPF доступен только для крайней левой (самой низкочастотной) точки",
+                ),
+                EqFilterType::Lpf if !allowed => resp.on_disabled_hover_text(
+                    "LPF доступен только для крайней правой (самой высокочастотной) точки",
+                ),
+                _ => resp,
+            };
+            if resp.clicked() {
+                eq.bands[idx].filter_type = filter_type;
+                if !filter_type.uses_gain() {
+                    eq.bands[idx].gain_db = 0.0;
+                }
+                eq.normalize();
+                changed = true;
+            }
+        }
+
+        ui.separator();
+
+        ui.label("Freq:");
+        let mut freq = eq.bands[idx].freq_hz;
+        if ui
+            .add(
+                egui::DragValue::new(&mut freq)
+                    .range(20.0..=20_000.0)
+                    .speed(1.0)
+                    .suffix(" Hz")
+                    .max_decimals(if compact { 0 } else { 1 }),
+            )
+            .changed()
+        {
+            eq.bands[idx].freq_hz = clamp_freq_preserving_outermost(eq, idx, freq);
+            eq.normalize();
+            changed = true;
+        }
+
+        let uses_gain = eq.bands[idx].filter_type.uses_gain();
+        ui.label("Gain:");
+        let mut gain = eq.bands[idx].gain_db;
+        if ui
+            .add_enabled(
+                uses_gain,
+                egui::DragValue::new(&mut gain)
+                    .range(ParametricEqSettings::MIN_GAIN_DB..=ParametricEqSettings::MAX_GAIN_DB)
+                    .speed(0.1)
+                    .suffix(" dB")
+                    .max_decimals(1),
+            )
+            .changed()
+        {
+            eq.bands[idx].gain_db = gain;
+            changed = true;
+        }
+
+        ui.label("Q:");
+        if ui
+            .add(
+                egui::DragValue::new(&mut eq.bands[idx].q)
+                    .range(ParametricEqSettings::MIN_Q..=ParametricEqSettings::MAX_Q)
+                    .speed(0.02)
+                    .max_decimals(2),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+
+        if ui
+            .button(if compact { "Del" } else { "Delete Band" })
+            .clicked()
+        {
+            eq.bands.retain(|b| b.id != band_id);
+            eq.normalize();
+            *selected_band_id = eq.bands.first().map(|b| b.id);
+            changed = true;
+        }
+    };
+
+    if compact {
+        ui.horizontal(render_inner);
+    } else {
+        ui.horizontal_wrapped(render_inner);
+    }
+
+    changed
+}
+
 #[cfg(test)]
 mod dynamics_window_stability_tests {
     use super::*;
-    use crate::cue::{CompressorSettings, DelaySettings, LimiterSettings};
+    use crate::cue::{
+        CompressorSettings, DelaySettings, LimiterSettings, ReverbDecayNode, ReverbSettings,
+    };
     use uuid::Uuid;
 
     fn run_window_and_measure_sizes(mut slot: CueInsertSlot) -> Vec<Vec2> {
@@ -4189,12 +5881,25 @@ mod dynamics_window_stability_tests {
                         &mut slot,
                         &mut ui_state,
                     );
+                } else if matches!(slot.effect, CueInsertEffect::Reverb(_)) {
+                    show_reverb_effect_window(
+                        ctx,
+                        target,
+                        "Test",
+                        true,
+                        2,
+                        &mut slot,
+                        &mut ui_state,
+                    );
                 } else {
                     show_dynamics_effect_window(ctx, target, "Test", &mut slot, &mut ui_state);
                 }
             });
             let win_id = egui::Id::new(("dynamics_window", target));
-            let area_id = if matches!(slot.effect, CueInsertEffect::Delay(_)) {
+            let area_id = if matches!(
+                slot.effect,
+                CueInsertEffect::Delay(_) | CueInsertEffect::Reverb(_)
+            ) {
                 egui::Id::new(("parametric_eq_window", target))
             } else {
                 win_id
@@ -4210,10 +5915,20 @@ mod dynamics_window_stability_tests {
 
     #[test]
     fn compressor_limiter_and_delay_windows_do_not_grow_across_mouse_moves() {
+        let mut reverb_with_eq = ReverbSettings::default();
+        reverb_with_eq
+            .post_eq
+            .bands
+            .push(EqBand::new(1, EqFilterType::Hpf, 100.0, 0.0, 0.707));
+        reverb_with_eq
+            .post_eq
+            .bands
+            .push(EqBand::new(2, EqFilterType::Bell, 1_500.0, -3.5, 1.2));
         let effects = [
             CueInsertEffect::Compressor(CompressorSettings::default()),
             CueInsertEffect::Limiter(LimiterSettings::default()),
             CueInsertEffect::Delay(DelaySettings::default()),
+            CueInsertEffect::Reverb(reverb_with_eq),
         ];
         for effect in effects {
             let sizes = run_window_and_measure_sizes(CueInsertSlot {
@@ -4229,5 +5944,268 @@ mod dynamics_window_stability_tests {
                 );
             }
         }
+
+        // Sweep Delay Feedback / HPF / LPF values across extremes (mirroring visual plot drags)
+        // using live Glass Theme button_padding so DragValue width never grows the window.
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+            style.spacing.button_padding = egui::vec2(13.0, 8.0);
+        });
+        let target = EqWindowTarget::Cue {
+            cue_id: Uuid::new_v4(),
+            slot_id: 2,
+        };
+        let mut slot = CueInsertSlot {
+            id: 2,
+            bypass: false,
+            effect: CueInsertEffect::Delay(DelaySettings::default()),
+        };
+        let mut ui_state = CueInsertUiState {
+            open_eq_window: Some(target),
+            ..Default::default()
+        };
+        let mut delay_sizes = Vec::new();
+        for (idx, &(ms, fb, hpf, lpf)) in [
+            (360.0_f32, 0.10_f32, 20.0_f32, 6_500.0_f32),
+            (4_000.0, 0.98, 2_000.0, 20_000.0),
+            (3_987.654, 0.35, 120.0, 200.0),
+            (5.125, 0.95, 1_850.321, 19_876.543),
+            (2_500.75, 0.50, 440.0, 12_345.67),
+            (4_000.0, 0.98, 1_999.9, 20_000.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            if let CueInsertEffect::Delay(ref mut d) = slot.effect {
+                d.delay_ms = ms;
+                d.feedback = fb;
+                d.hpf_hz = hpf;
+                d.lpf_hz = lpf;
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                events: vec![egui::Event::PointerMoved(Pos2::new(
+                    220.0 + (idx as f32) * 14.0,
+                    220.0,
+                ))],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                show_delay_effect_window(ctx, target, "Test", true, 2, &mut slot, &mut ui_state);
+            });
+            let area_id = egui::Id::new(("parametric_eq_window", target));
+            delay_sizes.push(
+                ctx.memory(|m| m.area_rect(area_id))
+                    .map(|r| r.size())
+                    .unwrap_or(Vec2::ZERO),
+            );
+        }
+        let base_delay = delay_sizes[1];
+        for (idx, sz) in delay_sizes.iter().enumerate().skip(2) {
+            assert!(
+                (sz.x - base_delay.x).abs() < 0.5 && (sz.y - base_delay.y).abs() < 0.5,
+                "Delay window grew during HPF/LPF/Feedback sweep at step {idx}: base={base_delay:?}, cur={sz:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compressor_threshold_across_full_range_never_panics() {
+        let ctx = egui::Context::default();
+        let target = EqWindowTarget::Cue {
+            cue_id: Uuid::new_v4(),
+            slot_id: 1,
+        };
+        for thr in [-60.0_f32, -24.0, -6.0, -3.0, -1.0, 0.0] {
+            let mut slot = CueInsertSlot {
+                id: 1,
+                bypass: false,
+                effect: CueInsertEffect::Compressor(CompressorSettings {
+                    threshold_db: thr,
+                    knee_db: 24.0,
+                    ..CompressorSettings::default()
+                }),
+            };
+            let mut ui_state = CueInsertUiState {
+                open_eq_window: Some(target),
+                ..Default::default()
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                show_dynamics_effect_window(ctx, target, "Test", &mut slot, &mut ui_state);
+            });
+        }
+    }
+
+    #[test]
+    fn reverb_window_does_not_resize_across_mode_or_selection_changes() {
+        let ctx = egui::Context::default();
+        // Match live Glass Theme spacing/button_padding to verify empty vs populated strip alignment.
+        ctx.style_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+            style.spacing.button_padding = egui::vec2(13.0, 8.0);
+        });
+        let target = EqWindowTarget::Cue {
+            cue_id: Uuid::new_v4(),
+            slot_id: 3,
+        };
+        let mut slot = CueInsertSlot {
+            id: 3,
+            bypass: false,
+            effect: CueInsertEffect::Reverb(ReverbSettings::default()),
+        };
+        let mut ui_state = CueInsertUiState {
+            open_eq_window: Some(target),
+            ..Default::default()
+        };
+        let area_id = egui::Id::new(("parametric_eq_window", target));
+
+        // Step through empty DecayRate, populated DecayRate (with Hpf/Bell/Lpf), empty PostEq, populated PostEq
+        let mut recorded_sizes = Vec::new();
+        for step in 0..8 {
+            match step {
+                0..=1 => {
+                    ui_state.reverb_curve_mode = ReverbCurveEditMode::DecayRate;
+                    ui_state.selected_reverb_node = None;
+                }
+                2..=3 => {
+                    if let CueInsertEffect::Reverb(ref mut rev) = slot.effect {
+                        if rev.decay_nodes.is_empty() {
+                            rev.decay_nodes.push(ReverbDecayNode::with_filter(
+                                1,
+                                EqFilterType::Hpf,
+                                120.0,
+                                1.0,
+                                1.4,
+                            ));
+                            rev.decay_nodes.push(ReverbDecayNode::with_filter(
+                                2,
+                                EqFilterType::Bell,
+                                500.0,
+                                1.5,
+                                1.2,
+                            ));
+                            rev.decay_nodes.push(ReverbDecayNode::with_filter(
+                                3,
+                                EqFilterType::Lpf,
+                                19_500.0,
+                                1.0,
+                                2.0,
+                            ));
+                            rev.normalize();
+                        }
+                    }
+                    ui_state.reverb_curve_mode = ReverbCurveEditMode::DecayRate;
+                    ui_state.selected_reverb_node = Some(ReverbDragHandle::DecayNode(2));
+                }
+                4..=5 => {
+                    ui_state.reverb_curve_mode = ReverbCurveEditMode::PostEq;
+                    ui_state.selected_band_id = None;
+                }
+                _ => {
+                    if let CueInsertEffect::Reverb(ref mut rev) = slot.effect {
+                        if rev.post_eq.bands.is_empty() {
+                            rev.post_eq.bands.push(EqBand::new(
+                                1,
+                                EqFilterType::Hpf,
+                                100.0,
+                                0.0,
+                                0.707,
+                            ));
+                            rev.post_eq.bands.push(EqBand::new(
+                                2,
+                                EqFilterType::Bell,
+                                19_850.0,
+                                -12.5,
+                                4.5,
+                            ));
+                            rev.post_eq.normalize();
+                        }
+                    }
+                    ui_state.reverb_curve_mode = ReverbCurveEditMode::PostEq;
+                    ui_state.selected_band_id = Some(2);
+                }
+            }
+
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                show_reverb_effect_window(ctx, target, "Test", true, 2, &mut slot, &mut ui_state);
+            });
+            recorded_sizes.push(
+                ctx.memory(|m| m.area_rect(area_id))
+                    .map(|r| r.size())
+                    .unwrap_or(Vec2::ZERO),
+            );
+        }
+
+        let baseline = recorded_sizes[1];
+        for (idx, sz) in recorded_sizes.iter().enumerate().skip(2) {
+            assert!(
+                (sz.x - baseline.x).abs() < 0.5 && (sz.y - baseline.y).abs() < 0.5,
+                "Reverb window resized across curve mode/selection at step {idx}: baseline={baseline:?}, current={sz:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn insert_chain_cards_stay_vertically_aligned() {
+        let ctx = egui::Context::default();
+        let cue_id = Uuid::new_v4();
+        let mut inserts = vec![
+            CueInsertSlot {
+                id: 1,
+                bypass: false,
+                effect: CueInsertEffect::ParametricEq(ParametricEqSettings::default()),
+            },
+            CueInsertSlot {
+                id: 2,
+                bypass: false,
+                effect: CueInsertEffect::Compressor(CompressorSettings::default()),
+            },
+            CueInsertSlot {
+                id: 3,
+                bypass: false,
+                effect: CueInsertEffect::Delay(DelaySettings::default()),
+            },
+            CueInsertSlot {
+                id: 4,
+                bypass: false,
+                effect: CueInsertEffect::Reverb(ReverbSettings::default()),
+            },
+        ];
+        let mut ui_state = CueInsertUiState::default();
+        let mut panel_heights = Vec::new();
+        for _ in 0..4 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let resp = ui.vertical(|ui| {
+                            show_insert_slots_strip(
+                                ui,
+                                &mut inserts,
+                                EqWindowTarget::Cue { cue_id, slot_id: 0 },
+                                &mut ui_state,
+                            );
+                        });
+                        panel_heights.push(resp.response.rect.height());
+                    });
+                },
+            );
+        }
+        assert!(
+            panel_heights.last().copied().unwrap_or(0.0) <= 50.0,
+            "Insert chain should stay on one flat 40px row without downward stepping: heights={panel_heights:?}"
+        );
     }
 }

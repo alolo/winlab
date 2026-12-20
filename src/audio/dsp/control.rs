@@ -41,6 +41,20 @@ use super::parametric_eq::{
     eq_band_param_id, ParametricEqProcessor, EQ_BAND_FIELD_ENABLED, EQ_BAND_FIELD_FREQ_HZ,
     EQ_BAND_FIELD_GAIN_DB, EQ_BAND_FIELD_Q, EQ_PARAM_GLOBAL_BYPASS, EQ_PARAM_POLARITY,
 };
+use super::reverb::{
+    ReverbProcessor, REVERB_DECAY_NODE_FIELD_ENABLED, REVERB_DECAY_NODE_FIELD_FREQ,
+    REVERB_DECAY_NODE_FIELD_Q, REVERB_DECAY_NODE_FIELD_RATE, REVERB_DECAY_NODE_FIELD_TYPE,
+    REVERB_DECAY_NODE_STRIDE, REVERB_PARAM_AUTO_GATE_ENABLED, REVERB_PARAM_AUTO_GATE_RELEASE_MS,
+    REVERB_PARAM_AUTO_GATE_THRESHOLD_DB, REVERB_PARAM_BRIGHTNESS, REVERB_PARAM_BYPASS,
+    REVERB_PARAM_CHARACTER, REVERB_PARAM_DECAY_NODE_BASE, REVERB_PARAM_DECAY_NODE_COUNT,
+    REVERB_PARAM_DECAY_SECS, REVERB_PARAM_DISTANCE, REVERB_PARAM_DRY_DB,
+    REVERB_PARAM_DUCKING_AMOUNT, REVERB_PARAM_DUCKING_ATTACK_MS, REVERB_PARAM_DUCKING_RELEASE_MS,
+    REVERB_PARAM_FREEZE, REVERB_PARAM_MIX, REVERB_PARAM_PARTICIPATION_BASE,
+    REVERB_PARAM_POST_EQ_BASE, REVERB_PARAM_POST_EQ_COUNT, REVERB_PARAM_PRE_DELAY_MS,
+    REVERB_PARAM_SPACE, REVERB_PARAM_STEREO_WIDTH, REVERB_PARAM_WET_DB,
+    REVERB_POST_EQ_FIELD_ENABLED, REVERB_POST_EQ_FIELD_FREQ, REVERB_POST_EQ_FIELD_GAIN,
+    REVERB_POST_EQ_FIELD_Q, REVERB_POST_EQ_FIELD_TYPE, REVERB_POST_EQ_STRIDE,
+};
 use super::{DspAudioBlock, DspChain, DspNode, DspParameterError, DspProcessError, DspProcessSpec};
 use crate::cue::{
     CueInsertEffect, CueInsertSlot, DynamicsDetectorMode, DynamicsLinkMode, ParametricEqSettings,
@@ -498,6 +512,7 @@ pub fn normalize_cue_inserts(inserts: &mut [CueInsertSlot]) {
             CueInsertEffect::Compressor(comp) => comp.normalize(),
             CueInsertEffect::Limiter(lim) => lim.normalize(),
             CueInsertEffect::Delay(delay) => delay.normalize(),
+            CueInsertEffect::Reverb(reverb) => reverb.normalize(),
         }
     }
 }
@@ -545,6 +560,15 @@ fn build_cue_insert_chain(
                     Some(meter),
                 )));
             }
+            CueInsertEffect::Reverb(reverb) => {
+                let meter = Arc::new(DynamicsMeterAtomics::new());
+                meters.push((slot.id, meter.clone()));
+                nodes.push(DspNode::new(ReverbProcessor::new(
+                    reverb.clone(),
+                    slot.bypass,
+                    Some(meter),
+                )));
+            }
         }
     }
     let chain = DspChain::prepare(spec, nodes)?;
@@ -570,6 +594,7 @@ fn inserts_topology_matches(a: &[CueInsertSlot], b: &[CueInsertSlot]) -> bool {
                     (CueInsertEffect::Compressor(_), CueInsertEffect::Compressor(_)) => true,
                     (CueInsertEffect::Limiter(_), CueInsertEffect::Limiter(_)) => true,
                     (CueInsertEffect::Delay(_), CueInsertEffect::Delay(_)) => true,
+                    (CueInsertEffect::Reverb(_), CueInsertEffect::Reverb(_)) => true,
                     _ => false,
                 }
         })
@@ -597,7 +622,7 @@ impl CueInsertControl {
         mut initial_inserts: Vec<CueInsertSlot>,
     ) -> (Self, DspRenderOwner) {
         normalize_cue_inserts(&mut initial_inserts);
-        let limits = DspControlLimits::new(128, 128, 32).expect("non-zero DSP control limits");
+        let limits = DspControlLimits::new(256, 128, 64).expect("non-zero DSP control limits");
         let (port, mut owner) = prepare_control(spec, limits);
         let tail_control = owner.tail_control().clone();
         let mut control = Self {
@@ -668,6 +693,7 @@ impl CueInsertControl {
                         CueInsertEffect::Compressor(_) => COMP_PARAM_BYPASS,
                         CueInsertEffect::Limiter(_) => LIM_PARAM_BYPASS,
                         CueInsertEffect::Delay(_) => DELAY_PARAM_BYPASS,
+                        CueInsertEffect::Reverb(_) => REVERB_PARAM_BYPASS,
                     };
                     Self::send_param_on(
                         port,
@@ -1169,6 +1195,229 @@ impl CueInsertControl {
                                     gen,
                                     node_index,
                                     DELAY_PARAM_PARTICIPATION_BASE + ch as u32,
+                                    nw,
+                                );
+                            }
+                        }
+                    }
+                    (CueInsertEffect::Reverb(orv), CueInsertEffect::Reverb(nrv)) => {
+                        for (old_val, new_val, param_id) in [
+                            (orv.space, nrv.space, REVERB_PARAM_SPACE),
+                            (orv.decay_secs, nrv.decay_secs, REVERB_PARAM_DECAY_SECS),
+                            (orv.brightness, nrv.brightness, REVERB_PARAM_BRIGHTNESS),
+                            (orv.character, nrv.character, REVERB_PARAM_CHARACTER),
+                            (orv.distance, nrv.distance, REVERB_PARAM_DISTANCE),
+                            (
+                                orv.pre_delay_ms,
+                                nrv.pre_delay_ms,
+                                REVERB_PARAM_PRE_DELAY_MS,
+                            ),
+                            (
+                                orv.stereo_width,
+                                nrv.stereo_width,
+                                REVERB_PARAM_STEREO_WIDTH,
+                            ),
+                            (
+                                orv.ducking_amount,
+                                nrv.ducking_amount,
+                                REVERB_PARAM_DUCKING_AMOUNT,
+                            ),
+                            (
+                                orv.ducking_attack_ms,
+                                nrv.ducking_attack_ms,
+                                REVERB_PARAM_DUCKING_ATTACK_MS,
+                            ),
+                            (
+                                orv.ducking_release_ms,
+                                nrv.ducking_release_ms,
+                                REVERB_PARAM_DUCKING_RELEASE_MS,
+                            ),
+                            (
+                                orv.auto_gate_threshold_db,
+                                nrv.auto_gate_threshold_db,
+                                REVERB_PARAM_AUTO_GATE_THRESHOLD_DB,
+                            ),
+                            (
+                                orv.auto_gate_release_ms,
+                                nrv.auto_gate_release_ms,
+                                REVERB_PARAM_AUTO_GATE_RELEASE_MS,
+                            ),
+                            (orv.dry_db, nrv.dry_db, REVERB_PARAM_DRY_DB),
+                            (orv.wet_db, nrv.wet_db, REVERB_PARAM_WET_DB),
+                            (orv.mix, nrv.mix, REVERB_PARAM_MIX),
+                        ] {
+                            if (old_val - new_val).abs() > 1e-4 {
+                                Self::send_param_on(port, gen, node_index, param_id, new_val);
+                            }
+                        }
+                        if orv.auto_gate_enabled != nrv.auto_gate_enabled {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                REVERB_PARAM_AUTO_GATE_ENABLED,
+                                if nrv.auto_gate_enabled { 1.0 } else { 0.0 },
+                            );
+                        }
+                        if orv.freeze != nrv.freeze {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                REVERB_PARAM_FREEZE,
+                                if nrv.freeze { 1.0 } else { 0.0 },
+                            );
+                        }
+                        if orv.decay_nodes.len() != nrv.decay_nodes.len() {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                REVERB_PARAM_DECAY_NODE_COUNT,
+                                nrv.decay_nodes
+                                    .len()
+                                    .min(crate::cue::MAX_REVERB_DECAY_NODES)
+                                    as f32,
+                            );
+                        }
+                        for (idx, nnode) in nrv
+                            .decay_nodes
+                            .iter()
+                            .take(crate::cue::MAX_REVERB_DECAY_NODES)
+                            .enumerate()
+                        {
+                            let base = REVERB_PARAM_DECAY_NODE_BASE
+                                + (idx as u32) * REVERB_DECAY_NODE_STRIDE;
+                            let onode = orv.decay_nodes.get(idx);
+                            if onode.is_none_or(|o| (o.freq_hz - nnode.freq_hz).abs() > 1e-4) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + REVERB_DECAY_NODE_FIELD_FREQ,
+                                    nnode.freq_hz,
+                                );
+                            }
+                            if onode.is_none_or(|o| (o.rate - nnode.rate).abs() > 1e-4) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + REVERB_DECAY_NODE_FIELD_RATE,
+                                    nnode.rate,
+                                );
+                            }
+                            if onode.is_none_or(|o| o.enabled != nnode.enabled) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + REVERB_DECAY_NODE_FIELD_ENABLED,
+                                    if nnode.enabled { 1.0 } else { 0.0 },
+                                );
+                            }
+                            if onode.is_none_or(|o| o.filter_type != nnode.filter_type) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + REVERB_DECAY_NODE_FIELD_TYPE,
+                                    nnode.filter_type.to_index() as f32,
+                                );
+                            }
+                            if onode.is_none_or(|o| (o.q - nnode.q).abs() > 1e-4) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + REVERB_DECAY_NODE_FIELD_Q,
+                                    nnode.q,
+                                );
+                            }
+                        }
+                        if orv.post_eq.bands.len() != nrv.post_eq.bands.len() {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                REVERB_PARAM_POST_EQ_COUNT,
+                                nrv.post_eq
+                                    .bands
+                                    .len()
+                                    .min(crate::cue::MAX_REVERB_POST_EQ_BANDS)
+                                    as f32,
+                            );
+                        }
+                        for (idx, nband) in nrv
+                            .post_eq
+                            .bands
+                            .iter()
+                            .take(crate::cue::MAX_REVERB_POST_EQ_BANDS)
+                            .enumerate()
+                        {
+                            let base =
+                                REVERB_PARAM_POST_EQ_BASE + (idx as u32) * REVERB_POST_EQ_STRIDE;
+                            let oband = orv.post_eq.bands.get(idx);
+                            if oband.is_none_or(|o| o.enabled != nband.enabled) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + REVERB_POST_EQ_FIELD_ENABLED,
+                                    if nband.enabled { 1.0 } else { 0.0 },
+                                );
+                            }
+                            if oband.is_none_or(|o| o.filter_type != nband.filter_type) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + REVERB_POST_EQ_FIELD_TYPE,
+                                    nband.filter_type.to_index() as f32,
+                                );
+                            }
+                            if oband.is_none_or(|o| (o.freq_hz - nband.freq_hz).abs() > 1e-4) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + REVERB_POST_EQ_FIELD_FREQ,
+                                    nband.freq_hz,
+                                );
+                            }
+                            if oband.is_none_or(|o| (o.gain_db - nband.gain_db).abs() > 1e-4) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + REVERB_POST_EQ_FIELD_GAIN,
+                                    nband.gain_db,
+                                );
+                            }
+                            if oband.is_none_or(|o| (o.q - nband.q).abs() > 1e-4) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + REVERB_POST_EQ_FIELD_Q,
+                                    nband.q,
+                                );
+                            }
+                        }
+                        let ch_count = orv
+                            .channel_participation
+                            .len()
+                            .max(nrv.channel_participation.len())
+                            .min(crate::cue::MAX_SPATIAL_PARTICIPATION_CHANNELS);
+                        for ch in 0..ch_count {
+                            let ow = orv.channel_weight(ch);
+                            let nw = nrv.channel_weight(ch);
+                            if (ow - nw).abs() > 1e-4 {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    REVERB_PARAM_PARTICIPATION_BASE + ch as u32,
                                     nw,
                                 );
                             }

@@ -332,19 +332,7 @@ impl TransportBar {
                 ui.add_space(12.0);
                 ui.add(Separator::default().vertical());
                 ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("MASTER")
-                            .color(Theme::text_dim())
-                            .size(Theme::scaled_font_size(10.0)),
-                    );
-                    ui.add(
-                        Slider::new(master_vol, 0_u8..=100_u8)
-                            .show_value(true)
-                            .suffix("%")
-                            .text(""),
-                    );
-                });
+                show_master_volume_control(ui, master_vol);
 
                 // Live output peak meter, sampled in the audio workers and forwarded at 10 Hz.
                 ui.add_space(12.0);
@@ -388,5 +376,81 @@ impl TransportBar {
         );
 
         action
+    }
+}
+
+fn show_master_volume_control(ui: &mut Ui, master_vol: &mut u8) -> Rect {
+    ui.vertical(|ui| {
+        ui.label(
+            RichText::new("MASTER")
+                .color(Theme::text_dim())
+                .size(Theme::scaled_font_size(10.0)),
+        );
+        // Reserve fixed width for "100%" so switching 1/2/3 digits never shifts adjacent transport widgets.
+        let text_w = ui.fonts(|f| {
+            f.layout_no_wrap(
+                "100%".to_owned(),
+                FontId::proportional(Theme::scaled_font_size(12.0)),
+                Color32::WHITE,
+            )
+            .size()
+            .x
+        });
+        let value_slot_w = (text_w + ui.spacing().button_padding.x * 2.0 + 6.0).max(52.0);
+        let row_w = ui.spacing().slider_width + ui.spacing().item_spacing.x + value_slot_w;
+        ui.set_min_width(row_w);
+        ui.set_max_width(row_w);
+        ui.horizontal(|ui| {
+            ui.add(
+                Slider::new(master_vol, 0_u8..=100_u8)
+                    .show_value(false)
+                    .text(""),
+            );
+            ui.add_sized(
+                [value_slot_w, ui.spacing().interact_size.y],
+                DragValue::new(master_vol).range(0_u8..=100_u8).suffix("%"),
+            );
+        });
+    })
+    .response
+    .rect
+}
+
+#[cfg(test)]
+mod master_volume_layout_tests {
+    use super::show_master_volume_control;
+
+    #[test]
+    fn master_volume_control_keeps_constant_width_from_zero_to_hundred_percent() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+            style.spacing.button_padding = egui::vec2(13.0, 8.0);
+        });
+        let mut widths = Vec::new();
+        for mut master in [0_u8, 9, 10, 99, 100] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 120.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let rect = show_master_volume_control(ui, &mut master);
+                        widths.push(rect.width());
+                    });
+                },
+            );
+        }
+        let base = widths[0];
+        for (idx, w) in widths.iter().enumerate().skip(1) {
+            assert!(
+                (w - base).abs() < 0.2,
+                "Master volume width changed across digits at idx={idx}: base={base}, cur={w}, all={widths:?}"
+            );
+        }
     }
 }

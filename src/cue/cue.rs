@@ -806,8 +806,9 @@ fn default_eq_q() -> f32 {
 ///
 /// Only the lowest-frequency band may use `Hpf`, and only the highest-frequency
 /// band may use `Lpf`. Interior bands automatically normalize to `Bell`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum EqFilterType {
+    #[default]
     Bell,
     LowShelf,
     HighShelf,
@@ -828,6 +829,28 @@ impl EqFilterType {
 
     pub fn uses_gain(self) -> bool {
         !matches!(self, Self::Hpf | Self::Lpf)
+    }
+
+    #[inline]
+    pub fn to_index(self) -> usize {
+        match self {
+            Self::Bell => 0,
+            Self::LowShelf => 1,
+            Self::HighShelf => 2,
+            Self::Hpf => 3,
+            Self::Lpf => 4,
+        }
+    }
+
+    #[inline]
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::LowShelf,
+            2 => Self::HighShelf,
+            3 => Self::Hpf,
+            4 => Self::Lpf,
+            _ => Self::Bell,
+        }
     }
 }
 
@@ -1139,6 +1162,95 @@ impl CompStyle {
 
     pub fn from_index(index: usize) -> Self {
         Self::ALL.get(index).copied().unwrap_or(Self::Clean)
+    }
+
+    #[inline]
+    pub fn knee_bonus_db(self) -> f32 {
+        match self {
+            Self::Clean => 0.0,
+            Self::Classic => 2.0,
+            Self::Opto => 6.0,
+            Self::Vocal => 8.0,
+            Self::Mastering => 4.0,
+            Self::Bus => 3.0,
+            Self::Punch => 0.0,
+            Self::Pumping => 0.0,
+        }
+    }
+}
+
+impl CompressorSettings {
+    /// Applies the selected Pro-C 2 `Style` voicing (Attack, Release, Knee, Auto-Release,
+    /// Detector) while preserving the user's Threshold, Ratio, Range, Makeup, Mix, and Sidechain.
+    pub fn apply_style_voicing(&mut self, style: CompStyle) {
+        self.style = style;
+        match style {
+            CompStyle::Clean => {
+                self.knee_db = 6.0;
+                self.attack_ms = 12.0;
+                self.hold_ms = 0.0;
+                self.release_ms = 150.0;
+                self.auto_release = false;
+                self.detector = DynamicsDetectorMode::Rms;
+            }
+            CompStyle::Classic => {
+                self.knee_db = 8.0;
+                self.attack_ms = 8.0;
+                self.hold_ms = 0.0;
+                self.release_ms = 120.0;
+                self.auto_release = false;
+                self.detector = DynamicsDetectorMode::Rms;
+            }
+            CompStyle::Opto => {
+                self.knee_db = 12.0;
+                self.attack_ms = 22.0;
+                self.hold_ms = 10.0;
+                self.release_ms = 320.0;
+                self.auto_release = true;
+                self.detector = DynamicsDetectorMode::Rms;
+            }
+            CompStyle::Vocal => {
+                self.knee_db = 10.0;
+                self.attack_ms = 4.0;
+                self.hold_ms = 0.0;
+                self.release_ms = 110.0;
+                self.auto_release = true;
+                self.detector = DynamicsDetectorMode::Rms;
+            }
+            CompStyle::Mastering => {
+                self.knee_db = 14.0;
+                self.attack_ms = 28.0;
+                self.hold_ms = 0.0;
+                self.release_ms = 220.0;
+                self.auto_release = true;
+                self.detector = DynamicsDetectorMode::Rms;
+            }
+            CompStyle::Bus => {
+                self.knee_db = 6.0;
+                self.attack_ms = 18.0;
+                self.hold_ms = 0.0;
+                self.release_ms = 140.0;
+                self.auto_release = true;
+                self.detector = DynamicsDetectorMode::Rms;
+            }
+            CompStyle::Punch => {
+                self.knee_db = 2.0;
+                self.attack_ms = 1.5;
+                self.hold_ms = 15.0;
+                self.release_ms = 75.0;
+                self.auto_release = false;
+                self.detector = DynamicsDetectorMode::Peak;
+            }
+            CompStyle::Pumping => {
+                self.knee_db = 1.0;
+                self.attack_ms = 0.8;
+                self.hold_ms = 0.0;
+                self.release_ms = 45.0;
+                self.auto_release = false;
+                self.detector = DynamicsDetectorMode::Peak;
+            }
+        }
+        self.normalize();
     }
 }
 
@@ -1764,12 +1876,398 @@ impl DelaySettings {
     }
 }
 
+pub const MIN_REVERB_DECAY_SECS: f32 = 0.05;
+pub const MAX_REVERB_DECAY_SECS: f32 = 25.0;
+pub const MAX_REVERB_PRE_DELAY_MS: f32 = 500.0;
+pub const MAX_REVERB_DECAY_NODES: usize = 16;
+pub const MAX_REVERB_POST_EQ_BANDS: usize = 16;
+pub const MIN_DECAY_NODE_Q: f32 = 0.25;
+pub const MAX_DECAY_NODE_Q: f32 = 8.0;
+
+fn default_decay_node_q() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReverbDecayNode {
+    pub id: u64,
+    #[serde(default)]
+    pub filter_type: EqFilterType,
+    pub freq_hz: f32,
+    /// RT60 multiplier in `0.25..=4.0` (>1.0 = longer decay, <1.0 = faster damping).
+    pub rate: f32,
+    #[serde(default = "default_decay_node_q")]
+    pub q: f32,
+    pub enabled: bool,
+}
+
+impl Default for ReverbDecayNode {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            filter_type: EqFilterType::Bell,
+            freq_hz: 1_000.0,
+            rate: 1.0,
+            q: 1.0,
+            enabled: true,
+        }
+    }
+}
+
+impl ReverbDecayNode {
+    pub fn new(id: u64, freq_hz: f32, rate: f32) -> Self {
+        Self::with_filter(id, EqFilterType::Bell, freq_hz, rate, 1.0)
+    }
+
+    pub fn with_filter(
+        id: u64,
+        filter_type: EqFilterType,
+        freq_hz: f32,
+        rate: f32,
+        q: f32,
+    ) -> Self {
+        Self {
+            id,
+            filter_type,
+            freq_hz: if freq_hz.is_finite() {
+                freq_hz.clamp(20.0, 20_000.0)
+            } else {
+                1_000.0
+            },
+            rate: if rate.is_finite() && filter_type.uses_gain() {
+                rate.clamp(0.25, 4.0)
+            } else {
+                1.0
+            },
+            q: if q.is_finite() {
+                q.clamp(MIN_DECAY_NODE_Q, MAX_DECAY_NODE_Q)
+            } else {
+                1.0
+            },
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReverbSettings {
+    pub space: f32,
+    pub decay_secs: f32,
+    pub brightness: f32,
+    pub character: f32,
+    pub distance: f32,
+    pub pre_delay_ms: f32,
+    pub stereo_width: f32,
+    pub ducking_amount: f32,
+    pub ducking_attack_ms: f32,
+    pub ducking_release_ms: f32,
+    pub auto_gate_enabled: bool,
+    pub auto_gate_threshold_db: f32,
+    pub auto_gate_release_ms: f32,
+    pub freeze: bool,
+    pub decay_nodes: Vec<ReverbDecayNode>,
+    pub post_eq: ParametricEqSettings,
+    pub channel_participation: Vec<f32>,
+    pub dry_db: f32,
+    pub wet_db: f32,
+    pub mix: f32,
+}
+
+impl ReverbSettings {
+    pub fn next_decay_node_id(&self) -> u64 {
+        self.decay_nodes
+            .iter()
+            .map(|n| n.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    pub fn can_decay_node_be_hpf(&self, index: usize) -> bool {
+        !self.decay_nodes.is_empty() && index == 0
+    }
+
+    pub fn can_decay_node_be_lpf(&self, index: usize) -> bool {
+        !self.decay_nodes.is_empty() && index + 1 == self.decay_nodes.len()
+    }
+
+    pub fn default_for_fx_return() -> Self {
+        Self {
+            dry_db: -60.0,
+            wet_db: 0.0,
+            mix: 1.0,
+            ..Self::default()
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        self.space = if self.space.is_finite() {
+            self.space.clamp(0.0, 1.0)
+        } else {
+            0.55
+        };
+        self.decay_secs = if self.decay_secs.is_finite() {
+            self.decay_secs
+                .clamp(MIN_REVERB_DECAY_SECS, MAX_REVERB_DECAY_SECS)
+        } else {
+            2.2
+        };
+        self.brightness = if self.brightness.is_finite() {
+            self.brightness.clamp(-1.0, 1.0)
+        } else {
+            0.1
+        };
+        self.character = if self.character.is_finite() {
+            self.character.clamp(0.0, 1.0)
+        } else {
+            0.45
+        };
+        self.distance = if self.distance.is_finite() {
+            self.distance.clamp(0.0, 1.0)
+        } else {
+            0.55
+        };
+        self.pre_delay_ms = if self.pre_delay_ms.is_finite() {
+            self.pre_delay_ms.clamp(0.0, MAX_REVERB_PRE_DELAY_MS)
+        } else {
+            18.0
+        };
+        self.stereo_width = if self.stereo_width.is_finite() {
+            self.stereo_width.clamp(0.0, 1.5)
+        } else {
+            1.0
+        };
+        self.ducking_amount = if self.ducking_amount.is_finite() {
+            self.ducking_amount.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.ducking_attack_ms = if self.ducking_attack_ms.is_finite() {
+            self.ducking_attack_ms.clamp(1.0, 100.0)
+        } else {
+            12.0
+        };
+        self.ducking_release_ms = if self.ducking_release_ms.is_finite() {
+            self.ducking_release_ms.clamp(20.0, 1_500.0)
+        } else {
+            250.0
+        };
+        self.auto_gate_threshold_db = if self.auto_gate_threshold_db.is_finite() {
+            self.auto_gate_threshold_db.clamp(-80.0, -18.0)
+        } else {
+            -54.0
+        };
+        self.auto_gate_release_ms = if self.auto_gate_release_ms.is_finite() {
+            self.auto_gate_release_ms.clamp(30.0, 1_500.0)
+        } else {
+            220.0
+        };
+
+        if self.decay_nodes.len() > MAX_REVERB_DECAY_NODES {
+            self.decay_nodes.truncate(MAX_REVERB_DECAY_NODES);
+        }
+        let mut next_node_id = self
+            .decay_nodes
+            .iter()
+            .map(|n| n.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut seen_node_ids = Vec::with_capacity(self.decay_nodes.len());
+        for node in &mut self.decay_nodes {
+            if node.id == 0 || seen_node_ids.contains(&node.id) {
+                node.id = next_node_id;
+                next_node_id = next_node_id.saturating_add(1);
+            }
+            seen_node_ids.push(node.id);
+            node.freq_hz = if node.freq_hz.is_finite() {
+                node.freq_hz.clamp(20.0, 20_000.0)
+            } else {
+                1_000.0
+            };
+            node.rate = if node.rate.is_finite() && node.filter_type.uses_gain() {
+                node.rate.clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            node.q = if node.q.is_finite() {
+                node.q.clamp(MIN_DECAY_NODE_Q, MAX_DECAY_NODE_Q)
+            } else {
+                1.0
+            };
+        }
+        self.decay_nodes.sort_by(|a, b| {
+            a.freq_hz
+                .total_cmp(&b.freq_hz)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let node_count = self.decay_nodes.len();
+        if node_count >= 2 {
+            for (index, node) in self.decay_nodes.iter_mut().enumerate() {
+                if (node.filter_type == EqFilterType::Hpf && index != 0)
+                    || (node.filter_type == EqFilterType::Lpf && index + 1 != node_count)
+                {
+                    node.filter_type = EqFilterType::Bell;
+                }
+                if !node.filter_type.uses_gain() {
+                    node.rate = 1.0;
+                }
+            }
+        } else if let Some(only) = self.decay_nodes.first_mut() {
+            if !only.filter_type.uses_gain() {
+                only.rate = 1.0;
+            }
+        }
+
+        if self.post_eq.bands.len() > MAX_REVERB_POST_EQ_BANDS {
+            self.post_eq.bands.truncate(MAX_REVERB_POST_EQ_BANDS);
+        }
+        self.post_eq.invert_polarity = false;
+        self.post_eq.normalize();
+
+        if self.channel_participation.len() > MAX_SPATIAL_PARTICIPATION_CHANNELS {
+            self.channel_participation
+                .truncate(MAX_SPATIAL_PARTICIPATION_CHANNELS);
+        }
+        for p in &mut self.channel_participation {
+            *p = if p.is_finite() {
+                p.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+        }
+        self.dry_db = if self.dry_db.is_finite() {
+            self.dry_db.clamp(-60.0, 12.0)
+        } else {
+            0.0
+        };
+        self.wet_db = if self.wet_db.is_finite() {
+            self.wet_db.clamp(-60.0, 12.0)
+        } else {
+            -3.0
+        };
+        self.mix = if self.mix.is_finite() {
+            self.mix.clamp(0.0, 1.0)
+        } else {
+            0.30
+        };
+    }
+
+    #[inline]
+    pub fn channel_weight(&self, channel_index: usize) -> f32 {
+        self.channel_participation
+            .get(channel_index)
+            .copied()
+            .map(|v| {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            })
+            .unwrap_or(1.0)
+    }
+
+    /// Evaluates effective RT60 decay multiplier (`0.15..=4.5`) from an arbitrary node slice and brightness tilt without heap allocations.
+    pub fn evaluate_decay_multiplier(
+        nodes: &[ReverbDecayNode],
+        brightness: f32,
+        freq_hz: f32,
+    ) -> f32 {
+        let f = freq_hz.clamp(20.0, 20_000.0);
+        let log_f = f.log2();
+        let mut log2_sum = 0.0_f32;
+        for node in nodes.iter().take(MAX_REVERB_DECAY_NODES) {
+            if !node.enabled {
+                continue;
+            }
+            let nf = node.freq_hz.clamp(20.0, 20_000.0);
+            let d = log_f - nf.log2();
+            let q = node.q.clamp(MIN_DECAY_NODE_Q, MAX_DECAY_NODE_Q);
+            let log2_rate = node.rate.clamp(0.25, 4.0).log2();
+            let delta = match node.filter_type {
+                EqFilterType::Bell => {
+                    let width_oct = (1.5 / q).clamp(0.18, 4.5);
+                    log2_rate * (-0.5 * (d / width_oct).powi(2)).exp()
+                }
+                EqFilterType::LowShelf => {
+                    let slope = (2.2 * q.sqrt()).clamp(1.0, 7.0);
+                    let w = 1.0 / (1.0 + (d * slope).exp());
+                    log2_rate * w
+                }
+                EqFilterType::HighShelf => {
+                    let slope = (2.2 * q.sqrt()).clamp(1.0, 7.0);
+                    let w = 1.0 / (1.0 + (-d * slope).exp());
+                    log2_rate * w
+                }
+                EqFilterType::Hpf => {
+                    let slope = (2.0 * q.sqrt()).clamp(1.2, 6.0);
+                    let w = 1.0 / (1.0 + ((d + 0.25) * slope).exp());
+                    -2.74 * w
+                }
+                EqFilterType::Lpf => {
+                    let slope = (2.0 * q.sqrt()).clamp(1.2, 6.0);
+                    let w = 1.0 / (1.0 + ((-d + 0.25) * slope).exp());
+                    -2.74 * w
+                }
+            };
+            log2_sum += delta;
+        }
+        let node_mul = log2_sum.clamp(-2.8, 2.2).exp2();
+
+        // Brightness tilt around 1 kHz: positive brightens (longer highs, tighter lows).
+        let norm_pos = ((f / 1_000.0).log2() / 4.321928).clamp(-1.0, 1.0);
+        let tilt = (brightness.clamp(-1.0, 1.0) * norm_pos * 0.55).exp2();
+        (node_mul * tilt).clamp(0.15, 4.5)
+    }
+
+    /// Evaluates effective RT60 decay multiplier (`0.15..=4.5` with brightness tilt) at `freq_hz`.
+    pub fn decay_multiplier_at(&self, freq_hz: f32) -> f32 {
+        Self::evaluate_decay_multiplier(&self.decay_nodes, self.brightness, freq_hz)
+    }
+
+    pub fn post_eq_magnitude_db_at(&self, freq_hz: f32, sample_rate_hz: f64) -> f32 {
+        self.post_eq
+            .magnitude_db_at(sample_rate_hz, f64::from(freq_hz))
+    }
+}
+
+impl Default for ReverbSettings {
+    fn default() -> Self {
+        Self {
+            space: 0.55,
+            decay_secs: 2.2,
+            brightness: 0.1,
+            character: 0.45,
+            distance: 0.55,
+            pre_delay_ms: 18.0,
+            stereo_width: 1.0,
+            ducking_amount: 0.0,
+            ducking_attack_ms: 12.0,
+            ducking_release_ms: 250.0,
+            auto_gate_enabled: false,
+            auto_gate_threshold_db: -54.0,
+            auto_gate_release_ms: 220.0,
+            freeze: false,
+            decay_nodes: Vec::new(),
+            post_eq: ParametricEqSettings::default(),
+            channel_participation: Vec::new(),
+            dry_db: 0.0,
+            wet_db: -3.0,
+            mix: 0.30,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CueInsertEffect {
     ParametricEq(ParametricEqSettings),
     Compressor(CompressorSettings),
     Limiter(LimiterSettings),
     Delay(DelaySettings),
+    Reverb(ReverbSettings),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1787,6 +2285,7 @@ impl CueInsertSlot {
             CueInsertEffect::Compressor(_) => "Compressor",
             CueInsertEffect::Limiter(_) => "Limiter",
             CueInsertEffect::Delay(_) => "Delay",
+            CueInsertEffect::Reverb(_) => "Reverb",
         }
     }
 }
