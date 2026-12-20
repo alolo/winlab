@@ -64,6 +64,11 @@ fn main() {
         println!("cargo:rerun-if-changed=assets/icons/{icon}");
     }
     println!("cargo:rerun-if-env-changed=RC");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION_MAJOR");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION_MINOR");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION_PATCH");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION_PRE");
 
     if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() != Some("windows") {
         return;
@@ -72,6 +77,37 @@ fn main() {
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    let version_major: u16 = env::var("CARGO_PKG_VERSION_MAJOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let version_minor: u16 = env::var("CARGO_PKG_VERSION_MINOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let version_patch: u16 = env::var("CARGO_PKG_VERSION_PATCH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let product_version = env::var("CARGO_PKG_VERSION")
+        .unwrap_or_else(|_| format!("{version_major}.{version_minor}.{version_patch}"));
+    let file_version = format!("{version_major}.{version_minor}.{version_patch}.0");
+    let version_header = out_dir.join("tasq_version.rc");
+    let version_contents = format!(
+        "#define TASQ_VER_MAJOR {version_major}\n\
+         #define TASQ_VER_MINOR {version_minor}\n\
+         #define TASQ_VER_PATCH {version_patch}\n\
+         #define TASQ_VER_BUILD 0\n\
+         #define TASQ_FILE_VERSION_STR \"{file_version}\"\n\
+         #define TASQ_PRODUCT_VERSION_STR \"{product_version}\"\n"
+    );
+    std::fs::write(&version_header, version_contents).unwrap_or_else(|error| {
+        panic!(
+            "Could not write generated version resource header '{}': {error}",
+            version_header.display()
+        )
+    });
+
     let resource_file = out_dir.join("TaSQ.res");
     let compiler = find_resource_compiler().unwrap_or_else(|| {
         panic!(
@@ -82,6 +118,10 @@ fn main() {
     let status = Command::new(&compiler)
         .current_dir(&manifest_dir)
         .arg("/nologo")
+        .arg("/c")
+        .arg("65001")
+        .arg("/i")
+        .arg(&out_dir)
         .arg(format!("/fo{}", resource_file.display()))
         .arg("assets/TaSQ.rc")
         .status()

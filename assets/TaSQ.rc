@@ -1,2 +1,32 @@
+#include "tasq_version.rc"
+
 #define IDI_ICON1 101
 IDI_ICON1 ICON "assets/TaSQ_multi.ico"
+
+1 VERSIONINFO
+FILEVERSION TASQ_VER_MAJOR,TASQ_VER_MINOR,TASQ_VER_PATCH,TASQ_VER_BUILD
+PRODUCTVERSION TASQ_VER_MAJOR,TASQ_VER_MINOR,TASQ_VER_PATCH,TASQ_VER_BUILD
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Alo Production\0"
+            VALUE "FileDescription", "Theatre Show Cue\0"
+            VALUE "FileVersion", TASQ_FILE_VERSION_STR
+            VALUE "InternalName", "TaSQ\0"
+            VALUE "OriginalFilename", "TaSQ.exe\0"
+            VALUE "ProductName", "Theatre Show Cue\0"
+            VALUE "ProductVersion", TASQ_PRODUCT_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

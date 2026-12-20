@@ -533,91 +533,28 @@ fn apply_slot_replace_context_menu(
     changed
 }
 
-fn insert_slot_summary(slot: &CueInsertSlot, compact: bool) -> String {
+fn fx_return_compact_slot_label(slot: &CueInsertSlot) -> String {
     match &slot.effect {
         CueInsertEffect::ParametricEq(eq) => {
             let active_bands = eq.bands.iter().filter(|b| b.enabled).count();
-            let mut parts = if compact {
-                format!("EQ ({active_bands})")
-            } else {
-                format!("{} ({active_bands})", slot.label())
-            };
+            let mut label = format!("EQ ({active_bands})");
             if eq.invert_polarity {
-                parts.push_str(" Ø");
+                label.push_str(" Ø");
             }
-            if !compact && slot.bypass {
-                parts.push_str(" [BYPASS]");
-            }
-            parts
+            label
         }
-        CueInsertEffect::Compressor(comp) => {
-            let mut parts = if compact {
-                format!("Comp {:.1}:1", comp.ratio)
-            } else {
-                format!(
-                    "Compressor ({:.0} dB · {:.1}:1)",
-                    comp.threshold_db, comp.ratio
-                )
-            };
-            if !compact && slot.bypass {
-                parts.push_str(" [BYPASS]");
-            }
-            parts
-        }
-        CueInsertEffect::Limiter(lim) => {
-            let mut parts = if compact {
-                format!("Lim {:.1}", lim.ceiling_db)
-            } else {
-                format!("Limiter ({:.1} dB)", lim.ceiling_db)
-            };
-            if !compact && slot.bypass {
-                parts.push_str(" [BYPASS]");
-            }
-            parts
-        }
-        CueInsertEffect::Delay(delay) => {
-            let mut parts = if compact {
-                match delay.time_mode {
-                    crate::cue::DelayTimeMode::Ms => format!("Dly {:.0}ms", delay.delay_ms),
-                    crate::cue::DelayTimeMode::BpmSync => {
-                        format!("Dly {}", delay.division.label())
-                    }
-                }
-            } else {
-                match delay.time_mode {
-                    crate::cue::DelayTimeMode::Ms => format!(
-                        "Delay ({:.0}ms · {:.0}%)",
-                        delay.delay_ms,
-                        delay.feedback * 100.0
-                    ),
-                    crate::cue::DelayTimeMode::BpmSync => format!(
-                        "Delay ({} · {:.0}%)",
-                        delay.division.label(),
-                        delay.feedback * 100.0
-                    ),
-                }
-            };
-            if !compact && slot.bypass {
-                parts.push_str(" [BYPASS]");
-            }
-            parts
-        }
+        CueInsertEffect::Compressor(comp) => format!("Comp {:.1}:1", comp.ratio),
+        CueInsertEffect::Limiter(lim) => format!("Lim {:.1}", lim.ceiling_db),
+        CueInsertEffect::Delay(delay) => match delay.time_mode {
+            crate::cue::DelayTimeMode::Ms => format!("Dly {:.0}ms", delay.delay_ms),
+            crate::cue::DelayTimeMode::BpmSync => format!("Dly {}", delay.division.label()),
+        },
         CueInsertEffect::Reverb(rev) => {
-            let mut parts = if compact {
-                if rev.freeze {
-                    "Rev FRZ".to_string()
-                } else {
-                    format!("Rev {:.1}s", rev.decay_secs)
-                }
-            } else if rev.freeze {
-                "Reverb (Freeze)".to_string()
+            if rev.freeze {
+                "Rev FRZ".to_string()
             } else {
-                format!("Reverb ({:.1}s · {:.0}%)", rev.decay_secs, rev.mix * 100.0)
-            };
-            if !compact && slot.bypass {
-                parts.push_str(" [BYPASS]");
+                format!("Rev {:.1}s", rev.decay_secs)
             }
-            parts
         }
     }
 }
@@ -685,7 +622,7 @@ pub fn show_fx_return_insert_slots_compact(
                             changed = true;
                         }
 
-                        let summary = insert_slot_summary(slot, true);
+                        let summary = fx_return_compact_slot_label(slot);
                         let effect_btn = egui::Button::new(
                             egui::RichText::new(summary).small().color(if slot.bypass {
                                 Theme::text_dim()
@@ -738,6 +675,58 @@ pub fn show_fx_return_insert_slots_compact(
     changed
 }
 
+fn estimate_insert_slot_card_width(ui: &egui::Ui, label: &str) -> f32 {
+    let small_font = egui::TextStyle::Small.resolve(ui.style());
+    let body_font = egui::TextStyle::Button.resolve(ui.style());
+    let (off_w, label_w, x_w) = ui.fonts(|fonts| {
+        let off_w = fonts
+            .layout_no_wrap("OFF".to_owned(), small_font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        let label_w = fonts
+            .layout_no_wrap(label.to_owned(), body_font, Color32::WHITE)
+            .size()
+            .x;
+        let x_w = fonts
+            .layout_no_wrap("X".to_owned(), small_font, Color32::WHITE)
+            .size()
+            .x;
+        (off_w, label_w, x_w)
+    });
+    let btn_pad_x = ui.spacing().button_padding.x;
+    let item_gap = ui.spacing().item_spacing.x;
+    18.0 + (12.0 + off_w) + (2.0 * btn_pad_x + label_w) + (2.0 * btn_pad_x + x_w) + 2.0 * item_gap
+}
+
+fn render_insert_add_button(
+    ui: &mut egui::Ui,
+    inserts: &mut Vec<CueInsertSlot>,
+    owner_template: EqWindowTarget,
+    state: &mut CueInsertUiState,
+) -> (bool, f32) {
+    let mut changed = false;
+    let add_menu = ui
+        .scope(|ui| {
+            ui.style_mut().spacing.button_padding = Vec2::new(12.0, 4.0);
+            ui.menu_button(
+                egui::RichText::new("+")
+                    .size(20.0_f32)
+                    .strong()
+                    .color(Theme::text()),
+                |ui| {
+                    ui.set_min_width(180.0);
+                    changed |= show_add_effect_menu_items(ui, inserts, owner_template, state);
+                },
+            )
+        })
+        .inner;
+    let width = add_menu.response.rect.width();
+    add_menu
+        .response
+        .on_hover_text("Add effect to Insert chain");
+    (changed, width)
+}
+
 pub fn show_insert_slots_strip(
     ui: &mut egui::Ui,
     inserts: &mut Vec<CueInsertSlot>,
@@ -753,153 +742,227 @@ pub fn show_insert_slots_strip(
     };
 
     const CHAIN_ROW_HEIGHT: f32 = 40.0;
-    egui::ScrollArea::horizontal()
+    const ITEM_GAP_X: f32 = 6.0;
+    const ROW_GAP_Y: f32 = 4.0;
+    let avail_width = ui.available_width().max(1.0);
+    let arrow_font = egui::TextStyle::Monospace.resolve(ui.style());
+    let arrow_w = ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap("->".to_owned(), arrow_font, Color32::WHITE)
+            .size()
+            .x
+    });
+    let width_cache_id = egui::Id::new(("insert_chain_width_cache", owner_salt));
+    let cached_widths = ui.ctx().data(|d| {
+        d.get_temp::<(std::collections::HashMap<(u64, &'static str), f32>, f32)>(width_cache_id)
+    });
+    let (mut slot_width_cache, cached_add_w) = cached_widths.unwrap_or_default();
+    let add_btn_w = if cached_add_w > 1.0 {
+        cached_add_w
+    } else {
+        44.0
+    };
+
+    // Pack slot cards (together with any trailing "->") into flat aligned rows so
+    // overflowing chains wrap cleanly instead of stepping downward or clipping.
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut current_row: Vec<usize> = Vec::new();
+    let mut row_used = 0.0_f32;
+    for (idx, slot) in inserts.iter().enumerate() {
+        let label = slot.label();
+        let card_w = slot_width_cache
+            .get(&(slot.id, label))
+            .copied()
+            .unwrap_or_else(|| estimate_insert_slot_card_width(ui, label) + 4.0);
+        let has_arrow = idx + 1 < slot_count;
+        let item_w = card_w
+            + if has_arrow {
+                ITEM_GAP_X + arrow_w + ITEM_GAP_X
+            } else {
+                0.0
+            };
+        let prefix = if current_row.is_empty() {
+            0.0
+        } else {
+            ITEM_GAP_X
+        };
+        if !current_row.is_empty() && row_used + prefix + item_w > avail_width {
+            rows.push(std::mem::take(&mut current_row));
+            row_used = 0.0;
+        }
+        let gap = if current_row.is_empty() {
+            0.0
+        } else {
+            ITEM_GAP_X
+        };
+        current_row.push(idx);
+        row_used += gap + item_w;
+    }
+    let add_fits_last_row = if current_row.is_empty() {
+        true
+    } else {
+        row_used + ITEM_GAP_X + 4.0 + add_btn_w <= avail_width
+    };
+    if !current_row.is_empty() {
+        rows.push(current_row);
+    }
+
+    let mut measured_add_w = cached_add_w;
+    let is_fx_return = matches!(owner_template, EqWindowTarget::FxReturn { .. });
+
+    egui::ScrollArea::vertical()
         .id_salt(owner_salt)
         .auto_shrink([false, true])
         .min_scrolled_height(0.0)
         .show(ui, |ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width().max(1.0), CHAIN_ROW_HEIGHT),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_min_height(CHAIN_ROW_HEIGHT);
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for (idx, slot) in inserts.iter_mut().enumerate() {
-                        let target = owner_template.with_slot(slot.id);
-                        let is_open = state.open_eq_window == Some(target);
-                        let frame_stroke = if is_open {
-                            Stroke::new(1.5_f32, Theme::accent())
-                        } else {
-                            Stroke::new(1.0_f32, Theme::border())
-                        };
-                        let bg = if slot.bypass {
-                            Theme::bg_dark()
-                        } else {
-                            Theme::bg_panel()
-                        };
+            ui.spacing_mut().item_spacing.y = ROW_GAP_Y;
+            let row_width = ui.available_width().max(avail_width);
+            for (render_row_idx, row_indices) in rows.iter().enumerate() {
+                let put_add_here = add_fits_last_row && render_row_idx + 1 == rows.len();
 
-                        egui::Frame::new()
-                            .fill(bg)
-                            .stroke(frame_stroke)
-                            .corner_radius(6.0)
-                            .inner_margin(egui::Margin::symmetric(8, 5))
-                            .show(ui, |ui| {
-                                ui.with_layout(
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
-                                        let bypass_label = if slot.bypass { "OFF" } else { "ON" };
-                                        let bypass_color = if slot.bypass {
-                                            Theme::bg_dark()
-                                        } else {
-                                            Theme::accent()
-                                        };
-                                        let bypass_btn = egui::Button::new(
-                                            egui::RichText::new(bypass_label)
-                                                .small()
-                                                .strong()
-                                                .color(Theme::contrasting_text_color(bypass_color)),
-                                        )
-                                        .fill(bypass_color);
-                                        if ui
-                                            .add(bypass_btn)
-                                            .on_hover_text("Bypass this Insert slot")
-                                            .clicked()
-                                        {
-                                            slot.bypass = !slot.bypass;
-                                            changed = true;
-                                        }
+                ui.allocate_ui_with_layout(
+                    Vec2::new(row_width, CHAIN_ROW_HEIGHT),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_height(CHAIN_ROW_HEIGHT);
+                        ui.spacing_mut().item_spacing.x = ITEM_GAP_X;
+                        for &idx in row_indices {
+                            let slot = &mut inserts[idx];
+                            let target = owner_template.with_slot(slot.id);
+                            let is_open = state.open_eq_window == Some(target);
+                            let frame_stroke = if is_open {
+                                Stroke::new(1.5_f32, Theme::accent())
+                            } else {
+                                Stroke::new(1.0_f32, Theme::border())
+                            };
+                            let bg = if slot.bypass {
+                                Theme::bg_dark()
+                            } else {
+                                Theme::bg_panel()
+                            };
 
-                                        let summary = insert_slot_summary(slot, false);
-                                        let effect_btn = egui::Button::new(
-                                            egui::RichText::new(summary).color(if slot.bypass {
-                                                Theme::text_dim()
+                            let label = slot.label();
+                            let card_resp = egui::Frame::new()
+                                .fill(bg)
+                                .stroke(frame_stroke)
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+                                            let bypass_label =
+                                                if slot.bypass { "OFF" } else { "ON" };
+                                            let bypass_color = if slot.bypass {
+                                                Theme::bg_dark()
                                             } else {
-                                                Theme::text()
-                                            }),
-                                        )
-                                        .fill(if is_open {
-                                            Theme::bg_active()
-                                        } else {
-                                            Theme::button_bg()
-                                        });
-                                        let effect_resp = ui.add(effect_btn).on_hover_text(
-                                            "Click to open settings · Right-click to replace",
-                                        );
-                                        if effect_resp.clicked() {
-                                            state.open_eq_window = Some(target);
-                                            state.selected_band_id = match &slot.effect {
-                                                CueInsertEffect::ParametricEq(eq) => {
-                                                    eq.bands.first().map(|b| b.id)
-                                                }
-                                                CueInsertEffect::Compressor(_)
-                                                | CueInsertEffect::Limiter(_)
-                                                | CueInsertEffect::Delay(_)
-                                                | CueInsertEffect::Reverb(_) => None,
+                                                Theme::accent()
                                             };
-                                        }
-                                        changed |= apply_slot_replace_context_menu(
-                                            effect_resp,
-                                            slot,
-                                            target,
-                                            matches!(
-                                                owner_template,
-                                                EqWindowTarget::FxReturn { .. }
-                                            ),
-                                            state,
-                                        );
+                                            let bypass_btn = egui::Button::new(
+                                                egui::RichText::new(bypass_label)
+                                                    .small()
+                                                    .strong()
+                                                    .color(Theme::contrasting_text_color(
+                                                        bypass_color,
+                                                    )),
+                                            )
+                                            .fill(bypass_color);
+                                            if ui
+                                                .add(bypass_btn)
+                                                .on_hover_text("Bypass this Insert slot")
+                                                .clicked()
+                                            {
+                                                slot.bypass = !slot.bypass;
+                                                changed = true;
+                                            }
 
-                                        if ui
-                                            .small_button("X")
-                                            .on_hover_text("Remove Insert")
-                                            .clicked()
-                                        {
-                                            remove_slot_idx = Some(idx);
-                                        }
-                                    },
-                                );
-                            });
+                                            let effect_btn = egui::Button::new(
+                                                egui::RichText::new(label).color(if slot.bypass {
+                                                    Theme::text_dim()
+                                                } else {
+                                                    Theme::text()
+                                                }),
+                                            )
+                                            .fill(if is_open {
+                                                Theme::bg_active()
+                                            } else {
+                                                Theme::button_bg()
+                                            });
+                                            let effect_resp = ui.add(effect_btn).on_hover_text(
+                                                "Click to open settings · Right-click to replace",
+                                            );
+                                            if effect_resp.clicked() {
+                                                state.open_eq_window = Some(target);
+                                                state.selected_band_id = match &slot.effect {
+                                                    CueInsertEffect::ParametricEq(eq) => {
+                                                        eq.bands.first().map(|b| b.id)
+                                                    }
+                                                    CueInsertEffect::Compressor(_)
+                                                    | CueInsertEffect::Limiter(_)
+                                                    | CueInsertEffect::Delay(_)
+                                                    | CueInsertEffect::Reverb(_) => None,
+                                                };
+                                            }
+                                            changed |= apply_slot_replace_context_menu(
+                                                effect_resp,
+                                                slot,
+                                                target,
+                                                is_fx_return,
+                                                state,
+                                            );
 
-                        if idx + 1 < slot_count {
-                            ui.label(
-                                egui::RichText::new("->")
-                                    .monospace()
-                                    .strong()
-                                    .color(Theme::text_dim()),
-                            );
-                        }
-                    }
-
-                    if !inserts.is_empty() {
-                        ui.add_space(4.0);
-                    }
-
-                    let add_menu = ui
-                        .scope(|ui| {
-                            ui.style_mut().spacing.button_padding = Vec2::new(12.0, 4.0);
-                            ui.menu_button(
-                                egui::RichText::new("+")
-                                    .size(20.0_f32)
-                                    .strong()
-                                    .color(Theme::text()),
-                                |ui| {
-                                    ui.set_min_width(180.0);
-                                    changed |= show_add_effect_menu_items(
-                                        ui,
-                                        inserts,
-                                        owner_template,
-                                        state,
+                                            if ui
+                                                .small_button("X")
+                                                .on_hover_text("Remove Insert")
+                                                .clicked()
+                                            {
+                                                remove_slot_idx = Some(idx);
+                                            }
+                                        },
                                     );
-                                },
-                            )
-                        })
-                        .inner;
-                    add_menu
-                        .response
-                        .on_hover_text("Add effect to Insert chain");
-                },
-            );
+                                });
+                            slot_width_cache
+                                .insert((slot.id, label), card_resp.response.rect.width());
+
+                            if idx + 1 < slot_count {
+                                ui.label(
+                                    egui::RichText::new("->")
+                                        .monospace()
+                                        .strong()
+                                        .color(Theme::text_dim()),
+                                );
+                            }
+                        }
+
+                        if put_add_here {
+                            ui.add_space(4.0);
+                            let (add_changed, w) =
+                                render_insert_add_button(ui, inserts, owner_template, state);
+                            changed |= add_changed;
+                            measured_add_w = w;
+                        }
+                    },
+                );
+            }
+
+            if !add_fits_last_row || rows.is_empty() {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(row_width, CHAIN_ROW_HEIGHT),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_height(CHAIN_ROW_HEIGHT);
+                        let (add_changed, w) =
+                            render_insert_add_button(ui, inserts, owner_template, state);
+                        changed |= add_changed;
+                        measured_add_w = w;
+                    },
+                );
+            }
         });
+
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(width_cache_id, (slot_width_cache, measured_add_w)));
 
     if let Some(remove_idx) = remove_slot_idx {
         let removed = inserts.remove(remove_idx);
@@ -6206,6 +6269,96 @@ mod dynamics_window_stability_tests {
         assert!(
             panel_heights.last().copied().unwrap_or(0.0) <= 50.0,
             "Insert chain should stay on one flat 40px row without downward stepping: heights={panel_heights:?}"
+        );
+    }
+
+    #[test]
+    fn insert_chain_wraps_overflowing_effects_and_uses_plain_effect_names() {
+        let ctx = egui::Context::default();
+        let cue_id = Uuid::new_v4();
+        let mut inserts = vec![
+            CueInsertSlot {
+                id: 1,
+                bypass: true,
+                effect: CueInsertEffect::ParametricEq(ParametricEqSettings::default()),
+            },
+            CueInsertSlot {
+                id: 2,
+                bypass: true,
+                effect: CueInsertEffect::Compressor(CompressorSettings::default()),
+            },
+            CueInsertSlot {
+                id: 3,
+                bypass: false,
+                effect: CueInsertEffect::Limiter(LimiterSettings::default()),
+            },
+            CueInsertSlot {
+                id: 4,
+                bypass: true,
+                effect: CueInsertEffect::Delay(DelaySettings::default()),
+            },
+            CueInsertSlot {
+                id: 5,
+                bypass: false,
+                effect: CueInsertEffect::Reverb(ReverbSettings::default()),
+            },
+            CueInsertSlot {
+                id: 6,
+                bypass: false,
+                effect: CueInsertEffect::ParametricEq(ParametricEqSettings::default()),
+            },
+        ];
+        let mut ui_state = CueInsertUiState::default();
+        let mut wrapped_height = 0.0_f32;
+        let mut last_output = None;
+        for _ in 0..3 {
+            let full_output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(520.0, 400.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let resp = ui.vertical(|ui| {
+                            show_insert_slots_strip(
+                                ui,
+                                &mut inserts,
+                                EqWindowTarget::Cue { cue_id, slot_id: 0 },
+                                &mut ui_state,
+                            );
+                        });
+                        wrapped_height = resp.response.rect.height();
+                    });
+                },
+            );
+            last_output = Some(full_output);
+        }
+
+        assert!(
+            wrapped_height > 75.0,
+            "Overflowing Insert strip should wrap to multiple rows instead of staying on one clipped row: height={wrapped_height}"
+        );
+
+        let mut texts = Vec::new();
+        if let Some(output) = last_output {
+            for clipped in output.shapes {
+                if let egui::epaint::Shape::Text(text_shape) = clipped.shape {
+                    texts.push(text_shape.galley.job.text.clone());
+                }
+            }
+        }
+        for label in ["Parametric EQ", "Compressor", "Limiter", "Delay", "Reverb"] {
+            assert!(
+                texts.iter().any(|t| t == label),
+                "Expected plain effect label '{label}' in rendered texts: {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().all(|t| !t.contains("[BYPASS]")
+                && !t.contains(":1")
+                && !t.contains("dB)")
+                && !t.contains("ms ·")),
+            "Insert slot labels should omit parameter summaries and [BYPASS]: {texts:?}"
         );
     }
 }
