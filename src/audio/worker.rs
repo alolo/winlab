@@ -6,7 +6,9 @@
 //! audio is always decoded and rendered inside the worker process.
 
 use crate::audio::device_registry::AudioEndpoint;
-use crate::audio::dsp::dynamics::{DynamicsMeterSnapshot, DynamicsTelemetryTarget};
+use crate::audio::dsp::dynamics::{
+    DynamicsMeterSnapshot, DynamicsTelemetryTarget, SuppressorSpectrumData,
+};
 use crate::audio::dsp::rta::RtaSpectrumFrame;
 use crate::audio::engine::{AudioCommand, AudioEngine, AudioPlayRequest, PositionUpdate};
 use crate::audio::fx_bus::{CompiledSend, FxReturnMeterSnapshot, FxReturnRuntimeSpec};
@@ -30,7 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-pub(crate) const WORKER_PROTOCOL_VERSION: u32 = 16;
+pub(crate) const WORKER_PROTOCOL_VERSION: u32 = 17;
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const WORKER_FORCE_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -4703,6 +4705,10 @@ fn drain_worker_dynamics(
                         output_peak_db: prev.output_peak_db.max(snap.output_peak_db),
                         out_tp_db: prev.out_tp_db.max(snap.out_tp_db),
                         out_lufs_db: prev.out_lufs_db.max(snap.out_lufs_db),
+                        suppressor_spectrum: SuppressorSpectrumData::merge_max(
+                            prev.suppressor_spectrum,
+                            snap.suppressor_spectrum,
+                        ),
                     },
                 });
             }

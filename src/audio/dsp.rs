@@ -22,8 +22,16 @@ pub mod dynamics;
 pub mod parametric_eq;
 pub mod reverb;
 pub mod rta;
+pub mod suppressor;
 
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
+
+/// Upper bound for reported processor latency in frames.
+///
+/// Parallel buses use this to size their delay-compensation rings without
+/// allocating on the render path. The Resonance Suppressor's largest lookahead
+/// is 4095 frames (`Ultra` quality, 4096-point STFT).
+pub const MAX_DSP_LATENCY_FRAMES: usize = 4096;
 
 /// Audio format used by one prepared DSP chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +201,15 @@ pub trait DspProcessor: Send {
     fn has_tail(&self) -> bool {
         false
     }
+
+    /// Processing latency in frames introduced by this processor.
+    ///
+    /// Zero means sample-aligned passthrough. Serial cue insert chains may
+    /// report non-zero latency; parallel buses (FX Returns) must compensate it
+    /// so the dry signal and the processed copy stay phase-aligned.
+    fn latency_frames(&self) -> usize {
+        0
+    }
 }
 
 /// Rejection of a scalar parameter update.
@@ -355,6 +372,16 @@ impl DspChain {
         Ok(())
     }
 
+    /// Total latency of all non-bypassed processors in this serial chain.
+    #[inline]
+    pub fn latency_frames(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|node| !node.is_bypassed())
+            .map(|node| node.processor.latency_frames())
+            .sum()
+    }
+
     /// Index of the first non-bypassed spatial tail node (Delay / Reverb), if any.
     #[inline]
     pub fn first_tail_node_index(&self) -> Option<usize> {
@@ -439,6 +466,20 @@ mod tests {
             for sample in block.samples_mut() {
                 *sample *= self.factor;
             }
+        }
+    }
+
+    struct LatencyProcessor(usize);
+
+    impl DspProcessor for LatencyProcessor {
+        fn prepare(&mut self, _spec: DspProcessSpec) -> Result<(), DspPrepareError> {
+            Ok(())
+        }
+
+        fn process(&mut self, _block: &mut DspAudioBlock<'_>) {}
+
+        fn latency_frames(&self) -> usize {
+            self.0
         }
     }
 
@@ -550,6 +591,23 @@ mod tests {
         chain.process(&mut block).expect("matching block");
 
         assert_eq!(block.samples(), &[4.0, 6.0]);
+    }
+
+    #[test]
+    fn chain_reports_summed_latency_and_ignores_bypassed_nodes() {
+        let mut chain = DspChain::prepare(
+            spec(1, 8),
+            vec![
+                DspNode::new(LatencyProcessor(7)),
+                DspNode::with_bypass(LatencyProcessor(11), true),
+                DspNode::new(LatencyProcessor(5)),
+            ],
+        )
+        .expect("chain should prepare");
+
+        assert_eq!(chain.latency_frames(), 12);
+        assert!(chain.set_node_bypassed(0, true));
+        assert_eq!(chain.latency_frames(), 5);
     }
 
     #[test]

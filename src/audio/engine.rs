@@ -4,7 +4,9 @@ use crate::audio::device_registry::{
     AudioEndpoint, DeviceAvailability, DeviceRegistry, DeviceScanResult,
 };
 use crate::audio::dsp::control::{normalize_cue_inserts, CueInsertControl, DspRenderOwner};
-use crate::audio::dsp::dynamics::{DynamicsMeterSnapshot, DynamicsTelemetryTarget};
+use crate::audio::dsp::dynamics::{
+    DynamicsMeterSnapshot, DynamicsTelemetryTarget, SuppressorSpectrumData,
+};
 use crate::audio::dsp::rta::{RtaAnalyzer, RtaSpectrumFrame, RtaTap};
 use crate::audio::dsp::{DspAudioBlock, DspChain, DspFormat, DspProcessSpec};
 use crate::audio::fx_bus::{
@@ -10627,6 +10629,7 @@ fn audio_worker_loop(
                                     output_peak_db: reading.output_peak_db,
                                     out_tp_db: reading.out_tp_db,
                                     out_lufs_db: reading.out_lufs_db,
+                                    suppressor_spectrum: reading.suppressor_spectrum,
                                 });
                             }
                         }
@@ -10649,6 +10652,10 @@ fn audio_worker_loop(
                                             .max(snap.output_peak_db),
                                         out_tp_db: prev.out_tp_db.max(snap.out_tp_db),
                                         out_lufs_db: prev.out_lufs_db.max(snap.out_lufs_db),
+                                        suppressor_spectrum: SuppressorSpectrumData::merge_max(
+                                            prev.suppressor_spectrum,
+                                            snap.suppressor_spectrum,
+                                        ),
                                     },
                                 });
                             }
@@ -16620,6 +16627,139 @@ mod time_pitch_tests {
         assert!(
             ch0_tail_energy > 0.05 && ch2_tail_energy > 0.05 && ch3_tail_energy > 0.05,
             "Expected active multichannel reverb tail: ch0={ch0_tail_energy}, ch2={ch2_tail_energy}, ch3={ch3_tail_energy}"
+        );
+    }
+
+    #[test]
+    fn resonance_suppressor_matches_between_legacy_and_sparse_across_multichannel() {
+        use crate::audio::dsp::control::CueInsertControl;
+        use crate::audio::dsp::{DspFormat, DspProcessSpec};
+        use crate::audio::engine::sparse_runtime_control::SparseCueControlHandle;
+        use crate::audio::engine::sparse_runtime_renderer::{
+            SparseCueRenderResources, SparseEndpointOutputSetting, SparseSource,
+        };
+        use crate::cue::{ChannelRoute, CueInsertEffect, CueInsertSlot};
+        use parking_lot::RwLock;
+
+        let channels = 4usize;
+        let sample_rate = 48_000u32;
+        let mut sup = crate::cue::ResonanceSuppressorSettings {
+            mode: crate::cue::SuppressorMode::Hard,
+            quality: crate::cue::SuppressorQuality::LowLatency,
+            oversampling: crate::cue::LimOversampling::X2,
+            depth: 7.0,
+            sharpness: 6.0,
+            selectivity: 3.0,
+            attack_ms: 1.5,
+            release_ms: 50.0,
+            link_mode: crate::cue::SuppressorLinkMode::MidSide,
+            ms_balance: 0.25,
+            channel_participation: vec![1.0, 1.0, 0.0, 1.0],
+            ..crate::cue::ResonanceSuppressorSettings::default()
+        };
+        sup.normalize();
+        let inserts = vec![CueInsertSlot {
+            id: 1,
+            bypass: false,
+            effect: CueInsertEffect::ResonanceSuppressor(sup),
+        }];
+        let format = DspFormat::new(sample_rate, channels as u16).expect("valid format");
+        let spec = DspProcessSpec::new(format, 64).expect("valid dsp spec");
+
+        let total_frames = 4_096usize;
+        let mut input = vec![0.0_f32; total_frames * channels];
+        for f in 0..total_frames {
+            let t = f as f32 / sample_rate as f32;
+            let bed = 0.08 * (2.0 * std::f32::consts::PI * 350.0 * t).sin();
+            let spike = 0.5 * (2.0 * std::f32::consts::PI * 3_200.0 * t).sin();
+            input[f * channels] = bed + spike;
+            input[f * channels + 1] = bed + spike * 0.5;
+            input[f * channels + 2] = bed;
+            input[f * channels + 3] = bed + spike;
+        }
+
+        // Legacy render
+        let (leg_ctrl, leg_owner) = CueInsertControl::new(spec, inserts.clone());
+        let leg_src = rodio::buffer::SamplesBuffer::new(
+            std::num::NonZeroU16::new(channels as u16).unwrap(),
+            std::num::NonZeroU32::new(sample_rate).unwrap(),
+            input.clone(),
+        );
+        let mut leg_insert = CueGainAndInsertSource::new(
+            leg_src,
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            1.0,
+            format,
+            leg_owner,
+        );
+        let mut leg_out = Vec::with_capacity(input.len());
+        for _ in 0..input.len() {
+            leg_out.push(leg_insert.next().expect("legacy suppressor sample"));
+        }
+
+        // Sparse render
+        let (sp_ctrl, sp_owner) = CueInsertControl::new(spec, inserts);
+        let sp_handle = SparseCueControlHandle::new();
+        let routes = (0..channels)
+            .map(|ch| ChannelRoute {
+                output_channel: ch,
+                output_channels: vec![ch],
+                gain_db: 0.0,
+                active: true,
+                master_enabled: true,
+            })
+            .collect::<Vec<_>>();
+        let mut sp_res = SparseCueRenderResources::new_live_with_dsp(
+            channels,
+            channels,
+            Arc::new(RwLock::new(routes)),
+            Arc::new(RwLock::new(vec![0.0; channels])),
+            1.0,
+            sp_handle.render_control(),
+            sample_rate,
+            Some(sp_owner),
+        );
+        let mut sp_src: SparseSource = Box::new(rodio::buffer::SamplesBuffer::new(
+            std::num::NonZeroU16::new(channels as u16).unwrap(),
+            std::num::NonZeroU32::new(sample_rate).unwrap(),
+            input,
+        ));
+        let ep = vec![
+            SparseEndpointOutputSetting {
+                active: true,
+                gain_linear: 1.0,
+            };
+            channels
+        ];
+        let mut sp_out = Vec::with_capacity(leg_out.len());
+        let mut scratch = vec![0.0_f32; channels];
+        for _ in 0..total_frames {
+            scratch.fill(0.0);
+            sp_res.mix_next_frame_into(&mut sp_src, &mut scratch, &ep, 1.0);
+            sp_out.extend_from_slice(&scratch);
+        }
+
+        let mut max_diff = 0.0_f32;
+        for (a, b) in leg_out.iter().zip(sp_out.iter()) {
+            max_diff = max_diff.max((a - b).abs());
+        }
+        assert!(
+            max_diff < 1e-6,
+            "Legacy and Sparse Resonance Suppressor outputs diverged: max_diff={max_diff}"
+        );
+        assert!(
+            leg_ctrl
+                .take_dynamics_meter(1)
+                .and_then(|r| r.suppressor_spectrum)
+                .is_some(),
+            "Expected live suppressor FFT telemetry in Legacy pipeline"
+        );
+        assert!(
+            sp_ctrl
+                .take_dynamics_meter(1)
+                .and_then(|r| r.suppressor_spectrum)
+                .is_some(),
+            "Expected live suppressor FFT telemetry in Sparse pipeline"
         );
     }
 

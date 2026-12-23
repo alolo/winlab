@@ -61,7 +61,31 @@ pub enum DynamicsTelemetryTarget {
     FxReturn { bus_id: Uuid, slot_id: u64 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuppressorSpectrumData {
+    pub input_bins_db: Vec<f32>,
+    pub reduction_db: Vec<f32>,
+}
+
+impl SuppressorSpectrumData {
+    pub fn merge_max(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (None, None) => None,
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (Some(mut lhs), Some(rhs)) => {
+                for (l, r) in lhs.input_bins_db.iter_mut().zip(&rhs.input_bins_db) {
+                    *l = l.max(*r);
+                }
+                for (l, r) in lhs.reduction_db.iter_mut().zip(&rhs.reduction_db) {
+                    *l = l.max(*r);
+                }
+                Some(lhs)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DynamicsMeterSnapshot {
     pub target: DynamicsTelemetryTarget,
     pub gr_db: f32,
@@ -71,15 +95,18 @@ pub struct DynamicsMeterSnapshot {
     pub out_tp_db: f32,
     #[serde(default)]
     pub out_lufs_db: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressor_spectrum: Option<SuppressorSpectrumData>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct DynamicsMeterReading {
     pub gr_db: f32,
     pub input_peak_db: f32,
     pub output_peak_db: f32,
     pub out_tp_db: f32,
     pub out_lufs_db: f32,
+    pub suppressor_spectrum: Option<SuppressorSpectrumData>,
 }
 
 impl Default for DynamicsMeterReading {
@@ -90,6 +117,7 @@ impl Default for DynamicsMeterReading {
             output_peak_db: -60.0,
             out_tp_db: -60.0,
             out_lufs_db: -70.0,
+            suppressor_spectrum: None,
         }
     }
 }
@@ -204,6 +232,7 @@ impl DynamicsMeterAtomics {
             } else {
                 -70.0
             },
+            suppressor_spectrum: None,
         }
     }
 
@@ -236,7 +265,7 @@ fn linear_to_db_clamped(lin: f32) -> f32 {
 }
 
 #[inline]
-fn db_to_linear_f64(db: f64) -> f64 {
+pub(crate) fn db_to_linear_f64(db: f64) -> f64 {
     10.0_f64.powf(db / 20.0)
 }
 

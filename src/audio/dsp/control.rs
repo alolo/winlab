@@ -27,15 +27,15 @@ use super::delay::{
 };
 use super::dynamics::{
     CompressorProcessor, DynamicsMeterAtomics, DynamicsMeterReading, LimiterProcessor,
-    COMP_PARAM_ATTACK_MS, COMP_PARAM_AUTO_MAKEUP, COMP_PARAM_AUTO_RELEASE, COMP_PARAM_BYPASS,
-    COMP_PARAM_DETECTOR, COMP_PARAM_HOLD_MS, COMP_PARAM_KNEE_DB, COMP_PARAM_LINK,
-    COMP_PARAM_LOOKAHEAD_MS, COMP_PARAM_MAKEUP_DB, COMP_PARAM_MIX, COMP_PARAM_RANGE_DB,
-    COMP_PARAM_RATIO, COMP_PARAM_RELEASE_MS, COMP_PARAM_SC_AUDITION, COMP_PARAM_SC_HPF_ENABLED,
-    COMP_PARAM_SC_HPF_HZ, COMP_PARAM_SC_LPF_ENABLED, COMP_PARAM_SC_LPF_HZ, COMP_PARAM_STYLE,
-    COMP_PARAM_THRESHOLD_DB, LIM_PARAM_ATTACK_MS, LIM_PARAM_AUDITION_DELTA, LIM_PARAM_BYPASS,
-    LIM_PARAM_CEILING_DB, LIM_PARAM_INPUT_GAIN_DB, LIM_PARAM_LINK, LIM_PARAM_LOOKAHEAD_MS,
-    LIM_PARAM_OVERSAMPLING, LIM_PARAM_RELEASE_MS, LIM_PARAM_SOFT_CLIP, LIM_PARAM_STYLE,
-    LIM_PARAM_TRUE_PEAK,
+    SuppressorSpectrumData, COMP_PARAM_ATTACK_MS, COMP_PARAM_AUTO_MAKEUP, COMP_PARAM_AUTO_RELEASE,
+    COMP_PARAM_BYPASS, COMP_PARAM_DETECTOR, COMP_PARAM_HOLD_MS, COMP_PARAM_KNEE_DB,
+    COMP_PARAM_LINK, COMP_PARAM_LOOKAHEAD_MS, COMP_PARAM_MAKEUP_DB, COMP_PARAM_MIX,
+    COMP_PARAM_RANGE_DB, COMP_PARAM_RATIO, COMP_PARAM_RELEASE_MS, COMP_PARAM_SC_AUDITION,
+    COMP_PARAM_SC_HPF_ENABLED, COMP_PARAM_SC_HPF_HZ, COMP_PARAM_SC_LPF_ENABLED,
+    COMP_PARAM_SC_LPF_HZ, COMP_PARAM_STYLE, COMP_PARAM_THRESHOLD_DB, LIM_PARAM_ATTACK_MS,
+    LIM_PARAM_AUDITION_DELTA, LIM_PARAM_BYPASS, LIM_PARAM_CEILING_DB, LIM_PARAM_INPUT_GAIN_DB,
+    LIM_PARAM_LINK, LIM_PARAM_LOOKAHEAD_MS, LIM_PARAM_OVERSAMPLING, LIM_PARAM_RELEASE_MS,
+    LIM_PARAM_SOFT_CLIP, LIM_PARAM_STYLE, LIM_PARAM_TRUE_PEAK,
 };
 use super::parametric_eq::{
     eq_band_param_id, ParametricEqProcessor, EQ_BAND_FIELD_ENABLED, EQ_BAND_FIELD_FREQ_HZ,
@@ -54,6 +54,15 @@ use super::reverb::{
     REVERB_PARAM_SPACE, REVERB_PARAM_STEREO_WIDTH, REVERB_PARAM_WET_DB,
     REVERB_POST_EQ_FIELD_ENABLED, REVERB_POST_EQ_FIELD_FREQ, REVERB_POST_EQ_FIELD_GAIN,
     REVERB_POST_EQ_FIELD_Q, REVERB_POST_EQ_FIELD_TYPE, REVERB_POST_EQ_STRIDE,
+};
+use super::suppressor::{
+    ResonanceSuppressorProcessor, SuppressorSpectrumAtomics, SUP_BAND_FIELD_ENABLED,
+    SUP_BAND_FIELD_FREQ, SUP_BAND_FIELD_Q, SUP_BAND_FIELD_SENSITIVITY, SUP_BAND_FIELD_TYPE,
+    SUP_BAND_STRIDE, SUP_PARAM_ATTACK_MS, SUP_PARAM_BAND_BASE, SUP_PARAM_BAND_COUNT,
+    SUP_PARAM_BYPASS, SUP_PARAM_DELTA, SUP_PARAM_DEPTH, SUP_PARAM_LINK, SUP_PARAM_MIX,
+    SUP_PARAM_MODE, SUP_PARAM_MS_BALANCE, SUP_PARAM_OVERSAMPLING, SUP_PARAM_PARTICIPATION_BASE,
+    SUP_PARAM_QUALITY, SUP_PARAM_RELEASE_MS, SUP_PARAM_SELECTIVITY, SUP_PARAM_SHARPNESS,
+    SUP_PARAM_TRIM_DB,
 };
 use super::{DspAudioBlock, DspChain, DspNode, DspParameterError, DspProcessError, DspProcessSpec};
 use crate::cue::{
@@ -265,6 +274,12 @@ impl DspRenderOwner {
 
     pub fn has_active_chain(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// Latency of the currently installed render chain in frames (0 when empty).
+    #[inline]
+    pub fn active_chain_latency_frames(&self) -> usize {
+        self.active.as_ref().map_or(0, DspChain::latency_frames)
     }
 
     #[inline]
@@ -513,18 +528,22 @@ pub fn normalize_cue_inserts(inserts: &mut [CueInsertSlot]) {
             CueInsertEffect::Limiter(lim) => lim.normalize(),
             CueInsertEffect::Delay(delay) => delay.normalize(),
             CueInsertEffect::Reverb(reverb) => reverb.normalize(),
+            CueInsertEffect::ResonanceSuppressor(sup) => sup.normalize(),
         }
     }
 }
 
 type DynamicsMeterBindings = Vec<(u64, Arc<DynamicsMeterAtomics>)>;
+type SuppressorSpectrumBindings = Vec<(u64, Arc<SuppressorSpectrumAtomics>)>;
 
 fn build_cue_insert_chain(
     spec: DspProcessSpec,
     inserts: &[CueInsertSlot],
-) -> Result<(DspChain, DynamicsMeterBindings), super::DspChainBuildError> {
+) -> Result<(DspChain, DynamicsMeterBindings, SuppressorSpectrumBindings), super::DspChainBuildError>
+{
     let mut nodes = Vec::with_capacity(inserts.len());
     let mut meters = Vec::new();
+    let mut spectra = Vec::new();
     for slot in inserts {
         match &slot.effect {
             CueInsertEffect::ParametricEq(eq) => {
@@ -569,10 +588,22 @@ fn build_cue_insert_chain(
                     Some(meter),
                 )));
             }
+            CueInsertEffect::ResonanceSuppressor(sup) => {
+                let meter = Arc::new(DynamicsMeterAtomics::new());
+                let spectrum = Arc::new(SuppressorSpectrumAtomics::new());
+                meters.push((slot.id, meter.clone()));
+                spectra.push((slot.id, spectrum.clone()));
+                nodes.push(DspNode::new(ResonanceSuppressorProcessor::new(
+                    sup.clone(),
+                    slot.bypass,
+                    Some(meter),
+                    Some(spectrum),
+                )));
+            }
         }
     }
     let chain = DspChain::prepare(spec, nodes)?;
-    Ok((chain, meters))
+    Ok((chain, meters, spectra))
 }
 
 fn eq_topology_matches(a: &ParametricEqSettings, b: &ParametricEqSettings) -> bool {
@@ -595,6 +626,10 @@ fn inserts_topology_matches(a: &[CueInsertSlot], b: &[CueInsertSlot]) -> bool {
                     (CueInsertEffect::Limiter(_), CueInsertEffect::Limiter(_)) => true,
                     (CueInsertEffect::Delay(_), CueInsertEffect::Delay(_)) => true,
                     (CueInsertEffect::Reverb(_), CueInsertEffect::Reverb(_)) => true,
+                    (
+                        CueInsertEffect::ResonanceSuppressor(_),
+                        CueInsertEffect::ResonanceSuppressor(_),
+                    ) => true,
                     _ => false,
                 }
         })
@@ -613,6 +648,7 @@ pub struct CueInsertControl {
     generation: u64,
     installed: Vec<CueInsertSlot>,
     dynamics_meters: Vec<(u64, Arc<DynamicsMeterAtomics>)>,
+    suppressor_spectra: Vec<(u64, Arc<SuppressorSpectrumAtomics>)>,
     tail_control: CueTailControl,
 }
 
@@ -631,6 +667,7 @@ impl CueInsertControl {
             generation: 0,
             installed: Vec::new(),
             dynamics_meters: Vec::new(),
+            suppressor_spectra: Vec::new(),
             tail_control,
         };
         if !initial_inserts.is_empty() {
@@ -645,10 +682,24 @@ impl CueInsertControl {
     }
 
     pub fn take_dynamics_meter(&self, slot_id: u64) -> Option<DynamicsMeterReading> {
-        self.dynamics_meters
+        let mut reading = self
+            .dynamics_meters
             .iter()
             .find(|(id, _)| *id == slot_id)
-            .map(|(_, meter)| meter.take_reading())
+            .map(|(_, meter)| meter.take_reading())?;
+        if let Some((_, spec)) = self
+            .suppressor_spectra
+            .iter()
+            .find(|(id, _)| *id == slot_id)
+        {
+            reading.suppressor_spectrum =
+                spec.take_reading()
+                    .map(|(input_bins_db, reduction_db)| SuppressorSpectrumData {
+                        input_bins_db,
+                        reduction_db,
+                    });
+        }
+        Some(reading)
     }
 
     pub fn drain_receipts(&mut self) {
@@ -694,6 +745,7 @@ impl CueInsertControl {
                         CueInsertEffect::Limiter(_) => LIM_PARAM_BYPASS,
                         CueInsertEffect::Delay(_) => DELAY_PARAM_BYPASS,
                         CueInsertEffect::Reverb(_) => REVERB_PARAM_BYPASS,
+                        CueInsertEffect::ResonanceSuppressor(_) => SUP_PARAM_BYPASS,
                     };
                     Self::send_param_on(
                         port,
@@ -1423,6 +1475,199 @@ impl CueInsertControl {
                             }
                         }
                     }
+                    (
+                        CueInsertEffect::ResonanceSuppressor(os),
+                        CueInsertEffect::ResonanceSuppressor(ns),
+                    ) => {
+                        if os.mode != ns.mode {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                SUP_PARAM_MODE,
+                                ns.mode.to_index() as f32,
+                            );
+                        }
+                        if os.quality != ns.quality {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                SUP_PARAM_QUALITY,
+                                ns.quality.to_index() as f32,
+                            );
+                        }
+                        if os.oversampling != ns.oversampling {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                SUP_PARAM_OVERSAMPLING,
+                                ns.oversampling.to_index() as f32,
+                            );
+                        }
+                        if (os.depth - ns.depth).abs() > 1e-4 {
+                            Self::send_param_on(port, gen, node_index, SUP_PARAM_DEPTH, ns.depth);
+                        }
+                        if (os.sharpness - ns.sharpness).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                SUP_PARAM_SHARPNESS,
+                                ns.sharpness,
+                            );
+                        }
+                        if (os.selectivity - ns.selectivity).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                SUP_PARAM_SELECTIVITY,
+                                ns.selectivity,
+                            );
+                        }
+                        if (os.attack_ms - ns.attack_ms).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                SUP_PARAM_ATTACK_MS,
+                                ns.attack_ms,
+                            );
+                        }
+                        if (os.release_ms - ns.release_ms).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                SUP_PARAM_RELEASE_MS,
+                                ns.release_ms,
+                            );
+                        }
+                        if os.link_mode != ns.link_mode {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                SUP_PARAM_LINK,
+                                ns.link_mode.to_index() as f32,
+                            );
+                        }
+                        if (os.ms_balance - ns.ms_balance).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                SUP_PARAM_MS_BALANCE,
+                                ns.ms_balance,
+                            );
+                        }
+                        if os.delta != ns.delta {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                SUP_PARAM_DELTA,
+                                if ns.delta { 1.0 } else { 0.0 },
+                            );
+                        }
+                        if (os.trim_db - ns.trim_db).abs() > 1e-4 {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                SUP_PARAM_TRIM_DB,
+                                ns.trim_db,
+                            );
+                        }
+                        if (os.mix - ns.mix).abs() > 1e-4 {
+                            Self::send_param_on(port, gen, node_index, SUP_PARAM_MIX, ns.mix);
+                        }
+                        if os.bands.len() != ns.bands.len() {
+                            Self::send_param_on(
+                                port,
+                                gen,
+                                node_index,
+                                SUP_PARAM_BAND_COUNT,
+                                ns.bands.len().min(crate::cue::MAX_SUPPRESSOR_BANDS) as f32,
+                            );
+                        }
+                        for (idx, nband) in ns
+                            .bands
+                            .iter()
+                            .take(crate::cue::MAX_SUPPRESSOR_BANDS)
+                            .enumerate()
+                        {
+                            let base = SUP_PARAM_BAND_BASE + (idx as u32) * SUP_BAND_STRIDE;
+                            let oband = os.bands.get(idx);
+                            if oband.is_none_or(|o| o.enabled != nband.enabled) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + SUP_BAND_FIELD_ENABLED,
+                                    if nband.enabled { 1.0 } else { 0.0 },
+                                );
+                            }
+                            if oband.is_none_or(|o| o.filter_type != nband.filter_type) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + SUP_BAND_FIELD_TYPE,
+                                    nband.filter_type.to_index() as f32,
+                                );
+                            }
+                            if oband.is_none_or(|o| (o.freq_hz - nband.freq_hz).abs() > 1e-4) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + SUP_BAND_FIELD_FREQ,
+                                    nband.freq_hz,
+                                );
+                            }
+                            if oband.is_none_or(|o| {
+                                (o.sensitivity_db - nband.sensitivity_db).abs() > 1e-4
+                            }) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + SUP_BAND_FIELD_SENSITIVITY,
+                                    nband.sensitivity_db,
+                                );
+                            }
+                            if oband.is_none_or(|o| (o.q - nband.q).abs() > 1e-4) {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    base + SUP_BAND_FIELD_Q,
+                                    nband.q,
+                                );
+                            }
+                        }
+                        let ch_count = os
+                            .channel_participation
+                            .len()
+                            .max(ns.channel_participation.len())
+                            .min(crate::cue::MAX_SPATIAL_PARTICIPATION_CHANNELS);
+                        for ch in 0..ch_count {
+                            let ow = os.channel_weight(ch);
+                            let nw = ns.channel_weight(ch);
+                            if (ow - nw).abs() > 1e-4 {
+                                Self::send_param_on(
+                                    port,
+                                    gen,
+                                    node_index,
+                                    SUP_PARAM_PARTICIPATION_BASE + ch as u32,
+                                    nw,
+                                );
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1442,11 +1687,12 @@ impl CueInsertControl {
                 self.generation = next_gen;
                 self.installed = next_inserts;
                 self.dynamics_meters.clear();
+                self.suppressor_spectra.clear();
             }
             return;
         }
 
-        if let Ok((chain, meters)) = build_cue_insert_chain(self.spec, &next_inserts) {
+        if let Ok((chain, meters, spectra)) = build_cue_insert_chain(self.spec, &next_inserts) {
             let next_gen = self.generation.saturating_add(1);
             if self
                 .port
@@ -1459,6 +1705,7 @@ impl CueInsertControl {
                 self.generation = next_gen;
                 self.installed = next_inserts;
                 self.dynamics_meters = meters;
+                self.suppressor_spectra = spectra;
             }
         }
     }

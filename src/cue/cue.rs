@@ -2261,6 +2261,437 @@ impl Default for ReverbSettings {
     }
 }
 
+pub const MAX_SUPPRESSOR_BANDS: usize = 16;
+pub const MIN_SUPPRESSOR_BAND_Q: f32 = 0.25;
+pub const MAX_SUPPRESSOR_BAND_Q: f32 = 8.0;
+pub const MIN_SUPPRESSOR_SENSITIVITY_DB: f32 = -24.0;
+pub const MAX_SUPPRESSOR_SENSITIVITY_DB: f32 = 24.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SuppressorMode {
+    #[default]
+    Soft,
+    Hard,
+}
+
+impl SuppressorMode {
+    pub const ALL: [Self; 2] = [Self::Soft, Self::Hard];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Soft => "Soft",
+            Self::Hard => "Hard",
+        }
+    }
+
+    pub fn to_index(self) -> usize {
+        match self {
+            Self::Soft => 0,
+            Self::Hard => 1,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::Hard,
+            _ => Self::Soft,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SuppressorQuality {
+    LowLatency,
+    #[default]
+    Normal,
+    High,
+    Ultra,
+}
+
+impl SuppressorQuality {
+    pub const ALL: [Self; 4] = [Self::LowLatency, Self::Normal, Self::High, Self::Ultra];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LowLatency => "Low Latency",
+            Self::Normal => "Normal",
+            Self::High => "High",
+            Self::Ultra => "Ultra",
+        }
+    }
+
+    pub fn fft_size(self) -> usize {
+        match self {
+            Self::LowLatency => 512,
+            Self::Normal => 1024,
+            Self::High => 2048,
+            Self::Ultra => 4096,
+        }
+    }
+
+    pub fn to_index(self) -> usize {
+        match self {
+            Self::LowLatency => 0,
+            Self::Normal => 1,
+            Self::High => 2,
+            Self::Ultra => 3,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            0 => Self::LowLatency,
+            2 => Self::High,
+            3 => Self::Ultra,
+            _ => Self::Normal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SuppressorLinkMode {
+    #[default]
+    Linked,
+    MidSide,
+    PerChannel,
+}
+
+impl SuppressorLinkMode {
+    pub const ALL: [Self; 3] = [Self::Linked, Self::MidSide, Self::PerChannel];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Linked => "Linked",
+            Self::MidSide => "Mid/Side",
+            Self::PerChannel => "Per-Ch",
+        }
+    }
+
+    pub fn to_index(self) -> usize {
+        match self {
+            Self::Linked => 0,
+            Self::MidSide => 1,
+            Self::PerChannel => 2,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::MidSide,
+            2 => Self::PerChannel,
+            _ => Self::Linked,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SuppressorBand {
+    pub id: u64,
+    pub filter_type: EqFilterType,
+    pub freq_hz: f32,
+    pub sensitivity_db: f32,
+    pub q: f32,
+    pub enabled: bool,
+}
+
+impl Default for SuppressorBand {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            filter_type: EqFilterType::Bell,
+            freq_hz: 2_500.0,
+            sensitivity_db: 6.0,
+            q: 1.0,
+            enabled: true,
+        }
+    }
+}
+
+impl SuppressorBand {
+    pub fn new(
+        id: u64,
+        filter_type: EqFilterType,
+        freq_hz: f32,
+        sensitivity_db: f32,
+        q: f32,
+    ) -> Self {
+        Self {
+            id,
+            filter_type,
+            freq_hz: if freq_hz.is_finite() {
+                freq_hz.clamp(20.0, 20_000.0)
+            } else {
+                2_500.0
+            },
+            sensitivity_db: if sensitivity_db.is_finite() && filter_type.uses_gain() {
+                sensitivity_db.clamp(MIN_SUPPRESSOR_SENSITIVITY_DB, MAX_SUPPRESSOR_SENSITIVITY_DB)
+            } else {
+                0.0
+            },
+            q: if q.is_finite() {
+                q.clamp(MIN_SUPPRESSOR_BAND_Q, MAX_SUPPRESSOR_BAND_Q)
+            } else {
+                1.0
+            },
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResonanceSuppressorSettings {
+    pub mode: SuppressorMode,
+    pub quality: SuppressorQuality,
+    pub oversampling: LimOversampling,
+    pub depth: f32,
+    pub sharpness: f32,
+    pub selectivity: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub link_mode: SuppressorLinkMode,
+    pub ms_balance: f32,
+    pub delta: bool,
+    pub trim_db: f32,
+    pub mix: f32,
+    pub bands: Vec<SuppressorBand>,
+    pub channel_participation: Vec<f32>,
+}
+
+impl ResonanceSuppressorSettings {
+    pub fn next_band_id(&self) -> u64 {
+        self.bands
+            .iter()
+            .map(|b| b.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    pub fn can_band_be_hpf(&self, index: usize) -> bool {
+        !self.bands.is_empty() && index == 0
+    }
+
+    pub fn can_band_be_lpf(&self, index: usize) -> bool {
+        !self.bands.is_empty() && index + 1 == self.bands.len()
+    }
+
+    #[inline]
+    pub fn channel_weight(&self, channel_index: usize) -> f32 {
+        self.channel_participation
+            .get(channel_index)
+            .copied()
+            .map(|v| {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            })
+            .unwrap_or(1.0)
+    }
+
+    pub fn normalize(&mut self) {
+        self.depth = if self.depth.is_finite() {
+            self.depth.clamp(0.0, 10.0)
+        } else {
+            3.5
+        };
+        self.sharpness = if self.sharpness.is_finite() {
+            self.sharpness.clamp(0.0, 10.0)
+        } else {
+            4.0
+        };
+        self.selectivity = if self.selectivity.is_finite() {
+            self.selectivity.clamp(0.0, 10.0)
+        } else {
+            4.5
+        };
+        self.attack_ms = if self.attack_ms.is_finite() {
+            self.attack_ms.clamp(0.1, 200.0)
+        } else {
+            5.0
+        };
+        self.release_ms = if self.release_ms.is_finite() {
+            self.release_ms.clamp(5.0, 1_000.0)
+        } else {
+            80.0
+        };
+        self.ms_balance = if self.ms_balance.is_finite() {
+            self.ms_balance.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self.trim_db = if self.trim_db.is_finite() {
+            self.trim_db.clamp(-24.0, 24.0)
+        } else {
+            0.0
+        };
+        self.mix = if self.mix.is_finite() {
+            self.mix.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        if self.bands.len() > MAX_SUPPRESSOR_BANDS {
+            self.bands.truncate(MAX_SUPPRESSOR_BANDS);
+        }
+        let mut next_band_id = self
+            .bands
+            .iter()
+            .map(|b| b.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut seen_ids = Vec::with_capacity(self.bands.len());
+        for band in &mut self.bands {
+            if band.id == 0 || seen_ids.contains(&band.id) {
+                band.id = next_band_id;
+                next_band_id = next_band_id.saturating_add(1);
+            }
+            seen_ids.push(band.id);
+            band.freq_hz = if band.freq_hz.is_finite() {
+                band.freq_hz.clamp(20.0, 20_000.0)
+            } else {
+                2_500.0
+            };
+            band.sensitivity_db = if band.sensitivity_db.is_finite() && band.filter_type.uses_gain()
+            {
+                band.sensitivity_db
+                    .clamp(MIN_SUPPRESSOR_SENSITIVITY_DB, MAX_SUPPRESSOR_SENSITIVITY_DB)
+            } else {
+                0.0
+            };
+            band.q = if band.q.is_finite() {
+                band.q.clamp(MIN_SUPPRESSOR_BAND_Q, MAX_SUPPRESSOR_BAND_Q)
+            } else {
+                1.0
+            };
+        }
+        self.bands.sort_by(|a, b| {
+            a.freq_hz
+                .total_cmp(&b.freq_hz)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let band_count = self.bands.len();
+        if band_count >= 2 {
+            for (index, band) in self.bands.iter_mut().enumerate() {
+                if (band.filter_type == EqFilterType::Hpf && index != 0)
+                    || (band.filter_type == EqFilterType::Lpf && index + 1 != band_count)
+                {
+                    band.filter_type = EqFilterType::Bell;
+                }
+                if !band.filter_type.uses_gain() {
+                    band.sensitivity_db = 0.0;
+                }
+            }
+        } else if let Some(only) = self.bands.first_mut() {
+            if !only.filter_type.uses_gain() {
+                only.sensitivity_db = 0.0;
+            }
+        }
+
+        if self.channel_participation.len() > MAX_SPATIAL_PARTICIPATION_CHANNELS {
+            self.channel_participation
+                .truncate(MAX_SPATIAL_PARTICIPATION_CHANNELS);
+        }
+        for weight in &mut self.channel_participation {
+            *weight = if weight.is_finite() {
+                weight.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+        }
+    }
+
+    /// Evaluates weighting curve sensitivity in dB (`-48..+24 dB`) at `freq_hz` without heap allocations.
+    pub fn evaluate_weighting_db(bands: &[SuppressorBand], freq_hz: f32) -> f32 {
+        let f = freq_hz.clamp(20.0, 20_000.0);
+        let log_f = f.log2();
+        let mut sum_db = 0.0_f32;
+        for band in bands.iter().take(MAX_SUPPRESSOR_BANDS) {
+            if !band.enabled {
+                continue;
+            }
+            let bf = band.freq_hz.clamp(20.0, 20_000.0);
+            let d = log_f - bf.log2();
+            let q = band.q.clamp(MIN_SUPPRESSOR_BAND_Q, MAX_SUPPRESSOR_BAND_Q);
+            let sens = band
+                .sensitivity_db
+                .clamp(MIN_SUPPRESSOR_SENSITIVITY_DB, MAX_SUPPRESSOR_SENSITIVITY_DB);
+            let delta = match band.filter_type {
+                EqFilterType::Bell => {
+                    let width_oct = (1.5 / q).clamp(0.18, 4.5);
+                    sens * (-0.5 * (d / width_oct).powi(2)).exp()
+                }
+                EqFilterType::LowShelf => {
+                    let slope = (2.2 * q.sqrt()).clamp(1.0, 7.0);
+                    let w = 1.0 / (1.0 + (d * slope).exp());
+                    sens * w
+                }
+                EqFilterType::HighShelf => {
+                    let slope = (2.2 * q.sqrt()).clamp(1.0, 7.0);
+                    let w = 1.0 / (1.0 + (-d * slope).exp());
+                    sens * w
+                }
+                EqFilterType::Hpf => {
+                    // Low Cut rolls sensitivity smoothly down to -48 dB below cutoff.
+                    let slope = (2.4 * q.sqrt()).clamp(1.4, 7.5);
+                    let w = 1.0 / (1.0 + ((d + 0.15) * slope).exp());
+                    -48.0 * w
+                }
+                EqFilterType::Lpf => {
+                    // High Cut rolls sensitivity smoothly down to -48 dB above cutoff.
+                    let slope = (2.4 * q.sqrt()).clamp(1.4, 7.5);
+                    let w = 1.0 / (1.0 + ((-d + 0.15) * slope).exp());
+                    -48.0 * w
+                }
+            };
+            sum_db += delta;
+        }
+        sum_db.clamp(-48.0, 24.0)
+    }
+
+    #[inline]
+    pub fn weighting_db_at(&self, freq_hz: f32) -> f32 {
+        Self::evaluate_weighting_db(&self.bands, freq_hz)
+    }
+
+    /// Converts weighting dB into linear sensitivity multiplier (`0.0..=16.0`), cutting off cleanly near -47 dB.
+    #[inline]
+    pub fn evaluate_weighting_gain(bands: &[SuppressorBand], freq_hz: f32) -> f32 {
+        let db = Self::evaluate_weighting_db(bands, freq_hz);
+        if db <= -47.0 {
+            0.0
+        } else {
+            10.0_f32.powf(db / 20.0)
+        }
+    }
+}
+
+impl Default for ResonanceSuppressorSettings {
+    fn default() -> Self {
+        Self {
+            mode: SuppressorMode::Soft,
+            quality: SuppressorQuality::Normal,
+            oversampling: LimOversampling::Off,
+            depth: 3.5,
+            sharpness: 4.0,
+            selectivity: 4.5,
+            attack_ms: 5.0,
+            release_ms: 80.0,
+            link_mode: SuppressorLinkMode::Linked,
+            ms_balance: 0.0,
+            delta: false,
+            trim_db: 0.0,
+            mix: 1.0,
+            bands: Vec::new(),
+            channel_participation: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CueInsertEffect {
     ParametricEq(ParametricEqSettings),
@@ -2268,6 +2699,7 @@ pub enum CueInsertEffect {
     Limiter(LimiterSettings),
     Delay(DelaySettings),
     Reverb(ReverbSettings),
+    ResonanceSuppressor(ResonanceSuppressorSettings),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2286,6 +2718,7 @@ impl CueInsertSlot {
             CueInsertEffect::Limiter(_) => "Limiter",
             CueInsertEffect::Delay(_) => "Delay",
             CueInsertEffect::Reverb(_) => "Reverb",
+            CueInsertEffect::ResonanceSuppressor(_) => "Resonance Suppressor",
         }
     }
 }

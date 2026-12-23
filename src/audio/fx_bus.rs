@@ -6,9 +6,13 @@
 //! output callback so FX Return tails continue after source Cues end).
 
 use crate::audio::dsp::control::{normalize_cue_inserts, CueInsertControl, DspRenderOwner};
-use crate::audio::dsp::dynamics::{DynamicsMeterSnapshot, DynamicsTelemetryTarget};
+use crate::audio::dsp::dynamics::{
+    DynamicsMeterSnapshot, DynamicsTelemetryTarget, SuppressorSpectrumData,
+};
 use crate::audio::dsp::rta::{RtaAnalyzer, RtaSpectrumFrame, RtaTap};
-use crate::audio::dsp::{DspAudioBlock, DspChain, DspFormat, DspProcessSpec};
+use crate::audio::dsp::{
+    DspAudioBlock, DspChain, DspFormat, DspProcessSpec, MAX_DSP_LATENCY_FRAMES,
+};
 use crate::cue::{ChannelRoute, CueInsertSlot, OutputChannelSetting, SendTap};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::RwLock;
@@ -372,6 +376,7 @@ impl Drop for CueSendsReader {
 struct ReturnSlotInstall {
     slot_index: usize,
     dsp_owner: DspRenderOwner,
+    wet_ring: Vec<f32>,
     volume_bits: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
     flush_requested: Arc<AtomicBool>,
@@ -442,6 +447,8 @@ impl EndpointReturnControl {
             cached_output_settings: vec![CachedOutputSetting::default(); output_channels],
             settings_refresh_countdown: 0,
             slots: std::array::from_fn(|_| None),
+            dry_ring: vec![0.0; output_channels * MAX_DSP_LATENCY_FRAMES],
+            dry_pos: 0,
         };
         (control, processor, accum)
     }
@@ -545,6 +552,9 @@ impl EndpointReturnControl {
                         .send(ReturnRenderCmd::InstallSlot(Box::new(ReturnSlotInstall {
                             slot_index: free_idx,
                             dsp_owner,
+                            // Allocated here on the control thread so the render
+                            // thread never allocates when the slot is installed.
+                            wet_ring: vec![0.0; 2 * MAX_DSP_LATENCY_FRAMES],
                             volume_bits: volume_bits.clone(),
                             muted: muted.clone(),
                             flush_requested: flush_requested.clone(),
@@ -648,6 +658,7 @@ impl EndpointReturnControl {
                         output_peak_db: reading.output_peak_db,
                         out_tp_db: reading.out_tp_db,
                         out_lufs_db: reading.out_lufs_db,
+                        suppressor_spectrum: reading.suppressor_spectrum,
                     },
                     Some(prev) => DynamicsMeterSnapshot {
                         target,
@@ -656,6 +667,10 @@ impl EndpointReturnControl {
                         output_peak_db: prev.output_peak_db.max(reading.output_peak_db),
                         out_tp_db: prev.out_tp_db.max(reading.out_tp_db),
                         out_lufs_db: prev.out_lufs_db.max(reading.out_lufs_db),
+                        suppressor_spectrum: SuppressorSpectrumData::merge_max(
+                            prev.suppressor_spectrum,
+                            reading.suppressor_spectrum,
+                        ),
                     },
                 });
             }
@@ -765,9 +780,30 @@ struct ReturnRenderSlot {
     cached_routes: [CachedReturnRoute; 2],
     cached_output_gains: Vec<f32>,
     stereo_buf: [f32; 2],
+    /// Stereo delay line used to align this return with the endpoint's
+    /// latency-compensated dry path.
+    wet_ring: Vec<f32>,
+    wet_pos: usize,
 }
 
 impl ReturnRenderSlot {
+    /// Writes one stereo wet frame and returns the copy delayed by `delay` frames.
+    #[inline]
+    fn push_wet_delay(&mut self, wet: [f32; 2], delay: usize) -> [f32; 2] {
+        let write = self.wet_pos * 2;
+        self.wet_ring[write] = wet[0];
+        self.wet_ring[write + 1] = wet[1];
+        let out = if delay == 0 {
+            wet
+        } else {
+            let read_pos = (self.wet_pos + MAX_DSP_LATENCY_FRAMES - delay) % MAX_DSP_LATENCY_FRAMES;
+            let read = read_pos * 2;
+            [self.wet_ring[read], self.wet_ring[read + 1]]
+        };
+        self.wet_pos = (self.wet_pos + 1) % MAX_DSP_LATENCY_FRAMES;
+        out
+    }
+
     fn refresh_routes_if_needed(&mut self, output_channels: usize) {
         let rev = self.route_revision.load(Ordering::Acquire);
         if rev == self.last_route_revision {
@@ -827,6 +863,9 @@ pub struct EndpointReturnProcessor {
     cached_output_settings: Vec<CachedOutputSetting>,
     settings_refresh_countdown: usize,
     slots: [Option<ReturnRenderSlot>; MAX_FX_RETURNS_PER_ENDPOINT],
+    /// Endpoint dry-frame history used for FX Return delay compensation.
+    dry_ring: Vec<f32>,
+    dry_pos: usize,
 }
 
 impl EndpointReturnProcessor {
@@ -837,6 +876,7 @@ impl EndpointReturnProcessor {
                     let ReturnSlotInstall {
                         slot_index,
                         dsp_owner,
+                        wet_ring,
                         volume_bits,
                         muted,
                         flush_requested,
@@ -904,6 +944,8 @@ impl EndpointReturnProcessor {
                         ],
                         cached_output_gains: vec![1.0; self.output_channels],
                         stereo_buf: [0.0; 2],
+                        wet_ring,
+                        wet_pos: 0,
                     };
                     slot.refresh_routes_if_needed(self.output_channels);
                     self.slots[slot_index] = Some(slot);
@@ -940,13 +982,53 @@ impl EndpointReturnProcessor {
         }
     }
 
+    /// Advances the endpoint dry-delay ring and replaces `output_frame` with its
+    /// `latency`-frame delayed copy.
+    #[inline]
+    fn delay_dry_frame(&mut self, output_frame: &mut [f32], out_ch: usize, latency: usize) {
+        let stride = self.output_channels.max(1);
+        let write = self.dry_pos * stride;
+        self.dry_ring[write..write + out_ch].copy_from_slice(&output_frame[..out_ch]);
+        if latency > 0 {
+            let read_pos =
+                (self.dry_pos + MAX_DSP_LATENCY_FRAMES - latency) % MAX_DSP_LATENCY_FRAMES;
+            let read = read_pos * stride;
+            output_frame[..out_ch].copy_from_slice(&self.dry_ring[read..read + out_ch]);
+        }
+        self.dry_pos = (self.dry_pos + 1) % MAX_DSP_LATENCY_FRAMES;
+    }
+
     /// Processes all active FX Return buses for one endpoint frame and sums their outputs into `output_frame`.
+    ///
+    /// FX Returns are parallel to the dry mix. Any chain that reports latency
+    /// (for example the STFT Resonance Suppressor) would otherwise comb-filter
+    /// against the undelayed dry signal, so the dry frame is delayed by the
+    /// longest active return latency and each return is delayed by the
+    /// remainder to match it.
     #[inline]
     pub fn process_output_frame(&mut self, output_frame: &mut [f32]) {
         self.service_commands();
         self.refresh_output_settings();
 
         let out_ch = self.output_channels.min(output_frame.len());
+
+        // Poll control for every slot first so the latency compensation uses the
+        // chain that will actually process this frame.
+        let mut max_latency = 0usize;
+        for slot in self.slots.iter_mut().flatten() {
+            if slot.dsp_poll_countdown == 0 {
+                slot.dsp_owner.service_commands_now();
+                slot.dsp_poll_countdown = 31;
+            } else {
+                slot.dsp_poll_countdown -= 1;
+            }
+            max_latency = max_latency.max(slot.dsp_owner.active_chain_latency_frames());
+        }
+        let max_latency = max_latency.min(MAX_DSP_LATENCY_FRAMES - 1);
+        if out_ch > 0 {
+            self.delay_dry_frame(output_frame, out_ch, max_latency);
+        }
+
         for idx in 0..MAX_FX_RETURNS_PER_ENDPOINT {
             let Some(slot) = &mut self.slots[idx] else {
                 continue;
@@ -956,16 +1038,11 @@ impl EndpointReturnProcessor {
             let input = self.accum.slots[idx].take_stereo();
             slot.stereo_buf = input;
 
-            if slot.dsp_poll_countdown == 0 {
-                slot.dsp_owner.service_commands_now();
-                slot.dsp_poll_countdown = 31;
-            } else {
-                slot.dsp_poll_countdown -= 1;
-            }
-
             if slot.flush_requested.swap(false, Ordering::AcqRel) {
                 slot.dsp_owner.reset_active_state();
                 slot.stereo_buf = [0.0; 2];
+                slot.wet_ring.fill(0.0);
+                slot.wet_pos = 0;
             } else if slot.dsp_owner.has_active_chain() {
                 if let Ok(mut block) = DspAudioBlock::new(&mut slot.stereo_buf, slot.dsp_format) {
                     let _ = slot.dsp_owner.process_active_block(&mut block);
@@ -992,20 +1069,31 @@ impl EndpointReturnProcessor {
 
             let wet_l = slot.stereo_buf[0] * slot.current_volume;
             let wet_r = slot.stereo_buf[1] * slot.current_volume;
-            let frame_peak = wet_l.abs().max(wet_r.abs());
+
+            let slot_latency = slot
+                .dsp_owner
+                .active_chain_latency_frames()
+                .min(MAX_DSP_LATENCY_FRAMES - 1);
+            let wet_delay = max_latency.saturating_sub(slot_latency);
+            let wet_samples = slot.push_wet_delay([wet_l, wet_r], wet_delay);
+
+            // Peak metering and silence skipping must look at the aligned output
+            // sample, not the current input frame: a latency-compensated return
+            // can emit history while its input is silent.
+            if slot.current_volume == 0.0 {
+                continue;
+            }
+            let frame_peak = wet_samples[0].abs().max(wet_samples[1].abs());
             if frame_peak > 0.0 {
                 let prev_peak = f32::from_bits(slot.peak_bits.load(Ordering::Relaxed));
                 if frame_peak > prev_peak || !prev_peak.is_finite() {
                     slot.peak_bits
                         .store(frame_peak.to_bits(), Ordering::Relaxed);
                 }
-            }
-
-            if slot.current_volume == 0.0 || frame_peak == 0.0 {
+            } else {
                 continue;
             }
 
-            let wet_samples = [wet_l, wet_r];
             for (src_idx, &wet_sample) in wet_samples.iter().enumerate() {
                 let route = &slot.cached_routes[src_idx];
                 if !route.active || !route.master_enabled {
@@ -1045,7 +1133,165 @@ impl Drop for EndpointReturnProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cue::{CueInsertEffect, EqBand, EqFilterType, ParametricEqSettings};
+    use crate::cue::{
+        CueInsertEffect, EqBand, EqFilterType, ParametricEqSettings, ResonanceSuppressorSettings,
+        SuppressorQuality,
+    };
+
+    fn configure_suppressor_return(
+        control: &mut EndpointReturnControl,
+        return_id: Uuid,
+        bypass: bool,
+    ) {
+        control.configure_returns(&[FxReturnRuntimeSpec {
+            id: return_id,
+            route_signature: 0,
+            volume: 1.0,
+            muted: false,
+            inserts: vec![CueInsertSlot {
+                id: 1,
+                bypass,
+                effect: CueInsertEffect::ResonanceSuppressor(ResonanceSuppressorSettings::default()),
+            }],
+            channel_routes: Vec::new(),
+            output_gains_db: vec![0.0, 0.0],
+        }]);
+    }
+
+    /// Feeds an impulse through both the dry endpoint mix and a unity-gain send
+    /// to a suppressor return, returning the endpoint output for channel 0.
+    fn run_impulse_through_suppressor_return(bypass: bool) -> (Vec<f32>, usize) {
+        let output_settings = Arc::new(RwLock::new(vec![OutputChannelSetting::default(); 2]));
+        let (mut control, mut processor, accum) =
+            EndpointReturnControl::new(2, 48_000, output_settings, None);
+        let return_id = Uuid::new_v4();
+        configure_suppressor_return(&mut control, return_id, bypass);
+
+        let (_send_ctrl, mut reader) = CueSendsControl::new(vec![CompiledSend {
+            return_id,
+            route_signature: 0,
+            gain_linear: 1.0,
+            tap: SendTap::PostFader,
+        }]);
+        reader.poll_and_resolve(&accum);
+
+        let latency = SuppressorQuality::Normal.fft_size() - 1;
+        let frames = latency + 1024;
+        let mut output = vec![0.0_f32; frames];
+        for (t, out_sample) in output.iter_mut().enumerate() {
+            let dry = if t == 0 { 1.0_f32 } else { 0.0 };
+            let frame = [dry, dry];
+            reader.push_post_fader(&accum, &frame);
+            let mut out_frame = frame;
+            processor.process_output_frame(&mut out_frame);
+            *out_sample = out_frame[0];
+        }
+        (output, latency)
+    }
+
+    #[test]
+    fn fx_return_delay_compensation_aligns_suppressor_wet_with_dry() {
+        let (output, latency) = run_impulse_through_suppressor_return(false);
+        assert!(
+            output[0].abs() < 1e-3,
+            "dry must be delayed by the return latency; got undelayed energy {}",
+            output[0]
+        );
+        assert!(
+            (output[latency] - 2.0).abs() < 0.01,
+            "aligned dry+wet impulse must land on the common latency frame; got {}",
+            output[latency]
+        );
+    }
+
+    #[test]
+    fn fx_return_delay_compensation_keeps_bypassed_suppressor_comb_free() {
+        let (output, latency) = run_impulse_through_suppressor_return(true);
+        assert!(
+            output[0].abs() < 1e-3,
+            "bypassed return must still delay dry to match its latency; got {}",
+            output[0]
+        );
+        assert!(
+            (output[latency] - 2.0).abs() < 1e-3,
+            "bypassed return must add the delayed send aligned with the delayed dry; got {}",
+            output[latency]
+        );
+    }
+
+    #[test]
+    fn fx_return_delay_compensation_aligns_zero_latency_return_with_suppressor_return() {
+        let output_settings = Arc::new(RwLock::new(vec![OutputChannelSetting::default(); 2]));
+        let (mut control, mut processor, accum) =
+            EndpointReturnControl::new(2, 48_000, output_settings, None);
+        let suppressor_id = Uuid::new_v4();
+        let flat_id = Uuid::new_v4();
+        control.configure_returns(&[
+            FxReturnRuntimeSpec {
+                id: suppressor_id,
+                route_signature: 0,
+                volume: 1.0,
+                muted: false,
+                inserts: vec![CueInsertSlot {
+                    id: 1,
+                    bypass: false,
+                    effect: CueInsertEffect::ResonanceSuppressor(
+                        ResonanceSuppressorSettings::default(),
+                    ),
+                }],
+                channel_routes: Vec::new(),
+                output_gains_db: vec![0.0, 0.0],
+            },
+            FxReturnRuntimeSpec {
+                id: flat_id,
+                route_signature: 0,
+                volume: 1.0,
+                muted: false,
+                inserts: Vec::new(),
+                channel_routes: Vec::new(),
+                output_gains_db: vec![0.0, 0.0],
+            },
+        ]);
+
+        let (_send_ctrl, mut reader) = CueSendsControl::new(vec![
+            CompiledSend {
+                return_id: suppressor_id,
+                route_signature: 0,
+                gain_linear: 1.0,
+                tap: SendTap::PostFader,
+            },
+            CompiledSend {
+                return_id: flat_id,
+                route_signature: 0,
+                gain_linear: 1.0,
+                tap: SendTap::PostFader,
+            },
+        ]);
+        reader.poll_and_resolve(&accum);
+
+        let latency = SuppressorQuality::Normal.fft_size() - 1;
+        let frames = latency + 1024;
+        let mut output = vec![0.0_f32; frames];
+        for (t, out_sample) in output.iter_mut().enumerate() {
+            let dry = if t == 0 { 1.0_f32 } else { 0.0 };
+            let frame = [dry, dry];
+            reader.push_post_fader(&accum, &frame);
+            let mut out_frame = frame;
+            processor.process_output_frame(&mut out_frame);
+            *out_sample = out_frame[0];
+        }
+
+        assert!(
+            output[0].abs() < 1e-3,
+            "endpoint dry must wait for the longest return latency; got {}",
+            output[0]
+        );
+        assert!(
+            (output[latency] - 3.0).abs() < 0.1,
+            "dry, suppressed return and flat return must land on the same frame; got {}",
+            output[latency]
+        );
+    }
 
     #[test]
     fn fx_return_processes_pre_and_post_fader_sends_and_clears_on_flush() {

@@ -2,10 +2,12 @@ use crate::audio::dsp::dynamics::{DynamicsMeterSnapshot, DynamicsTelemetryTarget
 use crate::audio::dsp::rta::{
     rta_bin_band_hz, RtaSpectrumFrame, RTA_BIN_COUNT, RTA_MAX_DB, RTA_MIN_DB,
 };
+use crate::audio::dsp::suppressor::SUPPRESSOR_SPECTRUM_BINS;
 use crate::cue::{
     CompStyle, CompressorSettings, Cue, CueInsertEffect, CueInsertSlot, CueState, CueType,
     DynamicsDetectorMode, DynamicsLinkMode, EqBand, EqFilterType, FxReturnBus, LimOversampling,
-    LimStyle, LimiterSettings, ParametricEqSettings, ReverbSettings,
+    LimStyle, LimiterSettings, ParametricEqSettings, ResonanceSuppressorSettings, ReverbSettings,
+    SuppressorBand, SuppressorLinkMode, SuppressorMode, SuppressorQuality,
 };
 use crate::ui::theme::Theme;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
@@ -173,6 +175,8 @@ pub struct DynamicsVisualState {
     pub out_tp_db: f32,
     pub out_lufs_db: f32,
     pub history: VecDeque<(f32, f32, f32)>,
+    pub suppressor_input_bins: Vec<f32>,
+    pub suppressor_reduction_db: Vec<f32>,
     last_incoming_at: Option<Instant>,
     last_tick_at: Option<Instant>,
 }
@@ -187,6 +191,8 @@ impl Default for DynamicsVisualState {
             out_tp_db: -60.0,
             out_lufs_db: -70.0,
             history: VecDeque::with_capacity(DYNAMICS_HISTORY_LEN),
+            suppressor_input_bins: vec![-90.0; SUPPRESSOR_SPECTRUM_BINS],
+            suppressor_reduction_db: vec![0.0; SUPPRESSOR_SPECTRUM_BINS],
             last_incoming_at: None,
             last_tick_at: None,
         }
@@ -202,6 +208,8 @@ impl DynamicsVisualState {
         self.out_tp_db = -60.0;
         self.out_lufs_db = -70.0;
         self.history.clear();
+        self.suppressor_input_bins.fill(-90.0);
+        self.suppressor_reduction_db.fill(0.0);
         self.last_incoming_at = None;
         self.last_tick_at = None;
     }
@@ -241,6 +249,40 @@ impl DynamicsVisualState {
         self.output_peak_db = self.output_peak_db.max(out_db);
         self.out_tp_db = self.out_tp_db.max(tp_db);
         self.out_lufs_db = lufs_db;
+        if let Some(spec) = &snap.suppressor_spectrum {
+            if self.suppressor_input_bins.len() != SUPPRESSOR_SPECTRUM_BINS {
+                self.suppressor_input_bins
+                    .resize(SUPPRESSOR_SPECTRUM_BINS, -90.0);
+            }
+            if self.suppressor_reduction_db.len() != SUPPRESSOR_SPECTRUM_BINS {
+                self.suppressor_reduction_db
+                    .resize(SUPPRESSOR_SPECTRUM_BINS, 0.0);
+            }
+            for (dst, &src) in self
+                .suppressor_input_bins
+                .iter_mut()
+                .zip(&spec.input_bins_db)
+            {
+                let s = if src.is_finite() {
+                    src.clamp(-90.0, 6.0)
+                } else {
+                    -90.0
+                };
+                *dst = (*dst).max(s);
+            }
+            for (dst, &src) in self
+                .suppressor_reduction_db
+                .iter_mut()
+                .zip(&spec.reduction_db)
+            {
+                let s = if src.is_finite() {
+                    src.clamp(0.0, 36.0)
+                } else {
+                    0.0
+                };
+                *dst = (*dst).max(s);
+            }
+        }
         self.last_incoming_at = Some(now);
     }
 
@@ -280,6 +322,14 @@ impl DynamicsVisualState {
         if !is_active {
             self.out_lufs_db = (self.out_lufs_db - 24.0 * dt).max(-70.0);
         }
+        let spec_in_decay = if is_active { 32.0 * dt } else { 54.0 * dt };
+        let spec_red_decay = if is_active { 28.0 * dt } else { 48.0 * dt };
+        for v in &mut self.suppressor_input_bins {
+            *v = (*v - spec_in_decay).max(-90.0);
+        }
+        for v in &mut self.suppressor_reduction_db {
+            *v = (*v - spec_red_decay).max(0.0);
+        }
     }
 
     pub fn has_visible_activity(&self) -> bool {
@@ -287,6 +337,7 @@ impl DynamicsVisualState {
             || self.input_peak_db > -59.5
             || self.output_peak_db > -59.5
             || self.out_tp_db > -59.5
+            || self.suppressor_reduction_db.iter().any(|&v| v > 0.05)
     }
 }
 
@@ -324,7 +375,7 @@ pub enum ReverbDragHandle {
     PostEqBand(u64),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CueInsertUiState {
     pub open_eq_window: Option<EqWindowTarget>,
     pub selected_band_id: Option<u64>,
@@ -337,6 +388,30 @@ pub struct CueInsertUiState {
     pub reverb_curve_mode: ReverbCurveEditMode,
     pub dragging_reverb_handle: Option<ReverbDragHandle>,
     pub selected_reverb_node: Option<ReverbDragHandle>,
+    pub suppressor_live_fft: bool,
+    pub selected_suppressor_band: Option<u64>,
+    pub dragging_suppressor_band: Option<u64>,
+}
+
+impl Default for CueInsertUiState {
+    fn default() -> Self {
+        Self {
+            open_eq_window: None,
+            selected_band_id: None,
+            dragging_band_id: None,
+            rta: RtaVisualState::default(),
+            dynamics: DynamicsVisualState::default(),
+            dragging_dynamics_handle: None,
+            delay_tap_times: Vec::new(),
+            dragging_delay_handle: None,
+            reverb_curve_mode: ReverbCurveEditMode::default(),
+            dragging_reverb_handle: None,
+            selected_reverb_node: None,
+            suppressor_live_fft: true,
+            selected_suppressor_band: None,
+            dragging_suppressor_band: None,
+        }
+    }
 }
 
 impl CueInsertUiState {
@@ -463,6 +538,12 @@ fn pick_effect_from_menu(
         };
         picked = Some((CueInsertEffect::Reverb(reverb), None));
     }
+    if ui.button("Resonance Suppressor").clicked() {
+        picked = Some((
+            CueInsertEffect::ResonanceSuppressor(ResonanceSuppressorSettings::default()),
+            None,
+        ));
+    }
     if picked.is_some() {
         ui.close_menu();
     }
@@ -476,6 +557,8 @@ fn reset_effect_interaction_state(state: &mut CueInsertUiState, selected_band_id
     state.dragging_delay_handle = None;
     state.dragging_reverb_handle = None;
     state.selected_reverb_node = None;
+    state.selected_suppressor_band = None;
+    state.dragging_suppressor_band = None;
     state.dynamics.reset();
 }
 
@@ -555,6 +638,9 @@ fn fx_return_compact_slot_label(slot: &CueInsertSlot) -> String {
             } else {
                 format!("Rev {:.1}s", rev.decay_secs)
             }
+        }
+        CueInsertEffect::ResonanceSuppressor(sup) => {
+            format!("ResSup {:.1}", sup.depth)
         }
     }
 }
@@ -645,7 +731,8 @@ pub fn show_fx_return_insert_slots_compact(
                                 CueInsertEffect::Compressor(_)
                                 | CueInsertEffect::Limiter(_)
                                 | CueInsertEffect::Delay(_)
-                                | CueInsertEffect::Reverb(_) => None,
+                                | CueInsertEffect::Reverb(_)
+                                | CueInsertEffect::ResonanceSuppressor(_) => None,
                             };
                         }
                         changed |=
@@ -901,7 +988,10 @@ pub fn show_insert_slots_strip(
                                                     CueInsertEffect::Compressor(_)
                                                     | CueInsertEffect::Limiter(_)
                                                     | CueInsertEffect::Delay(_)
-                                                    | CueInsertEffect::Reverb(_) => None,
+                                                    | CueInsertEffect::Reverb(_)
+                                                    | CueInsertEffect::ResonanceSuppressor(_) => {
+                                                        None
+                                                    }
                                                 };
                                             }
                                             changed |= apply_slot_replace_context_menu(
@@ -1065,6 +1155,7 @@ pub fn show_parametric_eq_window(
             | CueInsertEffect::Limiter(_)
             | CueInsertEffect::Delay(_)
             | CueInsertEffect::Reverb(_)
+            | CueInsertEffect::ResonanceSuppressor(_)
     ) {
         if !matches!(&slot.effect, CueInsertEffect::Reverb(_)) {
             state.rta.reset_for_cue(None);
@@ -1096,6 +1187,16 @@ pub fn show_parametric_eq_window(
                 target,
                 &title_label,
                 is_cue_target,
+                channel_count_hint,
+                slot,
+                state,
+            );
+        }
+        if matches!(&slot.effect, CueInsertEffect::ResonanceSuppressor(_)) {
+            return show_resonance_suppressor_window(
+                ctx,
+                target,
+                &title_label,
                 channel_count_hint,
                 slot,
                 state,
@@ -1697,7 +1798,8 @@ fn show_dynamics_effect_window(
                         CueInsertEffect::Limiter(l) => *l = LimiterSettings::default(),
                         CueInsertEffect::ParametricEq(_)
                         | CueInsertEffect::Delay(_)
-                        | CueInsertEffect::Reverb(_) => {}
+                        | CueInsertEffect::Reverb(_)
+                        | CueInsertEffect::ResonanceSuppressor(_) => {}
                     }
                     changed = true;
                 }
@@ -2189,7 +2291,8 @@ fn show_dynamics_effect_window(
                     }
                     CueInsertEffect::ParametricEq(_)
                     | CueInsertEffect::Delay(_)
-                    | CueInsertEffect::Reverb(_) => {}
+                    | CueInsertEffect::Reverb(_)
+                    | CueInsertEffect::ResonanceSuppressor(_) => {}
                 });
         });
 
@@ -4283,6 +4386,1091 @@ fn interact_and_draw_reverb_display(
     changed
 }
 
+fn suppressor_preset_apply(sup: &mut ResonanceSuppressorSettings, preset_idx: usize) {
+    let saved_channels = sup.channel_participation.clone();
+    let mut next = match preset_idx {
+        // 1: Vocal Harshness
+        1 => ResonanceSuppressorSettings {
+            mode: SuppressorMode::Soft,
+            quality: SuppressorQuality::Normal,
+            oversampling: LimOversampling::X2,
+            depth: 4.5,
+            sharpness: 5.5,
+            selectivity: 4.5,
+            attack_ms: 4.0,
+            release_ms: 70.0,
+            bands: vec![
+                SuppressorBand::new(1, EqFilterType::Hpf, 200.0, 0.0, 1.5),
+                SuppressorBand::new(2, EqFilterType::Bell, 3_200.0, 8.0, 1.2),
+                SuppressorBand::new(3, EqFilterType::HighShelf, 6_500.0, 4.5, 0.9),
+            ],
+            ..ResonanceSuppressorSettings::default()
+        },
+        // 2: De-Esser Clean
+        2 => ResonanceSuppressorSettings {
+            mode: SuppressorMode::Hard,
+            quality: SuppressorQuality::Normal,
+            oversampling: LimOversampling::X2,
+            depth: 5.5,
+            sharpness: 6.0,
+            selectivity: 5.0,
+            attack_ms: 0.8,
+            release_ms: 35.0,
+            bands: vec![
+                SuppressorBand::new(1, EqFilterType::Hpf, 3_800.0, 0.0, 2.2),
+                SuppressorBand::new(2, EqFilterType::Bell, 6_800.0, 10.0, 1.4),
+            ],
+            ..ResonanceSuppressorSettings::default()
+        },
+        // 3: Harsh Cymbals / OH
+        3 => ResonanceSuppressorSettings {
+            mode: SuppressorMode::Soft,
+            quality: SuppressorQuality::High,
+            oversampling: LimOversampling::X2,
+            depth: 4.0,
+            sharpness: 6.8,
+            selectivity: 5.2,
+            attack_ms: 2.0,
+            release_ms: 60.0,
+            bands: vec![
+                SuppressorBand::new(1, EqFilterType::Hpf, 1_500.0, 0.0, 1.2),
+                SuppressorBand::new(2, EqFilterType::HighShelf, 5_000.0, 7.5, 0.8),
+            ],
+            ..ResonanceSuppressorSettings::default()
+        },
+        // 4: Mud & Boxiness
+        4 => ResonanceSuppressorSettings {
+            mode: SuppressorMode::Soft,
+            quality: SuppressorQuality::High,
+            oversampling: LimOversampling::Off,
+            depth: 4.2,
+            sharpness: 3.5,
+            selectivity: 4.0,
+            attack_ms: 12.0,
+            release_ms: 140.0,
+            bands: vec![
+                SuppressorBand::new(1, EqFilterType::Bell, 320.0, 8.5, 1.0),
+                SuppressorBand::new(2, EqFilterType::Lpf, 1_400.0, 0.0, 1.4),
+            ],
+            ..ResonanceSuppressorSettings::default()
+        },
+        // 5: Full Mix Tame
+        5 => ResonanceSuppressorSettings {
+            mode: SuppressorMode::Soft,
+            quality: SuppressorQuality::Normal,
+            oversampling: LimOversampling::X2,
+            depth: 2.6,
+            sharpness: 4.5,
+            selectivity: 6.0,
+            attack_ms: 6.0,
+            release_ms: 95.0,
+            bands: vec![
+                SuppressorBand::new(1, EqFilterType::Hpf, 110.0, 0.0, 1.2),
+                SuppressorBand::new(2, EqFilterType::HighShelf, 3_500.0, 4.0, 0.8),
+            ],
+            ..ResonanceSuppressorSettings::default()
+        },
+        // 6: Side Clarity
+        6 => ResonanceSuppressorSettings {
+            mode: SuppressorMode::Soft,
+            quality: SuppressorQuality::Normal,
+            oversampling: LimOversampling::X2,
+            depth: 4.0,
+            sharpness: 5.0,
+            selectivity: 4.5,
+            attack_ms: 5.0,
+            release_ms: 90.0,
+            link_mode: SuppressorLinkMode::MidSide,
+            ms_balance: 0.75,
+            bands: vec![SuppressorBand::new(1, EqFilterType::Hpf, 220.0, 0.0, 1.3)],
+            ..ResonanceSuppressorSettings::default()
+        },
+        // 0: Default
+        _ => ResonanceSuppressorSettings::default(),
+    };
+    next.channel_participation = saved_channels;
+    next.normalize();
+    *sup = next;
+}
+
+fn pick_free_suppressor_frequency(bands: &[SuppressorBand]) -> f32 {
+    for candidate in [
+        2_500.0_f32,
+        600.0,
+        5_500.0,
+        220.0,
+        8_500.0,
+        1_100.0,
+        12_000.0,
+        90.0,
+    ] {
+        if bands
+            .iter()
+            .all(|b| (b.freq_hz / candidate).log2().abs() > 0.35)
+        {
+            return candidate;
+        }
+    }
+    2_500.0
+}
+
+#[inline]
+fn clamp_suppressor_freq_preserving_outermost(
+    sup: &ResonanceSuppressorSettings,
+    idx: usize,
+    raw_freq: f32,
+) -> f32 {
+    let mut freq = raw_freq.clamp(20.0, 20_000.0);
+    let band_count = sup.bands.len();
+    if band_count >= 2 && idx < band_count {
+        match sup.bands[idx].filter_type {
+            EqFilterType::Hpf => {
+                let next_f = sup.bands[1].freq_hz;
+                freq = freq.min((next_f * 0.96).max(20.0));
+            }
+            EqFilterType::Lpf => {
+                let prev_f = sup.bands[band_count - 2].freq_hz;
+                freq = freq.max((prev_f * 1.04).min(20_000.0));
+            }
+            _ => {
+                if sup.bands[0].filter_type == EqFilterType::Hpf {
+                    freq = freq.max((sup.bands[0].freq_hz * 1.04).min(20_000.0));
+                }
+                if sup.bands[band_count - 1].filter_type == EqFilterType::Lpf {
+                    freq = freq.min((sup.bands[band_count - 1].freq_hz * 0.96).max(20.0));
+                }
+            }
+        }
+    }
+    freq.clamp(20.0, 20_000.0)
+}
+
+#[inline]
+fn suppressor_sens_to_y(sens_db: f32, rect: Rect) -> f32 {
+    let clamped = sens_db.clamp(-24.0, 24.0);
+    let t = (clamped + 24.0) / 48.0;
+    rect.bottom() - (0.10 + t * 0.80) * rect.height()
+}
+
+#[inline]
+fn y_to_suppressor_sens(y: f32, rect: Rect) -> f32 {
+    let norm = (((rect.bottom() - y) / rect.height().max(1.0) - 0.10) / 0.80).clamp(0.0, 1.0);
+    (-24.0 + norm * 48.0).clamp(-24.0, 24.0)
+}
+
+#[inline]
+fn suppressor_cut_to_y(cut_db: f32, rect: Rect) -> f32 {
+    let t = (cut_db.clamp(0.0, 30.0) / 30.0).clamp(0.0, 1.0);
+    rect.top() + 2.0 + t * (rect.height() * 0.72)
+}
+
+fn find_nearest_suppressor_band_handle(
+    bands: &[SuppressorBand],
+    rect: Rect,
+    pointer: Pos2,
+    radius: f32,
+) -> Option<u64> {
+    let mut best: Option<(u64, f32)> = None;
+    for band in bands {
+        let y = if band.filter_type.uses_gain() {
+            suppressor_sens_to_y(band.sensitivity_db, rect)
+        } else {
+            suppressor_sens_to_y(0.0, rect)
+        };
+        let pos = Pos2::new(freq_to_x(band.freq_hz, rect), y);
+        let dist = pointer.distance(pos);
+        if dist <= radius && best.is_none_or(|(_, d)| dist < d) {
+            best = Some((band.id, dist));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
+fn show_resonance_suppressor_window(
+    ctx: &egui::Context,
+    target: EqWindowTarget,
+    title_label: &str,
+    channel_count_hint: usize,
+    slot: &mut CueInsertSlot,
+    state: &mut CueInsertUiState,
+) -> bool {
+    let CueInsertEffect::ResonanceSuppressor(sup) = &mut slot.effect else {
+        return false;
+    };
+    sup.normalize();
+
+    let defaults = ResonanceSuppressorSettings::default();
+    let mut open = true;
+    let mut changed = false;
+
+    let win_resp = egui::Window::new(format!("Resonance Suppressor — {title_label}"))
+        .id(egui::Id::new(("parametric_eq_window", target)))
+        .open(&mut open)
+        .interactable(true)
+        .resizable(true)
+        .collapsible(false)
+        .default_size(Vec2::new(820.0, 560.0))
+        .min_size(Vec2::new(680.0, 470.0))
+        .show(ctx, |ui| {
+            ui.interact(
+                ui.max_rect(),
+                ui.id().with("suppressor_window_bg_blocker"),
+                Sense::click_and_drag(),
+            );
+
+            // Top bar: Presets, Soft/Hard, Delta, Bypass, Reset, Live FFT, + Add Band
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("suppressor_preset_combo")
+                    .selected_text("Presets")
+                    .width(98.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in [
+                            (0usize, "Default"),
+                            (1, "Vocal Harshness"),
+                            (2, "De-Esser Clean"),
+                            (3, "Harsh Cymbals / OH"),
+                            (4, "Mud & Boxiness"),
+                            (5, "Full Mix Tame"),
+                            (6, "Side Clarity"),
+                        ] {
+                            if ui.selectable_label(false, name).clicked() {
+                                suppressor_preset_apply(sup, idx);
+                                state.selected_suppressor_band = sup.bands.first().map(|b| b.id);
+                                changed = true;
+                            }
+                        }
+                    });
+
+                for m in SuppressorMode::ALL {
+                    let active = sup.mode == m;
+                    let fill = if active { Theme::accent() } else { Theme::button_bg() };
+                    let txt = if active {
+                        Theme::contrasting_text_color(fill)
+                    } else {
+                        Theme::text()
+                    };
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new(m.label()).color(txt)).fill(fill))
+                        .on_hover_text(if m == SuppressorMode::Soft {
+                            "Soft: gentle, transparent suppression curve"
+                        } else {
+                            "Hard: steeper surgical suppression on narrow spikes"
+                        })
+                        .clicked()
+                    {
+                        sup.mode = m;
+                        changed = true;
+                    }
+                }
+
+                let delta_bg = if sup.delta {
+                    Theme::accent2()
+                } else {
+                    Theme::button_bg()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("Delta").color(if sup.delta {
+                            Theme::contrasting_text_color(delta_bg)
+                        } else {
+                            Theme::text()
+                        }))
+                        .fill(delta_bg),
+                    )
+                    .on_hover_text("Audition only the removed resonances (time-aligned difference)")
+                    .clicked()
+                {
+                    sup.delta = !sup.delta;
+                    changed = true;
+                }
+
+                let byp_bg = if slot.bypass {
+                    Theme::warning_text()
+                } else {
+                    Theme::button_bg()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(if slot.bypass { "Bypassed" } else { "Bypass" })
+                                .color(if slot.bypass {
+                                    Theme::contrasting_text_color(byp_bg)
+                                } else {
+                                    Theme::text()
+                                }),
+                        )
+                        .fill(byp_bg),
+                    )
+                    .clicked()
+                {
+                    slot.bypass = !slot.bypass;
+                    changed = true;
+                }
+
+                if ui.button("Reset").clicked() {
+                    *sup = ResonanceSuppressorSettings::default();
+                    state.selected_suppressor_band = None;
+                    state.dragging_suppressor_band = None;
+                    changed = true;
+                }
+
+                let fft_bg = if state.suppressor_live_fft {
+                    Theme::accent()
+                } else {
+                    Theme::button_bg()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Live FFT").color(if state.suppressor_live_fft {
+                                Theme::contrasting_text_color(fft_bg)
+                            } else {
+                                Theme::text()
+                            }),
+                        )
+                        .fill(fft_bg),
+                    )
+                    .on_hover_text("Show incoming FFT spectrum and real-time suppression trace")
+                    .clicked()
+                {
+                    state.suppressor_live_fft = !state.suppressor_live_fft;
+                }
+
+                let can_add = sup.bands.len() < crate::cue::MAX_SUPPRESSOR_BANDS;
+                if ui
+                    .add_enabled(can_add, egui::Button::new("+ Add Band").small())
+                    .on_hover_text("Add a frequency weighting node (or double-click graph)")
+                    .clicked()
+                {
+                    let new_freq = pick_free_suppressor_frequency(&sup.bands);
+                    let new_id = sup.next_band_id();
+                    sup.bands.push(SuppressorBand::new(
+                        new_id,
+                        EqFilterType::Bell,
+                        new_freq,
+                        0.0,
+                        1.0,
+                    ));
+                    sup.normalize();
+                    state.selected_suppressor_band = Some(new_id);
+                    changed = true;
+                }
+            });
+
+            ui.add_space(2.0);
+            // Fixed-height selected weighting band row so selection changes never resize the window.
+            let strip_h = (ui.spacing().interact_size.y + 10.0).max(30.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), strip_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_size(Vec2::new(ui.available_width(), strip_h));
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+                    let idx_opt = state
+                        .selected_suppressor_band
+                        .and_then(|sid| sup.bands.iter().position(|b| b.id == sid))
+                        .or_else(|| (!sup.bands.is_empty()).then_some(0));
+                    if let Some(idx) = idx_opt {
+                        let bid = sup.bands[idx].id;
+                        state.selected_suppressor_band = Some(bid);
+                        ui.label(
+                            egui::RichText::new(format!("Band #{}", idx + 1))
+                                .strong()
+                                .color(Theme::text()),
+                        );
+                        if ui.checkbox(&mut sup.bands[idx].enabled, "On").changed() {
+                            changed = true;
+                        }
+                        ui.separator();
+
+                        let can_hpf = sup.can_band_be_hpf(idx);
+                        let can_lpf = sup.can_band_be_lpf(idx);
+                        for filter_type in [
+                            EqFilterType::Hpf,
+                            EqFilterType::LowShelf,
+                            EqFilterType::Bell,
+                            EqFilterType::HighShelf,
+                            EqFilterType::Lpf,
+                        ] {
+                            let allowed = match filter_type {
+                                EqFilterType::Hpf => can_hpf,
+                                EqFilterType::Lpf => can_lpf,
+                                _ => true,
+                            };
+                            let active = sup.bands[idx].filter_type == filter_type;
+                            let text = match filter_type {
+                                EqFilterType::Hpf => "LowCut",
+                                EqFilterType::Lpf => "HighCut",
+                                EqFilterType::LowShelf => "LoSh",
+                                EqFilterType::HighShelf => "HiSh",
+                                _ => filter_type.label(),
+                            };
+                            let btn = egui::Button::new(text).fill(if active {
+                                Theme::accent()
+                            } else {
+                                Theme::button_bg()
+                            });
+                            let resp = ui.add_enabled(allowed, btn);
+                            let resp = match filter_type {
+                                EqFilterType::Hpf if !allowed => resp.on_disabled_hover_text(
+                                    "Low Cut is available only on the lowest-frequency band",
+                                ),
+                                EqFilterType::Lpf if !allowed => resp.on_disabled_hover_text(
+                                    "High Cut is available only on the highest-frequency band",
+                                ),
+                                _ => resp,
+                            };
+                            if resp.clicked() {
+                                sup.bands[idx].filter_type = filter_type;
+                                if !filter_type.uses_gain() {
+                                    sup.bands[idx].sensitivity_db = 0.0;
+                                }
+                                sup.normalize();
+                                changed = true;
+                            }
+                        }
+
+                        ui.separator();
+                        ui.label("Freq:");
+                        let mut freq = sup.bands[idx].freq_hz;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut freq)
+                                    .range(20.0..=20_000.0)
+                                    .speed(1.0)
+                                    .suffix(" Hz")
+                                    .max_decimals(0),
+                            )
+                            .changed()
+                        {
+                            sup.bands[idx].freq_hz =
+                                clamp_suppressor_freq_preserving_outermost(sup, idx, freq);
+                            sup.normalize();
+                            changed = true;
+                        }
+                        let uses_gain = sup.bands[idx].filter_type.uses_gain();
+                        ui.label("Sens:");
+                        if ui
+                            .add_enabled(
+                                uses_gain,
+                                egui::DragValue::new(&mut sup.bands[idx].sensitivity_db)
+                                    .range(
+                                        crate::cue::MIN_SUPPRESSOR_SENSITIVITY_DB
+                                            ..=crate::cue::MAX_SUPPRESSOR_SENSITIVITY_DB,
+                                    )
+                                    .speed(0.1)
+                                    .suffix(" dB")
+                                    .max_decimals(1),
+                            )
+                            .changed()
+                        {
+                            sup.normalize();
+                            changed = true;
+                        }
+                        ui.label("Q:");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut sup.bands[idx].q)
+                                    .range(
+                                        crate::cue::MIN_SUPPRESSOR_BAND_Q
+                                            ..=crate::cue::MAX_SUPPRESSOR_BAND_Q,
+                                    )
+                                    .speed(0.02)
+                                    .max_decimals(2),
+                            )
+                            .changed()
+                        {
+                            sup.normalize();
+                            changed = true;
+                        }
+                        if ui.button("Del").clicked() {
+                            sup.bands.retain(|b| b.id != bid);
+                            sup.normalize();
+                            state.selected_suppressor_band = sup.bands.first().map(|b| b.id);
+                            changed = true;
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(
+                                "Double-click graph or '+ Add Band' to weight sensitivity (right-click node to delete).",
+                            )
+                            .small()
+                            .color(Theme::text_dim()),
+                        );
+                    }
+                },
+            );
+
+            ui.add_space(4.0);
+
+            // Tier 1: Live FFT + Real-Time Suppression Curve + Interactive Weighting Graph + IN/GR/OUT Meters
+            let canvas_height = 200.0_f32;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let meter_reserve = 116.0_f32;
+                let graph_w = (ui.available_width() - meter_reserve).max(240.0);
+                let (rect, response) = ui.allocate_exact_size(
+                    Vec2::new(graph_w, canvas_height),
+                    Sense::click_and_drag(),
+                );
+                changed |= interact_and_draw_suppressor_display(ui, rect, &response, sup, state);
+
+                let meter_h = (canvas_height - 18.0).max(80.0);
+                draw_level_meter_bar(ui, "IN", state.dynamics.input_peak_db, false, meter_h);
+                draw_level_meter_bar(ui, "GR", state.dynamics.gr_db, true, meter_h);
+                draw_level_meter_bar(ui, "OUT", state.dynamics.output_peak_db, false, meter_h);
+            });
+
+            ui.add_space(6.0);
+
+            // Tier 2: Compact Framed 2-Column Controls
+            ui.columns(2, |cols| {
+                for col in cols.iter_mut() {
+                    col.spacing_mut().slider_width = 86.0;
+                }
+
+                // Column 1: Detection & Response
+                cols[0].group(|ui| {
+                    ui.label(
+                        egui::RichText::new("Detection & Response")
+                            .small()
+                            .strong()
+                            .color(Theme::text()),
+                    );
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Depth",
+                        &mut sup.depth,
+                        0.0..=10.0,
+                        defaults.depth,
+                        "",
+                        false,
+                    );
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Sharpness",
+                        &mut sup.sharpness,
+                        0.0..=10.0,
+                        defaults.sharpness,
+                        "",
+                        false,
+                    );
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Selectivity",
+                        &mut sup.selectivity,
+                        0.0..=10.0,
+                        defaults.selectivity,
+                        "",
+                        false,
+                    );
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Attack",
+                        &mut sup.attack_ms,
+                        0.1..=200.0,
+                        defaults.attack_ms,
+                        " ms",
+                        true,
+                    );
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Release",
+                        &mut sup.release_ms,
+                        5.0..=1_000.0,
+                        defaults.release_ms,
+                        " ms",
+                        true,
+                    );
+                });
+
+                // Column 2: Quality, Routing & Output
+                cols[1].group(|ui| {
+                    ui.label(
+                        egui::RichText::new("Quality, Routing & Output")
+                            .small()
+                            .strong()
+                            .color(Theme::text()),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Quality").small().color(Theme::text_dim()));
+                        egui::ComboBox::from_id_salt("suppressor_quality_combo")
+                            .selected_text(sup.quality.label())
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                for q in SuppressorQuality::ALL {
+                                    if ui.selectable_label(sup.quality == q, q.label()).clicked() {
+                                        sup.quality = q;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.label(egui::RichText::new("OS").small().color(Theme::text_dim()));
+                        for os in LimOversampling::ALL {
+                            let active = sup.oversampling == os;
+                            let fill = if active { Theme::accent() } else { Theme::button_bg() };
+                            let txt = if active {
+                                Theme::contrasting_text_color(fill)
+                            } else {
+                                Theme::text()
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new(os.label()).small().color(txt))
+                                        .fill(fill),
+                                )
+                                .on_hover_text("STFT temporal overlap factor (1x=50%, 2x=75%, 4x=87.5%)")
+                                .clicked()
+                            {
+                                sup.oversampling = os;
+                                changed = true;
+                            }
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Link").small().color(Theme::text_dim()));
+                        for link in SuppressorLinkMode::ALL {
+                            let active = sup.link_mode == link;
+                            let fill = if active { Theme::accent() } else { Theme::button_bg() };
+                            let txt = if active {
+                                Theme::contrasting_text_color(fill)
+                            } else {
+                                Theme::text()
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(link.label()).small().color(txt),
+                                    )
+                                    .fill(fill),
+                                )
+                                .clicked()
+                            {
+                                sup.link_mode = link;
+                                changed = true;
+                            }
+                        }
+                    });
+
+                    // Always render M/S Balance row (disabled outside Mid/Side) so window height stays fixed.
+                    let ms_enabled = sup.link_mode == SuppressorLinkMode::MidSide;
+                    ui.add_enabled_ui(ms_enabled, |ui| {
+                        let mut bal_pct = sup.ms_balance * 100.0;
+                        if dynamics_param_slider(
+                            ui,
+                            "M/S Bal",
+                            &mut bal_pct,
+                            -100.0..=100.0,
+                            defaults.ms_balance * 100.0,
+                            "%",
+                            false,
+                        ) {
+                            sup.ms_balance = (bal_pct / 100.0).clamp(-1.0, 1.0);
+                            changed = true;
+                        }
+                    });
+
+                    changed |= dynamics_param_slider(
+                        ui,
+                        "Trim",
+                        &mut sup.trim_db,
+                        -24.0..=24.0,
+                        defaults.trim_db,
+                        " dB",
+                        false,
+                    );
+                    let mut mix_pct = sup.mix * 100.0;
+                    if dynamics_param_slider(
+                        ui,
+                        "Mix",
+                        &mut mix_pct,
+                        0.0..=100.0,
+                        defaults.mix * 100.0,
+                        "%",
+                        false,
+                    ) {
+                        sup.mix = (mix_pct / 100.0).clamp(0.0, 1.0);
+                        changed = true;
+                    }
+
+                    let ch_total = channel_count_hint
+                        .max(sup.channel_participation.len())
+                        .clamp(1, crate::cue::MAX_SPATIAL_PARTICIPATION_CHANNELS);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Channels").small().color(Theme::text_dim()));
+                        if ui
+                            .small_button("All")
+                            .on_hover_text("Enable Resonance Suppressor on every channel")
+                            .clicked()
+                        {
+                            sup.channel_participation.clear();
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for ch in 0..ch_total {
+                            let active = sup.channel_weight(ch) > 0.5;
+                            let bg = if active { Theme::accent() } else { Theme::button_bg() };
+                            let txt_col = if active {
+                                Theme::contrasting_text_color(bg)
+                            } else {
+                                Theme::text_dim()
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(format!("Ch {}", ch + 1))
+                                            .small()
+                                            .color(txt_col),
+                                    )
+                                    .fill(bg),
+                                )
+                                .clicked()
+                            {
+                                if sup.channel_participation.len() <= ch {
+                                    sup.channel_participation.resize(ch + 1, 1.0);
+                                }
+                                sup.channel_participation[ch] = if active { 0.0 } else { 1.0 };
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+            });
+            sup.normalize();
+        });
+
+    if !open {
+        state.open_eq_window = None;
+        state.dynamics.reset();
+        state.dragging_suppressor_band = None;
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("parametric_eq_window_rect"), None::<Rect>));
+    } else {
+        let win_rect = win_resp.as_ref().map(|r| r.response.rect);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("parametric_eq_window_rect"), win_rect));
+    }
+
+    changed
+}
+
+fn interact_and_draw_suppressor_display(
+    ui: &egui::Ui,
+    rect: Rect,
+    response: &egui::Response,
+    sup: &mut ResonanceSuppressorSettings,
+    state: &mut CueInsertUiState,
+) -> bool {
+    let mut changed = false;
+    let handle_radius = 20.0_f32;
+
+    if response.drag_started() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            if let Some(hit_id) =
+                find_nearest_suppressor_band_handle(&sup.bands, rect, pointer, handle_radius)
+            {
+                state.dragging_suppressor_band = Some(hit_id);
+                state.selected_suppressor_band = Some(hit_id);
+            }
+        }
+    }
+
+    if response.dragged() {
+        if let (Some(band_id), Some(pointer)) = (
+            state.dragging_suppressor_band,
+            response.interact_pointer_pos(),
+        ) {
+            if let Some(idx) = sup.bands.iter().position(|b| b.id == band_id) {
+                let raw_freq = x_to_freq(pointer.x, rect);
+                sup.bands[idx].freq_hz =
+                    clamp_suppressor_freq_preserving_outermost(sup, idx, raw_freq);
+                sup.bands[idx].enabled = true;
+                let ftype = sup.bands[idx].filter_type;
+                if ftype.uses_gain() {
+                    sup.bands[idx].sensitivity_db = y_to_suppressor_sens(pointer.y, rect);
+                } else {
+                    let delta_y = ui.input(|i| i.pointer.delta().y);
+                    let q_factor = (1.0 - delta_y * 0.01).clamp(0.85, 1.15);
+                    sup.bands[idx].q = (sup.bands[idx].q * q_factor).clamp(
+                        crate::cue::MIN_SUPPRESSOR_BAND_Q,
+                        crate::cue::MAX_SUPPRESSOR_BAND_Q,
+                    );
+                }
+                sup.normalize();
+                changed = true;
+            }
+        }
+    }
+
+    if response.drag_stopped() {
+        state.dragging_suppressor_band = None;
+    }
+
+    if response.clicked() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            if let Some(hit_id) =
+                find_nearest_suppressor_band_handle(&sup.bands, rect, pointer, handle_radius)
+            {
+                state.selected_suppressor_band = Some(hit_id);
+            }
+        }
+    }
+
+    if response.double_clicked() && sup.bands.len() < crate::cue::MAX_SUPPRESSOR_BANDS {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let new_freq = x_to_freq(pointer.x, rect);
+            let new_sens = y_to_suppressor_sens(pointer.y, rect);
+            let new_id = sup.next_band_id();
+            sup.bands.push(SuppressorBand::new(
+                new_id,
+                EqFilterType::Bell,
+                new_freq,
+                new_sens,
+                1.0,
+            ));
+            sup.normalize();
+            state.selected_suppressor_band = Some(new_id);
+            changed = true;
+        }
+    }
+
+    if response.secondary_clicked() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            if let Some(hit_id) =
+                find_nearest_suppressor_band_handle(&sup.bands, rect, pointer, handle_radius)
+            {
+                sup.bands.retain(|b| b.id != hit_id);
+                sup.normalize();
+                if state.selected_suppressor_band == Some(hit_id) {
+                    state.selected_suppressor_band = sup.bands.first().map(|b| b.id);
+                }
+                changed = true;
+            }
+        }
+    }
+
+    if response.hovered() {
+        let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
+        if scroll_y.abs() > 0.1 {
+            let pointer = response.hover_pos();
+            let target_id = pointer
+                .and_then(|p| {
+                    find_nearest_suppressor_band_handle(&sup.bands, rect, p, handle_radius)
+                })
+                .or(state.selected_suppressor_band);
+            if let Some(tid) = target_id {
+                if let Some(band) = sup.bands.iter_mut().find(|b| b.id == tid) {
+                    let step = if scroll_y > 0.0 { 1.1 } else { 1.0 / 1.1 };
+                    band.q = (band.q * step).clamp(
+                        crate::cue::MIN_SUPPRESSOR_BAND_Q,
+                        crate::cue::MAX_SUPPRESSOR_BAND_Q,
+                    );
+                    sup.normalize();
+                    state.selected_suppressor_band = Some(tid);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, Theme::bg_dark());
+
+    let grid_color = Color32::from_rgba_unmultiplied(128, 136, 150, 38);
+    let zero_color = Color32::from_rgba_unmultiplied(180, 190, 210, 90);
+    let label_color = Theme::text_dim();
+
+    for (freq, label) in [
+        (20.0, "20"),
+        (50.0, "50"),
+        (100.0, "100"),
+        (200.0, "200"),
+        (500.0, "500"),
+        (1_000.0, "1k"),
+        (2_000.0, "2k"),
+        (5_000.0, "5k"),
+        (10_000.0, "10k"),
+        (20_000.0, "20k"),
+    ] {
+        let x = freq_to_x(freq, rect);
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.0_f32, grid_color),
+        );
+        if freq > 20.0 && freq < 20_000.0 {
+            painter.text(
+                Pos2::new(x + 2.0, rect.bottom() - 4.0),
+                egui::Align2::LEFT_BOTTOM,
+                label,
+                egui::FontId::proportional(10.0),
+                label_color,
+            );
+        }
+    }
+    for sens in [-18.0_f32, -12.0, -6.0, 0.0, 6.0, 12.0, 18.0] {
+        let y = suppressor_sens_to_y(sens, rect);
+        let stroke = if sens == 0.0 {
+            Stroke::new(1.2_f32, zero_color)
+        } else {
+            Stroke::new(1.0_f32, grid_color)
+        };
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            stroke,
+        );
+        if sens != 0.0 {
+            painter.text(
+                Pos2::new(rect.left() + 4.0, y - 2.0),
+                egui::Align2::LEFT_BOTTOM,
+                format!("{sens:+.0}"),
+                egui::FontId::proportional(10.0),
+                label_color,
+            );
+        }
+    }
+
+    // 1. Live incoming FFT silhouette rising gently from bottom (-90 .. 0 dBFS)
+    if state.suppressor_live_fft
+        && state.dynamics.suppressor_input_bins.len() == SUPPRESSOR_SPECTRUM_BINS
+    {
+        let mut fft_pts = Vec::with_capacity(SUPPRESSOR_SPECTRUM_BINS);
+        for (b, &db) in state.dynamics.suppressor_input_bins.iter().enumerate() {
+            let (_, center_hz, _) = rta_bin_band_hz(b, SUPPRESSOR_SPECTRUM_BINS);
+            let x = freq_to_x(center_hz, rect);
+            let norm = ((db - RTA_MIN_DB) / (RTA_MAX_DB - RTA_MIN_DB)).clamp(0.0, 1.0);
+            let y = rect.bottom() - norm * (rect.height() * 0.85);
+            fft_pts.push(Pos2::new(x, y));
+        }
+        let fft_fill = Color32::from_rgba_unmultiplied(150, 165, 185, 30);
+        for w in fft_pts.windows(2) {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    w[0],
+                    w[1],
+                    Pos2::new(w[1].x, rect.bottom()),
+                    Pos2::new(w[0].x, rect.bottom()),
+                ],
+                fft_fill,
+                Stroke::NONE,
+            ));
+        }
+        painter.add(egui::Shape::line(
+            fft_pts,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(170, 185, 205, 95)),
+        ));
+
+        // 2. Real-time surgical suppression trace hanging down from top edge (0 -> -30 dB)
+        let sup_col = Color32::from_rgb(76, 195, 255);
+        let sup_fill = Color32::from_rgba_unmultiplied(76, 195, 255, 64);
+        let mut red_pts = Vec::with_capacity(SUPPRESSOR_SPECTRUM_BINS);
+        for (b, &red_db) in state.dynamics.suppressor_reduction_db.iter().enumerate() {
+            let (_, center_hz, _) = rta_bin_band_hz(b, SUPPRESSOR_SPECTRUM_BINS);
+            let x = freq_to_x(center_hz, rect);
+            let y = suppressor_cut_to_y(red_db, rect);
+            red_pts.push(Pos2::new(x, y));
+        }
+        let top_y = rect.top() + 2.0;
+        for w in red_pts.windows(2) {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(w[0].x, top_y),
+                    Pos2::new(w[1].x, top_y),
+                    w[1],
+                    w[0],
+                ],
+                sup_fill,
+                Stroke::NONE,
+            ));
+        }
+        painter.add(egui::Shape::line(red_pts, Stroke::new(1.8_f32, sup_col)));
+    }
+
+    // 3. Frequency weighting curve (accent) centered around 0 dB
+    let curve_col = Theme::accent();
+    let curve_fill =
+        Color32::from_rgba_unmultiplied(curve_col.r(), curve_col.g(), curve_col.b(), 26);
+    let steps = 128usize;
+    let mut curve_pts = Vec::with_capacity(steps + 1);
+    for s in 0..=steps {
+        let t = s as f32 / steps as f32;
+        let freq = 20.0 * (20_000.0_f32 / 20.0).powf(t);
+        let x = freq_to_x(freq, rect);
+        let db = sup.weighting_db_at(freq);
+        curve_pts.push(Pos2::new(x, suppressor_sens_to_y(db, rect)));
+    }
+    let zero_y = suppressor_sens_to_y(0.0, rect);
+    for w in curve_pts.windows(2) {
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                w[0],
+                w[1],
+                Pos2::new(w[1].x, zero_y),
+                Pos2::new(w[0].x, zero_y),
+            ],
+            curve_fill,
+            Stroke::NONE,
+        ));
+    }
+    painter.add(egui::Shape::line(
+        curve_pts,
+        Stroke::new(2.0_f32, curve_col),
+    ));
+
+    // 4. Weighting node handles
+    let hover_pos = response.hover_pos();
+    for (idx, band) in sup.bands.iter().enumerate() {
+        let hy = if band.filter_type.uses_gain() {
+            suppressor_sens_to_y(band.sensitivity_db, rect)
+        } else {
+            zero_y
+        };
+        let center = Pos2::new(freq_to_x(band.freq_hz, rect), hy);
+        let is_sel = state.selected_suppressor_band == Some(band.id);
+        let is_hov = hover_pos.is_some_and(|p| p.distance(center) <= handle_radius);
+        let fill = if band.enabled {
+            curve_col
+        } else {
+            Theme::button_bg()
+        };
+        if is_sel || is_hov {
+            painter.circle_stroke(
+                center,
+                10.5,
+                Stroke::new(1.4_f32, Color32::from_white_alpha(190)),
+            );
+        }
+        painter.circle_filled(center, if is_sel { 8.5 } else { 7.5 }, fill);
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            format!("{}", idx + 1),
+            egui::FontId::proportional(9.5),
+            Theme::contrasting_text_color(fill),
+        );
+    }
+
+    if sup.delta {
+        painter.text(
+            Pos2::new(rect.right() - 8.0, rect.top() + 8.0),
+            egui::Align2::RIGHT_TOP,
+            "DELTA",
+            egui::FontId::proportional(Theme::scaled_font_size(10.0)),
+            Theme::accent2(),
+        );
+    }
+
+    painter.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0_f32, Theme::border()),
+        egui::StrokeKind::Inside,
+    );
+
+    changed
+}
+
 #[inline]
 fn delay_ms_to_x(ms: f32, rect: Rect) -> f32 {
     let norm = ((ms.clamp(crate::cue::MIN_DELAY_MS, crate::cue::MAX_DELAY_MS)
@@ -4954,7 +6142,8 @@ fn interact_and_draw_dynamics_curve(
             }
             CueInsertEffect::ParametricEq(_)
             | CueInsertEffect::Delay(_)
-            | CueInsertEffect::Reverb(_) => None,
+            | CueInsertEffect::Reverb(_)
+            | CueInsertEffect::ResonanceSuppressor(_) => None,
         }
     };
 
@@ -5110,7 +6299,8 @@ fn interact_and_draw_dynamics_curve(
             CueInsertEffect::Limiter(l) => (in_db + l.input_gain_db).min(l.ceiling_db),
             CueInsertEffect::ParametricEq(_)
             | CueInsertEffect::Delay(_)
-            | CueInsertEffect::Reverb(_) => in_db,
+            | CueInsertEffect::Reverb(_)
+            | CueInsertEffect::ResonanceSuppressor(_) => in_db,
         }
         .clamp(-60.0, 0.0);
         pts.push(dyn_db_to_pos(in_db, out_db, rect));
@@ -5180,7 +6370,8 @@ fn interact_and_draw_dynamics_curve(
         }
         CueInsertEffect::ParametricEq(_)
         | CueInsertEffect::Delay(_)
-        | CueInsertEffect::Reverb(_) => {}
+        | CueInsertEffect::Reverb(_)
+        | CueInsertEffect::ResonanceSuppressor(_) => {}
     }
 
     if let Some(h) = (*dragging_handle).or(hovered_handle) {
@@ -6360,5 +7551,95 @@ mod dynamics_window_stability_tests {
                 && !t.contains("ms ·")),
             "Insert slot labels should omit parameter summaries and [BYPASS]: {texts:?}"
         );
+    }
+
+    #[test]
+    fn suppressor_window_does_not_resize_across_mode_or_selection_changes() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+            style.spacing.button_padding = egui::vec2(6.0, 3.0);
+        });
+        let cue_id = Uuid::new_v4();
+        let target = EqWindowTarget::Cue { cue_id, slot_id: 1 };
+        let mut slot = CueInsertSlot {
+            id: 1,
+            bypass: false,
+            effect: CueInsertEffect::ResonanceSuppressor(ResonanceSuppressorSettings {
+                bands: vec![
+                    SuppressorBand::new(1, EqFilterType::Hpf, 140.0, 0.0, 1.4),
+                    SuppressorBand::new(2, EqFilterType::Bell, 3_000.0, 8.0, 1.5),
+                ],
+                ..Default::default()
+            }),
+        };
+        let mut ui_state = CueInsertUiState {
+            open_eq_window: Some(target),
+            selected_suppressor_band: None,
+            ..Default::default()
+        };
+
+        let read_size = |ctx: &egui::Context| -> Vec2 {
+            ctx.data(|d| d.get_temp::<Option<Rect>>(egui::Id::new("parametric_eq_window_rect")))
+                .flatten()
+                .map(|r| r.size())
+                .unwrap_or(Vec2::ZERO)
+        };
+
+        for _ in 0..4 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                show_resonance_suppressor_window(ctx, target, "Sup", 2, &mut slot, &mut ui_state);
+            });
+        }
+        let baseline = read_size(&ctx);
+        assert!(baseline.x > 650.0 && baseline.y > 440.0);
+
+        for idx in 0..4 {
+            match idx {
+                0 => {
+                    ui_state.selected_suppressor_band = Some(2);
+                }
+                1 => {
+                    if let CueInsertEffect::ResonanceSuppressor(sup) = &mut slot.effect {
+                        sup.link_mode = SuppressorLinkMode::MidSide;
+                        sup.mode = SuppressorMode::Hard;
+                    }
+                }
+                2 => {
+                    ui_state.selected_suppressor_band = None;
+                }
+                _ => {
+                    if let CueInsertEffect::ResonanceSuppressor(sup) = &mut slot.effect {
+                        sup.link_mode = SuppressorLinkMode::PerChannel;
+                    }
+                }
+            }
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        events: vec![egui::Event::PointerMoved(Pos2::new(
+                            300.0 + idx as f32 * 40.0,
+                            300.0,
+                        ))],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        show_resonance_suppressor_window(
+                            ctx,
+                            target,
+                            "Sup",
+                            2,
+                            &mut slot,
+                            &mut ui_state,
+                        );
+                    },
+                );
+            }
+            let sz = read_size(&ctx);
+            assert!(
+                (sz.x - baseline.x).abs() < 0.5 && (sz.y - baseline.y).abs() < 0.5,
+                "Resonance Suppressor window resized at step {idx}: baseline={baseline:?}, current={sz:?}"
+            );
+        }
     }
 }
