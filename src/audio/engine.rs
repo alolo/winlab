@@ -7779,6 +7779,7 @@ struct DirectSoundQueue {
     channels: usize,
     sample_rate: u32,
     target_queue_frames: usize,
+    scratch_samples: Vec<f32>,
 }
 
 #[cfg(target_os = "windows")]
@@ -7850,6 +7851,9 @@ impl DirectSoundQueue {
             channels: obtained.channels as usize,
             sample_rate: obtained.freq as u32,
             target_queue_frames: target_queue_frames.max(256),
+            scratch_samples: Vec::with_capacity(
+                target_queue_frames.max(2_048) * obtained.channels as usize,
+            ),
         })
     }
 
@@ -9029,30 +9033,35 @@ fn pump_directsound_queues(streams: &mut HashMap<String, DeviceOutput>) {
         let Some(source) = output.directsound_source.as_mut() else {
             continue;
         };
-        let OutputStreamHandle::DirectSound(queue) = &output._stream else {
+        let OutputStreamHandle::DirectSound(queue) = &mut output._stream else {
             continue;
         };
 
         let channels = output.channels.max(1);
         let bytes_per_frame = channels * std::mem::size_of::<f32>();
         let queued_frames = queue.queued_bytes() as usize / bytes_per_frame;
-        let low_watermark = (queue.target_queue_frames / 2).max(1);
-        if queued_frames >= low_watermark {
+        // On Windows default ~15.6 ms timer granularity, keeping at least ~45 ms
+        // queued and topping up whenever below target prevents group DSP/decode bursts
+        // from starving DirectSound even when user selects 1024-frame buffers.
+        let min_safety_frames = (queue.sample_rate as usize / 22).max(2_048);
+        let refill_target = queue.target_queue_frames.max(min_safety_frames);
+        if queued_frames >= refill_target {
             continue;
         }
 
-        let frames_to_queue = queue.target_queue_frames.saturating_sub(queued_frames);
+        let frames_to_queue = refill_target.saturating_sub(queued_frames);
         if frames_to_queue == 0 {
             continue;
         }
 
         let sample_count = frames_to_queue * channels;
-        let mut samples = Vec::with_capacity(sample_count);
+        queue.scratch_samples.clear();
+        queue.scratch_samples.reserve(sample_count);
         for _ in 0..sample_count {
-            samples.push(source.next().unwrap_or(0.0));
+            queue.scratch_samples.push(source.next().unwrap_or(0.0));
         }
 
-        if let Err(error) = queue.queue_audio(&samples) {
+        if let Err(error) = queue.queue_audio(&queue.scratch_samples) {
             warn!(
                 "Could not refill DirectSound output queue for '{}': {}",
                 device_name, error
@@ -10711,7 +10720,16 @@ fn audio_worker_loop(
             next_fx_meter_emit = rta_now + Duration::from_millis(66);
         }
 
-        std::thread::sleep(tick);
+        #[cfg(target_os = "windows")]
+        let loop_sleep = if backend == AudioBackend::DirectSound && !players.is_empty() {
+            Duration::from_millis(2)
+        } else {
+            tick
+        };
+        #[cfg(not(target_os = "windows"))]
+        let loop_sleep = tick;
+
+        std::thread::sleep(loop_sleep);
     }
 }
 
@@ -10851,6 +10869,8 @@ fn handle_play_batch(
             Some(transaction_id),
             retired_automation_points_tx,
         );
+        #[cfg(target_os = "windows")]
+        pump_directsound_queues(streams);
 
         if staged_players.len() != before + 1 {
             failed_cue = Some(cue.id);

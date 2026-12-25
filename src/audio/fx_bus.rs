@@ -1043,7 +1043,11 @@ impl EndpointReturnProcessor {
                 slot.stereo_buf = [0.0; 2];
                 slot.wet_ring.fill(0.0);
                 slot.wet_pos = 0;
-            } else if slot.dsp_owner.has_active_chain() {
+            } else if slot.dsp_owner.has_active_chain()
+                && (input[0] != 0.0
+                    || input[1] != 0.0
+                    || !slot.dsp_owner.is_active_chain_quiescent())
+            {
                 if let Ok(mut block) = DspAudioBlock::new(&mut slot.stereo_buf, slot.dsp_format) {
                     let _ = slot.dsp_owner.process_active_block(&mut block);
                 }
