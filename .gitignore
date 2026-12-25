@@ -1,0 +1,31 @@
+# Каталоги сборки
+/target/
+/depedencies
+/installer
+/logs
+/node_modules
+/.opencode/
+/.codenexus/
+
+# Локальные конфиги и заметки, которые не должны быть в репозитории
+.vscode/
+.claude/
+*.swp
+/.agents
+# Файлы, специфичные для вашей сборки/инсталлятора (если они генерируются)
+TaSQ.iss
+UPDATE_NOTES_*.md
+INSTALLER_ICON_SETUP.md
+*.patch
+PATCH_NOTES_*.md
+*.zip
+TASQ*.md
+AUDIO*.md
+*.txt
+README_TASQ*.md
+stage*.md
+documentation*.md
+package*.json
+AGENTS*.md
+bun.lock
+*.db
