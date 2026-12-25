@@ -2,6 +2,13 @@
 
 ## Русская версия
 
+### В разработке (Stage 5.6 — после 0.9.3 Beta)
+
+**Resonance Suppressor и оптимизация задержки (PDC / STFT)**
+
+- **Resonance Suppressor (`soothe3`-style):** добавлен нативный N-канальный спектральный подавитель резонансов (STFT Overlap-Add по всем `1..=N` каналам без аллокаций в аудиоколбэке, режимы `Soft` / `Hard`, `Depth`, `Sharpness`, `Selectivity`, `Attack` / `Release`, `Quality`: `Low Latency`..`Ultra`, `Oversampling`: `1x / 2x / 4x`, связывание `Linked` / `Mid/Side` с `M/S Balance` / `Per-Ch`, `Delta`, `Trim`, `Mix`, выборочное участие каналов `Ch 1..N`, пресеты, интерактивная EQ-кривая частотного взвешивания с произвольными точками и крайними `HPF`/`LPF`, живой спектр и кривая динамического выреза) для `Cue Insert` и `FX Returns` в `Legacy` и `Sparse Runtime`.
+- **Компенсация задержки (PDC) и оптимизация live-переключения:** добавлено выравнивание параллельных шин `FX Returns` с прямым сухим трактом, межканальное выравнивание одновременных запусков в группах при разной задержке `Cue Insert`, сохранение буферов истории при живом переключении `Quality` / `Oversampling` (без провала тишины), однопроходный расчёт FFT в режиме `Linked` и кэширование FFT-планов между перезапусками Cue.
+
 ### 0.9.3 Beta
 
 **DSP, Cue Insert, Send / FX Returns, Dynamics, Delay и Reverb**
@@ -133,6 +140,13 @@
 ------------------------------------------------------------------------
 
 ## English version
+
+### Unreleased (Stage 5.6 — post-0.9.3 Beta)
+
+**Resonance Suppressor and latency / STFT optimizations**
+
+- **Resonance Suppressor (`soothe3`-style):** added a native N-channel spectral dynamic resonance suppressor (STFT Overlap-Add across all `1..=N` native channels with zero audio-thread allocations, `Soft` / `Hard`, `Depth`, `Sharpness`, `Selectivity`, `Attack` / `Release`, `Quality`: `Low Latency`..`Ultra`, `Oversampling`: `1x / 2x / 4x`, `Linked` / `Mid/Side` with `M/S Balance` / `Per-Ch`, `Delta`, `Trim`, `Mix`, per-channel participation `Ch 1..N`, presets, interactive EQ sensitivity weighting curve with arbitrary nodes and outer `HPF`/`LPF`, and live input + reduction spectral display) for `Cue Insert` and `FX Returns` in both `Legacy` and `Sparse Runtime`.
+- **Delay compensation (PDC) and live switching optimization:** added sample-accurate parallel PDC between `FX Returns` and dry output, group launch delay alignment across Cues with differing `Cue Insert` latency, history-preserving live `Quality` / `Oversampling` transitions (preventing silence dropouts), single-pass `Linked` forward FFT caching, and shared FFT plan reuse across rapid Cue restarts.
 
 ### 0.9.3 Beta
 

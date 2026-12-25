@@ -16,7 +16,7 @@
 - Master Volume, Cue Trim, маршрутизация, Speed / Pitch и Volume Automation.
 - Playback Fade In / Fade Out и выбор Fade Curve.
 - Визуализация Fade непосредственно на Waveform соответствует выбранной Fade Curve, включая Custom.
-- Панель `Insert` для `Audio Cue`, посылы `Send` (для `Audio Cue` и `Group`), логические шины `FX Returns` с вертикальными канальными фейдерами и встроенные многоканальные эффекты `Parametric EQ` (`Ø Polarity`, `RTA` с `Peak Hold`), `Compressor` (Pro-C 2-style), `Limiter` (Pro-L 2-style), `Delay` и `Reverb` (`Decay Rate EQ` и `Post-EQ` со свободным созданием полос) с естественным доигрыванием хвостов в `Legacy` и `Sparse Runtime`.
+- Панель `Insert` для `Audio Cue`, посылы `Send` (для `Audio Cue` и `Group`), логические шины `FX Returns` с вертикальными канальными фейдерами и встроенные многоканальные эффекты `Parametric EQ` (`Ø Polarity`, `RTA` с `Peak Hold`), `Compressor` (Pro-C 2-style), `Limiter` (Pro-L 2-style), `Delay`, `Reverb` (`Decay Rate EQ` и `Post-EQ` со свободным созданием полос) и `Resonance Suppressor` (`soothe3`-style) с естественным доигрыванием хвостов и выравниванием задержки в `Legacy` и `Sparse Runtime`.
 - Waveform Seek с сохранением состояния транспорта.
 - Runtime-редактирование Fade, Loop, Loop Region, Loop Count и Custom Start / End активной Cue.
 - Два аудиодвижка: Legacy (Rodio) и Sparse Runtime.
@@ -25,6 +25,11 @@
 - Индивидуальный выбор выходного устройства для Audio Cue.
 - Событийное обнаружение аудиоустройств, индикация проблем endpoint и восстановление в проверенных конфигурациях.
 - MIDI Learn для основных транспортных и навигационных команд.
+
+### Изменения в разработке (после 0.9.3 Beta — Stage 5.6)
+
+- Добавлен нативный N-канальный динамический подавитель резонансов `Resonance Suppressor` (`Soft` / `Hard`, `Depth`, `Sharpness`, `Selectivity`, `Attack` / `Release`, `Quality`: `Low Latency`..`Ultra`, `Oversampling`: `1x / 2x / 4x`, режимы `Linked` / `Mid/Side` / `Per-Ch` с `M/S Balance`, `Delta`, `Trim`, `Mix`, выборочное участие каналов `Ch 1..N`, пресеты, интерактивная EQ-кривая взвешивания с произвольными точками и крайними `HPF`/`LPF`, живой спектр входного сигнала и кривая динамического выреза) для `Cue Insert` и `FX Returns` в `Legacy` и `Sparse Runtime`.
+- Добавлена компенсация задержки (PDC): параллельные шины `FX Returns` и прямой сухой тракт выравниваются по задержке на одном endpoint, одновременные запуски в группах компенсируют разную задержку `Cue Insert`, а live-переключение `Quality` / `Oversampling` сохраняет буферы истории без паузы тишины и переиспользует общие FFT-планы.
 
 ### Изменения в 0.9.3 Beta относительно 0.9.27 Beta
 
@@ -78,7 +83,7 @@
 
 ### В разработке
 
-- **Native DSP Effects & Routing:** `Gate` и мультибэнд-компрессор / динамический подавитель резонансов (стиль `oeksound soothe3`).
+- **Native DSP Effects & Routing:** `Gate`.
 - **Generic MIDI Learn / MIDI Map Mode:** назначение MIDI-сообщений на фейдеры, потенциометры, кнопки, команды и параметры эффектов независимо от производителя контроллера.
 - **Playlist:** случайный порядок, бесконечный цикл группы и Crossfade между аудиособытиями.
 - Undo / Redo.
@@ -145,7 +150,7 @@
 - Master Volume, Cue Trim, routing, Speed / Pitch, and Volume Automation.
 - Playback Fade In / Fade Out and Fade Curve selection.
 - The Fade visualization on the Waveform follows the selected Fade Curve, including Custom.
-- `Insert` panel for `Audio Cue` events, `Send` routing (for `Audio Cue` and `Group`), logical `FX Returns` buses with vertical channel faders, and built-in multichannel `Parametric EQ` (`Ø Polarity`, live `RTA` with `Peak Hold`), `Compressor` (Pro-C 2-style), `Limiter` (Pro-L 2-style), `Delay`, and `Reverb` (user-created `Decay Rate EQ` and `Post-EQ` bands) with spatial tail ring-out in both `Legacy` and `Sparse Runtime`.
+- `Insert` panel for `Audio Cue` events, `Send` routing (for `Audio Cue` and `Group`), logical `FX Returns` buses with vertical channel faders, and built-in multichannel `Parametric EQ` (`Ø Polarity`, live `RTA` with `Peak Hold`), `Compressor` (Pro-C 2-style), `Limiter` (Pro-L 2-style), `Delay`, `Reverb` (user-created `Decay Rate EQ` and `Post-EQ` bands), and `Resonance Suppressor` (`soothe3`-style) with spatial tail ring-out and latency compensation in both `Legacy` and `Sparse Runtime`.
 - Waveform Seek with transport-state preservation.
 - Runtime editing of Fade, Loop, Loop Region, Loop Count, and Custom Start / End for an active Cue.
 - Two playback engines: Legacy (Rodio) and Sparse Runtime.
@@ -154,6 +159,11 @@
 - Per-Cue output-device selection.
 - Event-driven audio-device detection, endpoint issue indicators, and recovery in selected configurations.
 - MIDI Learn for core transport and navigation commands.
+
+### Unreleased changes (post-0.9.3 Beta — Stage 5.6)
+
+- Added the native N-channel `Resonance Suppressor` (`Soft` / `Hard`, `Depth`, `Sharpness`, `Selectivity`, `Attack` / `Release`, `Quality`: `Low Latency`..`Ultra`, `Oversampling`: `1x / 2x / 4x`, `Linked` / `Mid/Side` / `Per-Ch` with `M/S Balance`, `Delta`, `Trim`, `Mix`, per-channel participation `Ch 1..N`, presets, interactive EQ weighting curve with arbitrary nodes and outer `HPF`/`LPF`, live input spectrum, and real-time reduction trace) across `Cue Insert` and `FX Returns` in both `Legacy` and `Sparse Runtime`.
+- Added delay compensation (PDC): parallel `FX Returns` and dry output are aligned on shared endpoints, simultaneous group Cue launches compensate differences in `Cue Insert` latency, and live `Quality` / `Oversampling` switching preserves STFT history rings without silence dropouts while sharing FFT plans.
 
 ### Changes in 0.9.3 Beta compared with 0.9.27 Beta
 
@@ -207,7 +217,7 @@ The application setting defines the default engine. Each project stores its own 
 
 ### In development
 
-- **Native DSP Effects & Routing:** `Gate`, and a multiband compressor / dynamic resonance suppressor (`oeksound soothe3`-style).
+- **Native DSP Effects & Routing:** `Gate`.
 - **Generic MIDI Learn / MIDI Map Mode:** map MIDI messages to faders, knobs, buttons, commands, and effect parameters independently of controller brand.
 - **Playlist:** random playback order, infinite group loop, and crossfade between audio events.
 - Undo / Redo.

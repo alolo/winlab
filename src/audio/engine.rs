@@ -3,7 +3,9 @@
 use crate::audio::device_registry::{
     AudioEndpoint, DeviceAvailability, DeviceRegistry, DeviceScanResult,
 };
-use crate::audio::dsp::control::{normalize_cue_inserts, CueInsertControl, DspRenderOwner};
+use crate::audio::dsp::control::{
+    cue_inserts_latency_frames, normalize_cue_inserts, CueInsertControl, DspRenderOwner,
+};
 use crate::audio::dsp::dynamics::{
     DynamicsMeterSnapshot, DynamicsTelemetryTarget, SuppressorSpectrumData,
 };
@@ -6834,27 +6836,46 @@ const SAMPLE_SCHEDULED_GATE_UNARMED: u64 = u64::MAX;
 const SAMPLE_SCHEDULED_GATE_CANCELLED: u64 = u64::MAX - 1;
 
 /// Holds a prepared Cue at silence until the endpoint's shared sample-frame
-/// clock reaches the batch target. The gate is armed only after every Cue in
-/// the batch has been decoded and attached to the same mixer.
+/// clock reaches `target_frame + start_delay_frames`. The gate is armed only
+/// after every Cue in the batch has been decoded and attached to the same mixer.
 struct SampleScheduledSource<S> {
     source: S,
     frame_clock: Arc<AtomicU64>,
     start_frame_gate: Arc<AtomicU64>,
+    start_delay_frames: u64,
     start_frame_observed: Option<Arc<AtomicU64>>,
     started: bool,
 }
 
 impl<S> SampleScheduledSource<S> {
+    #[cfg(test)]
     fn new(
         source: S,
         frame_clock: Arc<AtomicU64>,
         start_frame_gate: Arc<AtomicU64>,
         start_frame_observed: Option<Arc<AtomicU64>>,
     ) -> Self {
+        Self::new_with_delay(
+            source,
+            frame_clock,
+            start_frame_gate,
+            0,
+            start_frame_observed,
+        )
+    }
+
+    fn new_with_delay(
+        source: S,
+        frame_clock: Arc<AtomicU64>,
+        start_frame_gate: Arc<AtomicU64>,
+        start_delay_frames: u64,
+        start_frame_observed: Option<Arc<AtomicU64>>,
+    ) -> Self {
         Self {
             source,
             frame_clock,
             start_frame_gate,
+            start_delay_frames,
             start_frame_observed,
             started: false,
         }
@@ -6874,7 +6895,9 @@ where
                 return None;
             }
             let current_frame = self.frame_clock.load(Ordering::Relaxed);
-            if target_frame == SAMPLE_SCHEDULED_GATE_UNARMED || current_frame < target_frame {
+            if target_frame == SAMPLE_SCHEDULED_GATE_UNARMED
+                || current_frame < target_frame.saturating_add(self.start_delay_frames)
+            {
                 return Some(0.0);
             }
             if let Some(observed) = &self.start_frame_observed {
@@ -7360,7 +7383,7 @@ fn open_sink_at(
     render_loop_fingerprint: Arc<AtomicU64>,
     render_loop_fingerprint_iteration: Arc<AtomicU64>,
     pump_during_prefetch: &mut dyn FnMut(),
-    start_frame_gate: Option<Arc<AtomicU64>>,
+    start_frame_gate: Option<(Arc<AtomicU64>, u64)>,
     sample_frame_clock: Option<Arc<AtomicU64>>,
     start_frame_observed: Option<Arc<AtomicU64>>,
     inserts: Vec<CueInsertSlot>,
@@ -7459,11 +7482,14 @@ fn open_sink_at(
     if initially_paused {
         player.pause();
     }
-    if let Some((start_frame_gate, sample_frame_clock)) = start_frame_gate.zip(sample_frame_clock) {
-        let scheduled = SampleScheduledSource::new(
+    if let Some(((start_frame_gate, start_delay_frames), sample_frame_clock)) =
+        start_frame_gate.zip(sample_frame_clock)
+    {
+        let scheduled = SampleScheduledSource::new_with_delay(
             endpoint_source,
             sample_frame_clock,
             start_frame_gate,
+            start_delay_frames,
             start_frame_observed,
         );
         player.append(StopFadeSource::new(scheduled, stop_fade.clone()));
@@ -7535,7 +7561,7 @@ fn open_sparse_sink_at(
     render_loop_fingerprint: Arc<AtomicU64>,
     render_loop_fingerprint_iteration: Arc<AtomicU64>,
     pump_during_prefetch: &mut dyn FnMut(),
-    start_frame_gate: Option<Arc<AtomicU64>>,
+    start_frame_gate: Option<(Arc<AtomicU64>, u64)>,
     sample_frame_clock: Option<Arc<AtomicU64>>,
     start_frame_observed: Option<Arc<AtomicU64>>,
     inserts: Vec<CueInsertSlot>,
@@ -7584,11 +7610,14 @@ fn open_sparse_sink_at(
     let resampled =
         rodio::source::UniformSourceIterator::new(prepared.source, source_channels, endpoint_rate);
     let scheduled: sparse_runtime_renderer::SparseSource =
-        if let (Some(gate), Some(clock)) = (start_frame_gate, sample_frame_clock) {
-            Box::new(SampleScheduledSource::new(
+        if let (Some((gate, start_delay_frames)), Some(clock)) =
+            (start_frame_gate, sample_frame_clock)
+        {
+            Box::new(SampleScheduledSource::new_with_delay(
                 resampled,
                 clock,
                 gate,
+                start_delay_frames,
                 start_frame_observed,
             ))
         } else {
@@ -10758,6 +10787,12 @@ fn handle_play_batch(
         .and_then(|output| output.sparse_runtime.as_mut())
         .map(|runtime| runtime.begin_batch());
 
+    let max_batch_latency = cues
+        .iter()
+        .map(|cue| cue_inserts_latency_frames(&cue.inserts))
+        .max()
+        .unwrap_or(0);
+
     let replacing_ids: HashSet<Uuid> = players.iter().map(|player| player.id).collect();
     let mut staged_players = Vec::with_capacity(batch_size);
     let mut failed_cue: Option<Uuid> = None;
@@ -10768,6 +10803,8 @@ fn handle_play_batch(
         if replacing_ids.contains(&cue.id) {
             cue.fade_in_secs = cue.fade_in_secs.max(0.02);
         }
+        let cue_latency = cue_inserts_latency_frames(&cue.inserts);
+        let start_delay_frames = max_batch_latency.saturating_sub(cue_latency) as u64;
 
         let before = staged_players.len();
         handle_command(
@@ -10810,7 +10847,7 @@ fn handle_play_batch(
             performance,
             test_generation,
             pos_tx,
-            Some(start_frame_gate.clone()),
+            Some((start_frame_gate.clone(), start_delay_frames)),
             Some(transaction_id),
             retired_automation_points_tx,
         );
@@ -11052,7 +11089,7 @@ fn handle_command(
     performance: AudioPerformanceSettings,
     test_generation: &Arc<AtomicU64>,
     pos_tx: &Sender<PositionUpdate>,
-    scheduled_start_gate: Option<Arc<AtomicU64>>,
+    scheduled_start_gate: Option<(Arc<AtomicU64>, u64)>,
     launch_transaction_id: Option<Uuid>,
     retired_automation_points_tx: &Sender<Vec<[f64; 2]>>,
 ) {
@@ -16761,6 +16798,211 @@ mod time_pitch_tests {
                 .is_some(),
             "Expected live suppressor FFT telemetry in Sparse pipeline"
         );
+    }
+
+    #[test]
+    fn batch_insert_latency_compensation_aligns_ultra_and_dry_cues_across_legacy_and_sparse() {
+        use crate::audio::dsp::control::{cue_inserts_latency_frames, CueInsertControl};
+        use crate::audio::dsp::{DspFormat, DspProcessSpec};
+        use crate::audio::engine::sparse_runtime_control::SparseCueControlHandle;
+        use crate::audio::engine::sparse_runtime_renderer::{
+            SparseCueRenderResources, SparseEndpointOutputSetting, SparseSource,
+        };
+        use crate::cue::{
+            ChannelRoute, CueInsertEffect, CueInsertSlot, ResonanceSuppressorSettings,
+            SuppressorQuality,
+        };
+        use parking_lot::RwLock;
+
+        let sample_rate = 48_000_u32;
+        let channels = 2usize;
+        let mut sup = ResonanceSuppressorSettings {
+            quality: SuppressorQuality::Ultra,
+            depth: 0.0,
+            ..Default::default()
+        };
+        sup.normalize();
+        let ultra_inserts = vec![CueInsertSlot {
+            id: 1,
+            bypass: false,
+            effect: CueInsertEffect::ResonanceSuppressor(sup),
+        }];
+        let dry_inserts: Vec<CueInsertSlot> = Vec::new();
+        let max_latency = cue_inserts_latency_frames(&ultra_inserts);
+        assert_eq!(max_latency, 4095);
+
+        let ultra_delay =
+            max_latency.saturating_sub(cue_inserts_latency_frames(&ultra_inserts)) as u64;
+        let dry_delay = max_latency.saturating_sub(cue_inserts_latency_frames(&dry_inserts)) as u64;
+        assert_eq!(ultra_delay, 0);
+        assert_eq!(dry_delay, 4095);
+
+        let spec = DspProcessSpec::new(
+            DspFormat::new(sample_rate, channels as u16).expect("format"),
+            64,
+        )
+        .expect("spec");
+        let total_frames = 8192usize;
+        let mut impulse = vec![0.0_f32; total_frames * channels];
+        for i in 0..512 {
+            let s =
+                0.5 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / sample_rate as f32)).sin();
+            impulse[i * channels] = s;
+            impulse[i * channels + 1] = s;
+        }
+        let target_gate_frame = 128u64;
+
+        // Legacy: Cue A (Ultra, delay=0) vs Cue B (Dry, delay=4095)
+        let leg_clock = Arc::new(AtomicU64::new(0));
+        let leg_gate = Arc::new(AtomicU64::new(target_gate_frame));
+        let (_leg_ctrl_a, leg_owner_a) = CueInsertControl::new(spec, ultra_inserts.clone());
+        let (_leg_ctrl_b, leg_owner_b) = CueInsertControl::new(spec, dry_inserts.clone());
+        let leg_src_a = CueGainAndInsertSource::new_with_rta(
+            rodio::buffer::SamplesBuffer::new(
+                std::num::NonZeroU16::new(channels as u16).unwrap(),
+                std::num::NonZeroU32::new(sample_rate).unwrap(),
+                impulse.clone(),
+            ),
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            1.0,
+            spec.format(),
+            leg_owner_a,
+            None,
+        );
+        let leg_src_b = CueGainAndInsertSource::new_with_rta(
+            rodio::buffer::SamplesBuffer::new(
+                std::num::NonZeroU16::new(channels as u16).unwrap(),
+                std::num::NonZeroU32::new(sample_rate).unwrap(),
+                impulse.clone(),
+            ),
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            1.0,
+            spec.format(),
+            leg_owner_b,
+            None,
+        );
+        let mut sched_a = SampleScheduledSource::new_with_delay(
+            leg_src_a,
+            leg_clock.clone(),
+            leg_gate.clone(),
+            ultra_delay,
+            None,
+        );
+        let mut sched_b = SampleScheduledSource::new_with_delay(
+            leg_src_b,
+            leg_clock.clone(),
+            leg_gate,
+            dry_delay,
+            None,
+        );
+
+        let mut leg_first_a = None;
+        let mut leg_first_b = None;
+        for f in 0..(target_gate_frame as usize + total_frames) {
+            let a0 = sched_a.next().unwrap_or(0.0);
+            let _a1 = sched_a.next().unwrap_or(0.0);
+            let b0 = sched_b.next().unwrap_or(0.0);
+            let _b1 = sched_b.next().unwrap_or(0.0);
+            if leg_first_a.is_none() && a0.abs() > 1e-3 {
+                leg_first_a = Some(f);
+            }
+            if leg_first_b.is_none() && b0.abs() > 1e-3 {
+                leg_first_b = Some(f);
+            }
+            leg_clock.fetch_add(1, Ordering::Relaxed);
+        }
+        assert!(leg_first_a.is_some());
+        assert_eq!(leg_first_a, leg_first_b);
+
+        // Sparse: Cue A (Ultra, delay=0) vs Cue B (Dry, delay=4095)
+        let sp_clock = Arc::new(AtomicU64::new(0));
+        let sp_gate = Arc::new(AtomicU64::new(target_gate_frame));
+        let routes = Arc::new(RwLock::new(
+            (0..channels)
+                .map(|ch| ChannelRoute {
+                    output_channel: ch,
+                    output_channels: vec![ch],
+                    gain_db: 0.0,
+                    active: true,
+                    master_enabled: true,
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let gains = Arc::new(RwLock::new(vec![0.0; channels]));
+        let ep = vec![
+            SparseEndpointOutputSetting {
+                active: true,
+                gain_linear: 1.0,
+            };
+            channels
+        ];
+
+        let (_sp_ctrl_a, sp_owner_a) = CueInsertControl::new(spec, ultra_inserts);
+        let (_sp_ctrl_b, sp_owner_b) = CueInsertControl::new(spec, dry_inserts);
+        let handle_a = SparseCueControlHandle::new();
+        let handle_b = SparseCueControlHandle::new();
+        let mut res_a = SparseCueRenderResources::new_live_with_dsp(
+            channels,
+            channels,
+            routes.clone(),
+            gains.clone(),
+            1.0,
+            handle_a.render_control(),
+            sample_rate,
+            Some(sp_owner_a),
+        );
+        let mut res_b = SparseCueRenderResources::new_live_with_dsp(
+            channels,
+            channels,
+            routes,
+            gains,
+            1.0,
+            handle_b.render_control(),
+            sample_rate,
+            Some(sp_owner_b),
+        );
+        let mut sp_src_a: SparseSource = Box::new(SampleScheduledSource::new_with_delay(
+            rodio::buffer::SamplesBuffer::new(
+                std::num::NonZeroU16::new(channels as u16).unwrap(),
+                std::num::NonZeroU32::new(sample_rate).unwrap(),
+                impulse.clone(),
+            ),
+            sp_clock.clone(),
+            sp_gate.clone(),
+            ultra_delay,
+            None,
+        ));
+        let mut sp_src_b: SparseSource = Box::new(SampleScheduledSource::new_with_delay(
+            rodio::buffer::SamplesBuffer::new(
+                std::num::NonZeroU16::new(channels as u16).unwrap(),
+                std::num::NonZeroU32::new(sample_rate).unwrap(),
+                impulse,
+            ),
+            sp_clock.clone(),
+            sp_gate,
+            dry_delay,
+            None,
+        ));
+
+        let mut sp_first_a = None;
+        let mut sp_first_b = None;
+        let mut out_a = vec![0.0_f32; channels];
+        let mut out_b = vec![0.0_f32; channels];
+        for f in 0..(target_gate_frame as usize + total_frames) {
+            out_a.fill(0.0);
+            out_b.fill(0.0);
+            res_a.mix_next_frame_into(&mut sp_src_a, &mut out_a, &ep, 1.0);
+            res_b.mix_next_frame_into(&mut sp_src_b, &mut out_b, &ep, 1.0);
+            if sp_first_a.is_none() && out_a[0].abs() > 1e-3 {
+                sp_first_a = Some(f);
+            }
+            if sp_first_b.is_none() && out_b[0].abs() > 1e-3 {
+                sp_first_b = Some(f);
+            }
+            sp_clock.fetch_add(1, Ordering::Relaxed);
+        }
+        assert_eq!(sp_first_a, leg_first_a);
+        assert_eq!(sp_first_a, sp_first_b);
     }
 
     #[test]

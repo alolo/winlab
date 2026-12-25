@@ -17,7 +17,7 @@ use crate::cue::{
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::f32::consts::{FRAC_1_SQRT_2, PI};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const SUP_PARAM_BYPASS: u32 = 1;
 pub const SUP_PARAM_MODE: u32 = 2;
@@ -139,11 +139,37 @@ impl SuppressorSpectrumAtomics {
     }
 }
 
+struct CachedFftBasis {
+    forward: Arc<dyn Fft<f32>>,
+    inverse: Arc<dyn Fft<f32>>,
+    root_hann: Vec<f32>,
+}
+
+fn shared_fft_bases() -> &'static [CachedFftBasis; 4] {
+    static BASES: OnceLock<[CachedFftBasis; 4]> = OnceLock::new();
+    BASES.get_or_init(|| {
+        let mut planner = FftPlanner::<f32>::new();
+        SuppressorQuality::ALL.map(|quality| {
+            let fft_size = quality.fft_size();
+            let forward = planner.plan_fft_forward(fft_size);
+            let inverse = planner.plan_fft_inverse(fft_size);
+            let root_hann = (0..fft_size)
+                .map(|i| (PI * (i as f32 + 0.5) / fft_size as f32).sin())
+                .collect();
+            CachedFftBasis {
+                forward,
+                inverse,
+                root_hann,
+            }
+        })
+    })
+}
+
 struct StftPlanSet {
     fft_size: usize,
     forward: Arc<dyn Fft<f32>>,
     inverse: Arc<dyn Fft<f32>>,
-    root_hann: Vec<f32>,
+    root_hann: &'static [f32],
     fft_scratch: Vec<Complex<f32>>,
     ifft_scratch: Vec<Complex<f32>>,
     bin_weighting: Vec<f32>,
@@ -152,15 +178,14 @@ struct StftPlanSet {
 }
 
 impl StftPlanSet {
-    fn new(fft_size: usize, sample_rate_hz: f32) -> Self {
-        let mut planner = FftPlanner::<f32>::new();
-        let forward = planner.plan_fft_forward(fft_size);
-        let inverse = planner.plan_fft_inverse(fft_size);
+    fn new(quality: SuppressorQuality, sample_rate_hz: f32) -> Self {
+        let fft_size = quality.fft_size();
+        let basis = &shared_fft_bases()[quality.to_index()];
+        let forward = basis.forward.clone();
+        let inverse = basis.inverse.clone();
         let fwd_scratch = forward.get_inplace_scratch_len();
         let inv_scratch = inverse.get_inplace_scratch_len();
-        let root_hann: Vec<f32> = (0..fft_size)
-            .map(|i| (PI * (i as f32 + 0.5) / fft_size as f32).sin())
-            .collect();
+        let root_hann = basis.root_hann.as_slice();
 
         let half = fft_size / 2 + 1;
         let df = sample_rate_hz.max(1.0) / fft_size as f32;
@@ -235,6 +260,7 @@ pub struct ResonanceSuppressorProcessor {
     // Preallocated hop analysis/synthesis scratch buffers (zero RT allocations).
     time_buf: Vec<f32>,
     fft_buf: Vec<Complex<f32>>,
+    link_fft_bufs: Vec<Complex<f32>>,
     mag_db_buf: Vec<f32>,
     link_mag_db_buf: Vec<f32>,
     log_accum_sum: [f32; LOG_GRID_BINS],
@@ -243,6 +269,11 @@ pub struct ResonanceSuppressorProcessor {
     log_smooth_tmp: [f32; LOG_GRID_BINS],
     ms_pair_buf: Vec<f32>,
     stream_gain_scratch: Vec<f32>,
+
+    stft_warmup_remaining: usize,
+    prev_dry_latency: usize,
+    latency_xfade_remaining: usize,
+    latency_xfade_total: usize,
 
     bands: [SuppressorBand; MAX_SUPPRESSOR_BANDS],
     active_band_count: usize,
@@ -284,6 +315,7 @@ impl ResonanceSuppressorProcessor {
         let tgt_trim_db = f64::from(settings.trim_db);
         let tgt_mix = f64::from(settings.mix);
         let tgt_wet = if bypass { 0.0 } else { 1.0 };
+        let initial_latency = settings.quality.fft_size().saturating_sub(1);
 
         Self {
             active_quality_idx: settings.quality.to_index(),
@@ -301,6 +333,7 @@ impl ResonanceSuppressorProcessor {
             gain_states: Vec::new(),
             time_buf: vec![0.0; MAX_FFT_SIZE],
             fft_buf: vec![Complex::new(0.0, 0.0); MAX_FFT_SIZE],
+            link_fft_bufs: Vec::new(),
             mag_db_buf: vec![-90.0; MAX_HALF_BINS],
             link_mag_db_buf: vec![-90.0; MAX_HALF_BINS],
             log_accum_sum: [0.0; LOG_GRID_BINS],
@@ -309,6 +342,10 @@ impl ResonanceSuppressorProcessor {
             log_smooth_tmp: [-90.0; LOG_GRID_BINS],
             ms_pair_buf: vec![0.0; MAX_FFT_SIZE * 2],
             stream_gain_scratch: vec![1.0; MAX_HALF_BINS],
+            stft_warmup_remaining: 0,
+            prev_dry_latency: initial_latency,
+            latency_xfade_remaining: 0,
+            latency_xfade_total: 1,
             bands,
             active_band_count,
             weighting_dirty: true,
@@ -368,6 +405,30 @@ impl ResonanceSuppressorProcessor {
         self.hop_counter = 0;
         self.ring_pos = 0;
         self.active_hop = self.compute_hop_size();
+        self.stft_warmup_remaining = 0;
+        self.prev_dry_latency = self.quality_latency_frames();
+        self.latency_xfade_remaining = 0;
+        self.latency_xfade_total = 1;
+    }
+
+    /// Reconfigures STFT hop/window size live while preserving `input_rings`
+    /// and `dry_delay_rings` so quality/oversampling changes avoid silence gaps.
+    fn reconfigure_stft_preserving_history(&mut self, old_latency: usize) {
+        self.output_accum.fill(0.0);
+        self.gain_states.fill(1.0);
+        self.hop_counter = 0;
+        self.active_hop = self.compute_hop_size();
+        self.cur_wet = 0.0;
+        self.stft_warmup_remaining = self.active_fft_size();
+        let new_latency = self.quality_latency_frames();
+        if old_latency != new_latency {
+            self.prev_dry_latency = old_latency;
+            let xfade = (0.015 * f64::from(self.sample_rate_hz.max(1.0)))
+                .round()
+                .clamp(1.0, 2048.0) as usize;
+            self.latency_xfade_total = xfade;
+            self.latency_xfade_remaining = xfade;
+        }
     }
 
     fn ensure_weighting_fresh(&mut self) {
@@ -574,7 +635,8 @@ impl ResonanceSuppressorProcessor {
 
         match self.settings.link_mode {
             SuppressorLinkMode::Linked => {
-                // Step 1: accumulate max magnitude across participating channels.
+                // Step 1: run one forward FFT per participating channel, cache its spectrum
+                // in `link_fft_bufs`, and accumulate the max linked magnitude.
                 self.link_mag_db_buf[..half].fill(-90.0);
                 let mut any_active = false;
                 for ch in 0..channels {
@@ -589,6 +651,8 @@ impl ResonanceSuppressorProcessor {
                             self.input_rings[ch_off + ((start_pos + i) % MAX_FFT_SIZE)];
                     }
                     self.analyze_mag_db(plan_idx, fft_size);
+                    self.link_fft_bufs[ch_off..ch_off + fft_size]
+                        .copy_from_slice(&self.fft_buf[..fft_size]);
                     for k in 1..half {
                         if self.mag_db_buf[k] > self.link_mag_db_buf[k] {
                             self.link_mag_db_buf[k] = self.mag_db_buf[k];
@@ -619,56 +683,40 @@ impl ResonanceSuppressorProcessor {
 
                 for ch in 0..channels {
                     let ch_wt = self.settings.channel_weight(ch);
-                    let ch_off = ch * MAX_FFT_SIZE;
-                    for i in 0..fft_size {
-                        self.time_buf[i] =
-                            self.input_rings[ch_off + ((start_pos + i) % MAX_FFT_SIZE)];
-                    }
                     if ch_wt <= 1e-4 {
-                        // Delay alignment passthrough without altering spectral shape
-                        self.analyze_mag_db(plan_idx, fft_size);
+                        // Excluded channels bypass straight to time-aligned `dry_aligned` in `process()`.
+                        continue;
+                    }
+                    let ch_off = ch * MAX_FFT_SIZE;
+                    self.fft_buf[..fft_size]
+                        .copy_from_slice(&self.link_fft_bufs[ch_off..ch_off + fft_size]);
+                    // Blend shared linked suppression according to channel participation weight
+                    if (ch_wt - 1.0).abs() > 1e-4 {
                         let synth_scale = self.cola_synth_scale();
                         let plan = &mut self.plans[plan_idx];
+                        let dc_g = 1.0 - (1.0 - self.gain_states[0]) * ch_wt;
+                        self.fft_buf[0] *= dc_g;
+                        for k in 1..(fft_size / 2) {
+                            let g = 1.0 - (1.0 - self.gain_states[k]) * ch_wt;
+                            self.fft_buf[k] *= g;
+                            self.fft_buf[fft_size - k] *= g;
+                        }
+                        let nyq_g = 1.0 - (1.0 - self.gain_states[fft_size / 2]) * ch_wt;
+                        self.fft_buf[fft_size / 2] *= nyq_g;
                         plan.inverse.process_with_scratch(
                             &mut self.fft_buf[..fft_size],
                             &mut plan.ifft_scratch,
                         );
                         for i in 0..fft_size {
                             let sample = self.fft_buf[i].re * synth_scale * plan.root_hann[i];
-                            let out_idx = ch_off + ((self.ring_pos + i) % MAX_FFT_SIZE);
-                            self.output_accum[out_idx] +=
-                                if sample.is_finite() { sample } else { 0.0 };
+                            self.time_buf[i] = if sample.is_finite() { sample } else { 0.0 };
                         }
                     } else {
-                        self.analyze_mag_db(plan_idx, fft_size);
-                        // Blend shared linked suppression according to channel participation weight
-                        if (ch_wt - 1.0).abs() > 1e-4 {
-                            let synth_scale = self.cola_synth_scale();
-                            let plan = &mut self.plans[plan_idx];
-                            let dc_g = 1.0 - (1.0 - self.gain_states[0]) * ch_wt;
-                            self.fft_buf[0] *= dc_g;
-                            for k in 1..(fft_size / 2) {
-                                let g = 1.0 - (1.0 - self.gain_states[k]) * ch_wt;
-                                self.fft_buf[k] *= g;
-                                self.fft_buf[fft_size - k] *= g;
-                            }
-                            let nyq_g = 1.0 - (1.0 - self.gain_states[fft_size / 2]) * ch_wt;
-                            self.fft_buf[fft_size / 2] *= nyq_g;
-                            plan.inverse.process_with_scratch(
-                                &mut self.fft_buf[..fft_size],
-                                &mut plan.ifft_scratch,
-                            );
-                            for i in 0..fft_size {
-                                let sample = self.fft_buf[i].re * synth_scale * plan.root_hann[i];
-                                self.time_buf[i] = if sample.is_finite() { sample } else { 0.0 };
-                            }
-                        } else {
-                            self.apply_gain_and_synthesize(plan_idx, fft_size, 0);
-                        }
-                        for i in 0..fft_size {
-                            let out_idx = ch_off + ((self.ring_pos + i) % MAX_FFT_SIZE);
-                            self.output_accum[out_idx] += self.time_buf[i];
-                        }
+                        self.apply_gain_and_synthesize(plan_idx, fft_size, 0);
+                    }
+                    for i in 0..fft_size {
+                        let out_idx = ch_off + ((self.ring_pos + i) % MAX_FFT_SIZE);
+                        self.output_accum[out_idx] += self.time_buf[i];
                     }
                 }
             }
@@ -869,7 +917,7 @@ impl DspProcessor for ResonanceSuppressorProcessor {
 
         self.plans = SuppressorQuality::ALL
             .iter()
-            .map(|q| StftPlanSet::new(q.fft_size(), self.sample_rate_hz))
+            .map(|&q| StftPlanSet::new(q, self.sample_rate_hz))
             .collect();
         self.weighting_dirty = true;
         self.ensure_weighting_fresh();
@@ -877,6 +925,8 @@ impl DspProcessor for ResonanceSuppressorProcessor {
         self.input_rings.resize(channels * MAX_FFT_SIZE, 0.0);
         self.output_accum.resize(channels * MAX_FFT_SIZE, 0.0);
         self.dry_delay_rings.resize(channels * MAX_FFT_SIZE, 0.0);
+        self.link_fft_bufs
+            .resize(channels * MAX_FFT_SIZE, Complex::new(0.0, 0.0));
         self.gain_states.resize(channels * MAX_HALF_BINS, 1.0);
         self.reset_stft_buffers();
 
@@ -903,7 +953,12 @@ impl DspProcessor for ResonanceSuppressorProcessor {
             self.cur_depth += (self.tgt_depth - self.cur_depth) * self.param_alpha;
             self.cur_trim_db += (self.tgt_trim_db - self.cur_trim_db) * self.param_alpha;
             self.cur_mix += (self.tgt_mix - self.cur_mix) * self.param_alpha;
-            self.cur_wet += (self.tgt_wet - self.cur_wet) * self.bypass_alpha;
+            if self.stft_warmup_remaining > 0 {
+                self.stft_warmup_remaining -= 1;
+                self.cur_wet = 0.0;
+            } else {
+                self.cur_wet += (self.tgt_wet - self.cur_wet) * self.bypass_alpha;
+            }
 
             let trim_lin = db_to_linear_f64(self.cur_trim_db) as f32;
             let mix = self.cur_mix.clamp(0.0, 1.0) as f32;
@@ -929,13 +984,28 @@ impl DspProcessor for ResonanceSuppressorProcessor {
             }
 
             let delayed_pos = (self.ring_pos + MAX_FFT_SIZE - latency) % MAX_FFT_SIZE;
+            let latency_xfade = if self.latency_xfade_remaining > 0 {
+                let alpha =
+                    self.latency_xfade_remaining as f32 / self.latency_xfade_total.max(1) as f32;
+                self.latency_xfade_remaining -= 1;
+                Some((
+                    alpha,
+                    (self.ring_pos + MAX_FFT_SIZE - self.prev_dry_latency) % MAX_FFT_SIZE,
+                ))
+            } else {
+                None
+            };
             for ch in 0..channels {
                 let ch_off = ch * MAX_FFT_SIZE;
                 let out_slot = ch_off + self.ring_pos;
                 let wet_suppressed = self.output_accum[out_slot];
                 self.output_accum[out_slot] = 0.0;
 
-                let dry_aligned = self.dry_delay_rings[ch_off + delayed_pos];
+                let mut dry_aligned = self.dry_delay_rings[ch_off + delayed_pos];
+                if let Some((alpha, prev_pos)) = latency_xfade {
+                    let old_dry = self.dry_delay_rings[ch_off + prev_pos];
+                    dry_aligned = old_dry * alpha + dry_aligned * (1.0 - alpha);
+                }
                 let ch_wt = self.settings.channel_weight(ch);
 
                 let processed = if ch_wt <= 1e-4 {
@@ -1001,18 +1071,19 @@ impl DspProcessor for ResonanceSuppressorProcessor {
                 let next_idx =
                     SuppressorQuality::from_index(value.round().max(0.0) as usize).to_index();
                 if next_idx != self.active_quality_idx {
+                    let old_latency = self.quality_latency_frames();
                     self.active_quality_idx = next_idx;
                     self.settings.quality = SuppressorQuality::from_index(next_idx);
-                    self.reset_stft_buffers();
+                    self.reconfigure_stft_preserving_history(old_latency);
                 }
                 Ok(())
             }
             SUP_PARAM_OVERSAMPLING => {
                 let next_os = LimOversampling::from_index(value.round().max(0.0) as usize);
                 if next_os != self.settings.oversampling {
+                    let old_latency = self.quality_latency_frames();
                     self.settings.oversampling = next_os;
-                    self.active_hop = self.compute_hop_size();
-                    self.reset_stft_buffers();
+                    self.reconfigure_stft_preserving_history(old_latency);
                 }
                 Ok(())
             }
@@ -1398,5 +1469,86 @@ mod tests {
         let mut block = DspAudioBlock::new(&mut buf[..256 * 2], spec.format()).expect("block");
         proc.process(&mut block);
         assert!(buf[..256 * 2].iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn live_quality_and_oversampling_switch_preserves_continuous_audio() {
+        for depth in [0.0_f32, 5.0_f32] {
+            let mut settings = ResonanceSuppressorSettings {
+                quality: SuppressorQuality::LowLatency,
+                oversampling: LimOversampling::Off,
+                depth,
+                ..Default::default()
+            };
+            settings.normalize();
+            let mut proc = ResonanceSuppressorProcessor::new(settings, false, None, None);
+            let spec = make_spec(2, 256);
+            proc.prepare(spec).expect("prepare");
+
+            // Warm up >4096 frames with broadband energy + 3 kHz resonance so `dry_delay_rings`
+            // and `input_rings` hold full Ultra history while non-resonant bed stays audible.
+            let mut frame_cursor = 0usize;
+            let mut lcg: u64 = 0x1234_5678_9abc_def0;
+            let mut next_block = |p: &mut ResonanceSuppressorProcessor| -> Vec<f32> {
+                let mut block_buf = vec![0.0_f32; 256 * 2];
+                for i in 0..256 {
+                    let t = (frame_cursor + i) as f32 / 48_000.0;
+                    lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let noise = (((lcg >> 33) as f32) / (u32::MAX as f32) - 0.5) * 0.35;
+                    let s = if depth == 0.0 {
+                        0.4 * (2.0 * PI * 440.0 * t).sin()
+                    } else {
+                        noise + 0.25 * (2.0 * PI * 3_000.0 * t).sin()
+                    };
+                    block_buf[i * 2] = s;
+                    block_buf[i * 2 + 1] = s;
+                }
+                frame_cursor += 256;
+                let mut block = DspAudioBlock::new(&mut block_buf, spec.format()).expect("block");
+                p.process(&mut block);
+                block_buf
+            };
+
+            for _ in 0..24 {
+                let _ = next_block(&mut proc);
+            }
+
+            // Switch live from LowLatency/1x directly to Ultra/4x: there must be no silence hole.
+            proc.set_parameter(
+                SUP_PARAM_QUALITY,
+                SuppressorQuality::Ultra.to_index() as f32,
+            )
+            .expect("quality ultra");
+            proc.set_parameter(
+                SUP_PARAM_OVERSAMPLING,
+                LimOversampling::X4.to_index() as f32,
+            )
+            .expect("oversampling x4");
+
+            let min_expected_peak = if depth == 0.0 { 0.35 } else { 0.14 };
+            for block_idx in 0..24 {
+                let out = next_block(&mut proc);
+                let peak = out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+                assert!(
+                    peak > min_expected_peak,
+                    "live LowLatency->Ultra switch dropped audio (depth={depth}) in block {block_idx}: peak={peak}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_fft_plans_are_reused_across_prepare_calls() {
+        let settings = ResonanceSuppressorSettings::default();
+        let spec = make_spec(2, 256);
+        let mut a = ResonanceSuppressorProcessor::new(settings.clone(), false, None, None);
+        let mut b = ResonanceSuppressorProcessor::new(settings, false, None, None);
+        a.prepare(spec).expect("prepare a");
+        b.prepare(spec).expect("prepare b");
+
+        for (pa, pb) in a.plans.iter().zip(b.plans.iter()) {
+            assert!(Arc::ptr_eq(&pa.forward, &pb.forward));
+            assert!(Arc::ptr_eq(&pa.inverse, &pb.inverse));
+        }
     }
 }

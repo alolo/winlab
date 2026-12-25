@@ -520,6 +520,20 @@ impl DspRenderOwner {
     }
 }
 
+pub fn cue_inserts_latency_frames(inserts: &[CueInsertSlot]) -> usize {
+    inserts
+        .iter()
+        .map(|slot| match &slot.effect {
+            CueInsertEffect::ResonanceSuppressor(sup) => sup.quality.fft_size().saturating_sub(1),
+            CueInsertEffect::ParametricEq(_)
+            | CueInsertEffect::Compressor(_)
+            | CueInsertEffect::Limiter(_)
+            | CueInsertEffect::Delay(_)
+            | CueInsertEffect::Reverb(_) => 0,
+        })
+        .sum()
+}
+
 pub fn normalize_cue_inserts(inserts: &mut [CueInsertSlot]) {
     for slot in inserts {
         match &mut slot.effect {
